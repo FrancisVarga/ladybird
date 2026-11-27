@@ -2061,9 +2061,10 @@ void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int heigh
 
 void WebContentView::update_viewport_size()
 {
-    auto scaled_width = int(width() * device_pixel_ratio());
-    auto scaled_height = int(height() * device_pixel_ratio());
-    Gfx::IntRect rect(0, 0, scaled_width, scaled_height);
+    // NB: Round, as Qt and Wayland compositors do for fractional scales: a truncated size leaves the page a device pixel
+    //     smaller than the area it is shown in, and the compositor then resamples the whole page to fit, blurring it.
+    auto scaled_size = size() * device_pixel_ratio();
+    Gfx::IntRect rect(0, 0, scaled_size.width(), scaled_size.height());
 
     set_viewport_rect(rect);
 }
