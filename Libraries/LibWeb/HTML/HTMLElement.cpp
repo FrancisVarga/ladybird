@@ -7,7 +7,6 @@
 
 #include <AK/Utf16StringBuilder.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/NativeFunction.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -15,43 +14,44 @@
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/SelectorMatching.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EditingHostManager.h>
-#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/ElementRareData.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/LiveNodeList.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CloseWatcher.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/ElementInternals.h>
 #include <LibWeb/HTML/EventHandler.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
+#include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLabelElement.h>
+#include <LibWeb/HTML/HTMLMeterElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLParagraphElement.h>
+#include <LibWeb/HTML/HTMLProgressElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
+#include <LibWeb/HTML/HTMLSummaryElement.h>
+#include <LibWeb/HTML/HTMLTableElement.h>
+#include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/Numbers.h>
-#include <LibWeb/HTML/PopoverTargetAttributes.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/ToggleEvent.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Layout/Box.h>
@@ -84,20 +84,6 @@ struct HTMLElement::RareData final
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
     OrderedHashMap<Utf16FlyString, Utf16String> internal_content_attribute_map;
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-trigger
-    GC::Ptr<HTMLElement> popover_trigger;
-
-    // https://html.spec.whatwg.org/multipage/popover.html#the-popover-attribute:toggle-task-tracker
-    Optional<ToggleTaskTracker> popover_toggle_task_tracker;
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-close-watcher
-    GC::Ptr<CloseWatcher> popover_close_watcher;
-
-    // https://html.spec.whatwg.org/multipage/interactive-elements.html#previously-focused-element
-    GC::Ptr<DOM::Node> previously_focused_element;
-
-    Optional<Utf16FlyString> opened_in_popover_mode;
 };
 
 void HTMLElement::RareData::visit_edges(Cell::Visitor& visitor)
@@ -106,9 +92,6 @@ void HTMLElement::RareData::visit_edges(Cell::Visitor& visitor)
     FormAssociatedElement::RareData::visit_edges(visitor);
     visitor.visit(labels);
     visitor.visit(attached_internals);
-    visitor.visit(popover_trigger);
-    visitor.visit(popover_close_watcher);
-    visitor.visit(previously_focused_element);
 }
 
 OwnPtr<DOM::Node::RareData> HTMLElement::create_rare_data() const
@@ -146,24 +129,24 @@ FormAssociatedElement::RareData& HTMLElement::ensure_form_associated_rare_data()
     return ensure_html_element_rare_data();
 }
 
-Optional<Utf16FlyString> HTMLElement::opened_in_popover_mode() const
+HTMLElement::HTMLElement(DOM::VtableProbe probe)
+    : Element(probe)
 {
-    auto const* rare_data = html_element_rare_data();
-    return rare_data ? rare_data->opened_in_popover_mode : Optional<Utf16FlyString> {};
 }
 
-GC_DEFINE_ALLOCATOR(HTMLElement);
-
-static Optional<Utf16View> optional_utf16_view(Optional<Utf16String> const& string)
+HTMLElement::HTMLElement(DOM::RustMadePrefix prefix)
+    : Element(prefix)
 {
-    if (!string.has_value())
-        return {};
-    return string->utf16_view();
-}
+    // NB: libweb_rust reads an HTML element as the HTMLElementPrefix it starts with.
+    static_assert(sizeof(HTMLElement) == sizeof(DOM::RustFFI::HTMLElementPrefix));
+    static_assert(offsetof(HTMLElement, m_content_editable_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, content_editable_state));
+    static_assert(offsetof(HTMLElement, m_click_in_progress) == offsetof(DOM::RustFFI::HTMLElementPrefix, click_in_progress));
+    static_assert(offsetof(HTMLElement, m_popover_visibility_state) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_visibility_state));
+    static_assert(offsetof(HTMLElement, m_popover_showing_or_hiding) == offsetof(DOM::RustFFI::HTMLElementPrefix, popover_showing_or_hiding));
 
-HTMLElement::HTMLElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : Element(document, move(qualified_name))
-{
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(HTMLElement, m_content_editable_state) >= sizeof(DOM::Element));
 }
 
 HTMLElement::~HTMLElement() = default;
@@ -171,220 +154,72 @@ HTMLElement::~HTMLElement() = default;
 // `:popover-open` is a fact about the element, and the style engine is told what an element now
 // holds rather than asking. The top layer marks the element for its own reasons; that says nothing
 // about which selectors reach it.
-void HTMLElement::set_popover_visibility_state(PopoverVisibilityState state)
-{
-    if (m_popover_visibility_state == state)
-        return;
-    m_popover_visibility_state = state;
-    CSS::record_element_state_changed(*this, CSS::PseudoClass::PopoverOpen, state == PopoverVisibilityState::Showing);
-}
-
-void HTMLElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-translate
-bool HTMLElement::translate() const
-{
-    // The translate IDL attribute must, on getting, return true if the element's translation mode is
-    // translate-enabled, and false otherwise
-    return translation_mode() == TranslationMode::TranslateEnabled;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-translate
-void HTMLElement::set_translate(bool new_value)
-{
-    // On setting, it must set the content attribute's value to "yes" if the new value is true, and set the content
-    // attribute's value to "no" otherwise.
-    if (new_value)
-        set_attribute_value(HTML::AttributeNames::translate, "yes"_utf16);
-    else
-        set_attribute_value(HTML::AttributeNames::translate, "no"_utf16);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-dir
-Utf16FlyString HTMLElement::dir() const
-{
-    // FIXME: This should probably be `Reflect` in the IDL.
-    // The dir IDL attribute on an element must reflect the dir content attribute of that element, limited to only known values.
-    auto dir = attribute(HTML::AttributeNames::dir);
-
-    if (dir.has_value() && dir->equals_ignoring_ascii_case(u"ltr"sv))
-        return "ltr"_utf16_fly_string;
-    if (dir.has_value() && dir->equals_ignoring_ascii_case(u"rtl"sv))
-        return "rtl"_utf16_fly_string;
-    if (dir.has_value() && dir->equals_ignoring_ascii_case(u"auto"sv))
-        return "auto"_utf16_fly_string;
-
-    return {};
-}
-
-void HTMLElement::set_dir(Utf16View dir)
-{
-    set_attribute_value(HTML::AttributeNames::dir, dir);
-}
-
 bool HTMLElement::is_focusable() const
 {
-    return (Base::is_focusable() || is_editing_host())
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-button-element
+    // https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+    if (is_html_button_element()) {
+        return associated_shadow_host_pseudo_element() != CSS::PseudoElement::WebkitSearchCancelButton
+            && !DOM::RustFFI::rust_html_is_disabled_form_control(this)
+            && meets_focusable_area_rendering_requirements();
+    }
+
+    // NB: Whether dialog elements are generally focusable is up to the user agent, see the dialog focusing steps. They
+    //     are focusable areas wherever they meet the rendering requirements.
+    if (is<HTMLDialogElement>(*this))
+        return meets_focusable_area_rendering_requirements();
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    if (is_html_area_element()) {
+        // NB: Platform conventions decide whether an area element without a tabindex attribute is a focusable area.
+        //     Like other engines, only area elements that create a hyperlink are considered focusable areas.
+        if (!creates_a_hyperlink() && !HTML::parse_integer(attribute(HTML::AttributeNames::tabindex).value_or({})).has_value())
+            return false;
+
+        // The shapes of area elements in an image map associated with an img element that is being rendered and is
+        // not inert.
+        // NB: Area elements are never rendered themselves, so the rendering and inertness requirements apply to an
+        //     associated image element instead.
+        return HTMLImageElement::first_associated_with_area(*this, [](HTMLImageElement& image_element) {
+            return image_element.meets_focusable_area_rendering_requirements() && !image_element.is_inert();
+        }) != nullptr;
+    }
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
+    // a elements that have an href attribute
+    auto is_anchor_with_href = [this] {
+        return is_html_anchor_element() && has_attribute(HTML::AttributeNames::href);
+    };
+    // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-summary-element
+    // summary elements that are the first summary element child of a details element
+    auto is_summary_for_its_parent_details = [this] {
+        return is<HTMLSummaryElement>(*this) && DOM::RustFFI::rust_html_summary_is_summary_for_its_parent_details(this);
+    };
+    return (Base::is_focusable() || is_editing_host() || is_anchor_with_href() || is_summary_for_its_parent_details())
         && meets_focusable_area_rendering_requirements();
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-iscontenteditable
-bool HTMLElement::is_content_editable() const
-{
-    // The isContentEditable IDL attribute, on getting, must return true if the element is either an editing host or
-    // editable, and false otherwise.
-    return is_editable_or_editing_host();
-}
-
-Utf16FlyString HTMLElement::content_editable() const
-{
-    switch (m_content_editable_state) {
-    case ContentEditableState::True:
-        return "true"_utf16_fly_string;
-    case ContentEditableState::False:
-        return "false"_utf16_fly_string;
-    case ContentEditableState::PlaintextOnly:
-        return "plaintext-only"_utf16_fly_string;
-    case ContentEditableState::Inherit:
-        return "inherit"_utf16_fly_string;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#contenteditable
-WebIDL::ExceptionOr<void> HTMLElement::set_content_editable(Utf16FlyString const& content_editable)
-{
-    if (content_editable.equals_ignoring_ascii_case(u"inherit"sv)) {
-        remove_attribute(HTML::AttributeNames::contenteditable);
-        return {};
-    }
-    if (content_editable.equals_ignoring_ascii_case(u"true"sv)) {
-        set_attribute_value(HTML::AttributeNames::contenteditable, "true"_utf16);
-        return {};
-    }
-    if (content_editable.equals_ignoring_ascii_case(u"plaintext-only"sv)) {
-        set_attribute_value(HTML::AttributeNames::contenteditable, "plaintext-only"_utf16);
-        return {};
-    }
-    if (content_editable.equals_ignoring_ascii_case(u"false"sv)) {
-        set_attribute_value(HTML::AttributeNames::contenteditable, "false"_utf16);
-        return {};
-    }
-    return WebIDL::SyntaxError::create("Invalid contentEditable value, must be 'true', 'false', 'plaintext-only' or 'inherit'"_utf16);
-}
-
 // https://html.spec.whatwg.org/multipage/dom.html#set-the-inner-text-steps
+// NB: libweb_rust runs the steps, see Rust/src/html/inner_text.rs.
 void HTMLElement::set_inner_text(Utf16View const& text)
 {
-    // 1. Let fragment be the rendered text fragment for value given element's node document.
-    auto fragment = rendered_text_fragment(text);
-
-    // 2. Replace all with fragment within element.
-    replace_all(fragment);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#merge-with-the-next-text-node
-static void merge_with_the_next_text_node(DOM::Text& node)
-{
-    // 1. Let next be node's next sibling.
-    auto next = node.next_sibling();
-
-    // 2. If next is not a Text node, then return.
-    auto* text = as_if<DOM::Text>(next);
-    if (!text)
-        return;
-
-    // 3. Replace data with node, node's data's length, 0, and next's data.
-    MUST(node.replace_data(node.length_in_utf16_code_units(), 0, text->data()));
-
-    // 4. Remove next.
-    next->remove();
+    if (text.has_latin1_storage())
+        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, text.latin1_span().data(), nullptr, text.length_in_code_units());
+    else
+        DOM::RustFFI::rust_html_set_the_inner_text_steps(this, nullptr, reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units());
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-innertext-idl-attribute:dom-outertext-2
+// NB: libweb_rust runs the steps, see Rust/src/html/inner_text.rs.
 WebIDL::ExceptionOr<void> HTMLElement::set_outer_text(Utf16View const& value)
 {
-    // 1. If this's parent is null, then throw a "NoModificationAllowedError" DOMException.
-    if (!parent())
+    auto validity = DOM::RustFFI::PreInsertValidity::Valid;
+    bool has_parent = value.has_latin1_storage()
+        ? DOM::RustFFI::rust_html_set_outer_text(this, value.latin1_span().data(), nullptr, value.length_in_code_units(), &validity)
+        : DOM::RustFFI::rust_html_set_outer_text(this, nullptr, reinterpret_cast<u16 const*>(value.utf16_span().data()), value.length_in_code_units(), &validity);
+    if (!has_parent)
         return WebIDL::NoModificationAllowedError::create("setOuterText: parent is null"_utf16);
-
-    // 2. Let next be this's next sibling.
-    auto* next = next_sibling();
-
-    // 3. Let previous be this's previous sibling.
-    auto* previous = previous_sibling();
-
-    // 4. Let fragment be the rendered text fragment for the given value given this's node document.
-    auto fragment = rendered_text_fragment(value);
-
-    // 5. If fragment has no children, then append a new Text node whose data is the empty string and node document is this's node document to fragment.
-    if (!fragment->has_children())
-        MUST(fragment->append_child(document().create_text_node({})));
-
-    // 6. Replace this with fragment within this's parent.
-    TRY(parent()->replace_child(fragment, *this));
-
-    // 7. If next is non-null and next's previous sibling is a Text node, then merge with the next text node given next's previous sibling.
-    if (next && is<DOM::Text>(next->previous_sibling()))
-        merge_with_the_next_text_node(static_cast<DOM::Text&>(*next->previous_sibling()));
-
-    // 8. If previous is a Text node, then merge with the next text node given previous.
-    if (auto* previous_text = as_if<DOM::Text>(previous))
-        merge_with_the_next_text_node(*previous_text);
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-fragment
-GC::Ref<DOM::DocumentFragment> HTMLElement::rendered_text_fragment(Utf16View const& input)
-{
-    // 1. Let fragment be a new DocumentFragment whose node document is document.
-    auto fragment = DOM::DocumentFragment::create(document());
-
-    // 2. Let position be a position variable for input, initially pointing at the start of input.
-    size_t position = 0;
-
-    // 3. Let text be the empty string.
-    // 4. While position is not past the end of input:
-    while (position < input.length_in_code_units()) {
-        auto start = position;
-
-        // 1. Collect a sequence of code points that are not U+000A LF or U+000D CR from input given position, and set
-        //    text to the result.
-        while (position < input.length_in_code_units() && !first_is_one_of(input.code_unit_at(position), u'\n', u'\r'))
-            ++position;
-
-        auto text = input.substring_view(start, position - start);
-
-        // 2. If text is not the empty string, then append a new Text node whose data is text and node document is
-        //    document to fragment.
-        if (!text.is_empty()) {
-            MUST(fragment->append_child(document().create_text_node(Utf16String::from_utf16(text))));
-        }
-
-        // 3. While position is not past the end of input, and the code point at position is either U+000A LF or U+000D CR:
-        while (position < input.length_in_code_units() && first_is_one_of(input.code_unit_at(position), u'\n', u'\r')) {
-            // 1. If the code point at position is U+000D CR and the next code point is U+000A LF, then advance position
-            //    to the next code point in input.
-            if (input.code_unit_at(position) == '\r') {
-                if (position + 1 < input.length_in_code_units() && input.code_unit_at(position + 1) == '\n')
-                    ++position;
-            }
-
-            // 2. Advance position to the next code point in input.
-            ++position;
-
-            // 3. Append the result of creating an element given document, "br", and the HTML namespace to fragment.
-            auto br_element = MUST(DOM::create_element(document(), HTML::TagNames::br, Namespace::HTML));
-            MUST(fragment->append_child(br_element));
-        }
-    }
-
-    // 5. Return fragment.
-    return fragment;
+    return DOM::throw_if_not_valid(validity);
 }
 
 struct RequiredLineBreakCount {
@@ -602,7 +437,7 @@ static void collect_select_rendered_text(DOM::Node const& node, Vector<RenderedT
             items.append(RequiredLineBreakCount { 1 });
             // AD-HOC: The spec calls for normal block boxes in options. Use their normalized text here, since the
             //         control renders labels rather than those boxes, and the label attribute isn't part of innerText.
-            items.append(option->text());
+            items.append(HTML::option_text(*option));
             items.append(RequiredLineBreakCount { 1 });
         } else if (is<HTMLOptGroupElement>(child)) {
             if (!inside_optgroup) {
@@ -673,7 +508,7 @@ static Vector<RenderedTextItem> rendered_text_collection_steps(Layout::BegunRead
     if (auto const* option = as_if<HTMLOptionElement>(node)) {
         items.clear();
         items.append(RequiredLineBreakCount { 1 });
-        items.append(option->text());
+        items.append(HTML::option_text(*option));
         items.append(RequiredLineBreakCount { 1 });
         return items;
     }
@@ -746,7 +581,7 @@ Utf16String HTMLElement::get_the_text_steps()
         return {};
 
     if (auto const* option = as_if<HTMLOptionElement>(*this))
-        return option->text();
+        return HTML::option_text(*option);
 
     // 2. Let results be a new empty list.
     Vector<RenderedTextItem> results;
@@ -1152,6 +987,7 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
             // Having an invalid value maps to the "inherit" state.
             m_content_editable_state = ContentEditableState::Inherit;
         }
+        set_element_core_flag(DOM::RustFFI::ELEMENT_HAS_CONTENT_EDITABLE_STATE, m_content_editable_state != ContentEditableState::Inherit);
         recompute_editable_subtree_flags_and_repaint();
         for (auto const& state : previous_read_write_states)
             CSS::Invalidation::invalidate_style_after_read_write_state_change(*state.element, state.value);
@@ -1190,20 +1026,19 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
         // 3. If element's popover visibility state is in the showing state
         //    and oldValue and value are in different states,
         //    then run the hide popover algorithm given element, true, true, false, true, and null.
-        if (m_popover_visibility_state == PopoverVisibilityState::Showing
-            && popover_value_to_state(optional_utf16_view(old_value)) != popover_value_to_state(optional_utf16_view(value)))
-            MUST(hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::Yes, nullptr));
+        // NB: libweb_rust compares the states and hides the popover, see Rust/src/html/popover.rs.
+        if (m_popover_visibility_state == PopoverVisibilityState::Showing)
+            DOM::RustFFI::rust_html_popover_attribute_changed(this, old_value.has_value() ? old_value->raw_identity() : 0, value.has_value() ? value->raw_identity() : 0);
     }();
 
-    if (!namespace_.has_value() && is_form_associated_element()) {
-        form_node_attribute_changed(name, value);
-        form_associated_element_attribute_changed(name, old_value, value, namespace_);
-        if (name == HTML::AttributeNames::disabled) {
-            if (auto* input = as_if<HTMLInputElement>(*this))
-                Painting::push_form_control_paint_facts(*input);
-            set_needs_repaint();
-        }
-    }
+    // NB: libweb_rust runs the attribute change steps of form-associated elements, see Rust/src/html/form_controls.rs.
+}
+
+void HTMLElement::disabled_state_may_have_changed()
+{
+    if (auto* input = as_if<HTMLInputElement>(*this))
+        Painting::push_form_control_paint_facts(*input);
+    set_needs_repaint();
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
@@ -1277,19 +1112,12 @@ void HTMLElement::inserted()
         set_subtree_inertness(true);
 
     if (is_form_associated_element()) {
-        form_node_was_inserted();
-        form_associated_element_was_inserted();
+        // NB: libweb_rust runs the insertion steps of a form-associated element, see Rust/src/html/form_owner.rs.
+        DOM::RustFFI::rust_html_form_associated_element_was_inserted(this);
 
         // The control brought its constraints into a form and whatever fieldsets are above it, and
-        // `:invalid` on either of those is a statement about the controls under it. Published here
-        // rather than in form_associated_element_was_inserted(), which subclasses override without
-        // calling up.
+        // `:invalid` on either of those is a statement about the controls under it.
         CSS::Invalidation::invalidate_style_after_validity_change(*this);
-
-        // Whether the placeholder shows is decided by the control's value, which a text control
-        // keeps in the shadow tree that form_associated_element_was_inserted() has just built. The
-        // state published as the element connected was read before that existed.
-        CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
     }
 }
 
@@ -1349,8 +1177,7 @@ GC::Ptr<DOM::NodeList> HTMLElement::labels()
     auto& labels = ensure_html_element_rare_data().labels;
     if (!labels) {
         auto filter = GC::create_function(heap(), GC::captures(*this), [](HTMLElement const& element, DOM::Node const& node) {
-            auto const* label_element = as_if<HTMLLabelElement>(node);
-            return label_element && label_element->control().ptr() == &element;
+            return is<HTMLLabelElement>(node) && DOM::RustFFI::rust_html_label_control(&node) == &element;
         });
         labels = DOM::LiveNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::Labels);
     }
@@ -1358,87 +1185,53 @@ GC::Ptr<DOM::NodeList> HTMLElement::labels()
     return labels;
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-hidden
-Variant<bool, double, Utf16String, Empty> HTMLElement::hidden() const
-{
-    // 1. If the hidden attribute is in the hidden until found state, then return "until-found".
-    auto const& hidden = get_attribute(HTML::AttributeNames::hidden);
-    if (hidden.has_value() && hidden->equals_ignoring_ascii_case(u"until-found"sv))
-        return "until-found"_utf16;
-    // 2. If the hidden attribute is set, then return true.
-    if (hidden.has_value())
-        return true;
-    // 3. Return false.
-    return false;
-}
-
-void HTMLElement::set_hidden(Variant<bool, double, Utf16String, Empty> const& given_value)
-{
-    // 1. If the given value is a string that is an ASCII case-insensitive match for "until-found", then set the hidden attribute to "until-found".
-    if (given_value.has<Utf16String>()) {
-        auto const& string = given_value.get<Utf16String>();
-        if (string.equals_ignoring_ascii_case(u"until-found"sv)) {
-            set_attribute_value(HTML::AttributeNames::hidden, "until-found"_utf16);
-            return;
-        }
-        // 3. Otherwise, if the given value is the empty string, then remove the hidden attribute.
-        if (string.is_empty()) {
-            remove_attribute(HTML::AttributeNames::hidden);
-            return;
-        }
-    }
-    // 2. Otherwise, if the given value is false, then remove the hidden attribute.
-    else if (given_value.has<bool>()) {
-        if (!given_value.get<bool>()) {
-            remove_attribute(HTML::AttributeNames::hidden);
-            return;
-        }
-    }
-    // 5. Otherwise, if the given value is 0, then remove the hidden attribute.
-    // 6. Otherwise, if the given value is NaN, then remove the hidden attribute.
-    else if (given_value.has<double>()) {
-        auto const& double_value = given_value.get<double>();
-        if (double_value == 0 || isnan(double_value)) {
-            remove_attribute(HTML::AttributeNames::hidden);
-            return;
-        }
-    }
-    // 4. Otherwise, if the given value is null, then remove the hidden attribute.
-    else if (given_value.has<Empty>()) {
-        remove_attribute(HTML::AttributeNames::hidden);
-        return;
-    }
-    // 7. Otherwise, set the hidden attribute to the empty string.
-    set_attribute_value(HTML::AttributeNames::hidden, ""_utf16);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-click
 void HTMLElement::click()
 {
-    // 1. If this element is a form control that is disabled, then return.
-    if (is_disabled_form_control())
-        return;
-
-    // 2. If this element's click in progress flag is set, then return.
-    if (m_click_in_progress)
-        return;
-
-    // 3. Set this element's click in progress flag.
-    m_click_in_progress = true;
-
-    // 4. Fire a synthetic pointer event named click at this element, with the not trusted flag set.
-    fire_a_synthetic_pointer_event(HTML::EventNames::click, *this, NotTrusted::Yes);
-
-    // 5. Unset this element's click in progress flag.
-    m_click_in_progress = false;
+    DOM::RustFFI::rust_html_element_click(this);
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
-bool HTMLElement::is_form_associated_custom_element() const
+// https://html.spec.whatwg.org/multipage/forms.html#category-label
+bool HTMLElement::input_element_is_labelable() const
 {
-    // An autonomous custom element is called a form-associated custom element if the element is associated with a
-    // custom element definition whose form-associated field is set to true.
-    return custom_element_definition() && custom_element_definition()->form_associated();
+    return static_cast<HTMLInputElement const&>(*this).type_state() != HTMLInputElement::TypeAttributeState::Hidden;
+}
+
+// https://drafts.csswg.org/css-ui/#devolvable
+bool HTMLElement::input_element_is_devolvable_widget() const
+{
+    auto const& input = static_cast<HTMLInputElement const&>(*this);
+    using TypeAttributeState = HTMLInputElement::TypeAttributeState;
+    switch (input.type_state()) {
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-a-text-entry-widget
+    // An input element whose type attribute is in the Text, Telephone, URL, or Email state, is a devolvable widget.
+    case TypeAttributeState::Text:
+    case TypeAttributeState::Telephone:
+    case TypeAttributeState::URL:
+    case TypeAttributeState::Email:
+    // An input element whose type attribute is in the Search state is a devolvable widget.
+    case TypeAttributeState::Search:
+    // An input element whose type attribute is in the Password state is a devolvable widget.
+    case TypeAttributeState::Password:
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-input-element-as-domain-specific-widgets
+    // An input element whose type attribute is in the Date state is a devolvable widget [...]
+    // An input element whose type attribute is in the Month state is a devolvable widget [...]
+    // An input element whose type attribute is in the Week state is a devolvable widget [...]
+    // An input element whose type attribute is in the Time state is a devolvable widget [...]
+    // An input element whose type attribute is in the Local Date and Time state is a devolvable widget [...]
+    // An input element whose type attribute is in the Number state is a devolvable widget [...]
+    case TypeAttributeState::Date:
+    case TypeAttributeState::Month:
+    case TypeAttributeState::Week:
+    case TypeAttributeState::Time:
+    case TypeAttributeState::LocalDateAndTime:
+    case TypeAttributeState::Number:
+        return true;
+    default:
+        // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
+        // When an element uses button layout, it is a devolvable widget [...]
+        return input.uses_button_layout();
+    }
 }
 
 OrderedHashMap<Utf16FlyString, Utf16String>& HTMLElement::internal_content_attribute_map()
@@ -1457,6 +1250,11 @@ Optional<Utf16String> HTMLElement::internal_content_attribute(Utf16FlyString con
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
 Optional<Utf16String> HTMLElement::default_aria_state_or_property_value(Utf16FlyString const& state_or_property) const
 {
+    // https://w3c.github.io/html-aam/#el-h1-h6
+    // NB: The default aria-level of a heading element is the number in its tag name.
+    if (state_or_property == ARIA::AttributeNames::aria_level && is<HTMLHeadingElement>(*this))
+        return Utf16String::formatted("{}", local_name().code_unit_at(1) - '0');
+
     // Similarly, for a custom element element, the default ARIA state and property semantics, for a state or property
     // named stateOrProperty, are determined as follows:
     if (!is_custom())
@@ -1521,8 +1319,191 @@ Optional<GC::RootVector<GC::Ref<DOM::Element>>> HTMLElement::default_aria_state_
     return {};
 }
 
+// The default ARIA role of every element of the class `class_id`, for a class whose elements all have the same one.
+static Optional<ARIA::Role> default_role_of_class(DOM::NodeClassId class_id)
+{
+    using enum DOM::NodeClassId;
+    switch (class_id) {
+    // https://www.w3.org/TR/html-aria/#el-body
+    case HTMLBodyElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-button
+    case HTMLButtonElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-data
+    case HTMLDataElement:
+        return ARIA::Role::generic;
+    case HTMLDataListElement:
+        return ARIA::Role::listbox;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLDetailsElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-dialog
+    case HTMLDialogElement:
+        return ARIA::Role::dialog;
+    // https://www.w3.org/TR/html-aria/#el-div
+    case HTMLDivElement:
+        return ARIA::Role::generic;
+    case HTMLFieldSetElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-form
+    case HTMLFormElement:
+        return ARIA::Role::form;
+    // https://www.w3.org/TR/html-aria/#el-h1-h6
+    case HTMLHeadingElement:
+        return ARIA::Role::heading;
+    // https://www.w3.org/TR/html-aria/#el-hr
+    case HTMLHRElement:
+        return ARIA::Role::separator;
+    // https://www.w3.org/TR/html-aria/#el-html
+    case HTMLHtmlElement:
+        return ARIA::Role::document;
+    // https://www.w3.org/TR/html-aria/#el-menu
+    case HTMLMenuElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-meter
+    case HTMLMeterElement:
+        return ARIA::Role::meter;
+    // https://www.w3.org/TR/html-aria/#el-ol
+    case HTMLOListElement:
+        return ARIA::Role::list;
+    // https://www.w3.org/TR/html-aria/#el-optgroup
+    case HTMLOptGroupElement:
+        return ARIA::Role::group;
+    // https://www.w3.org/TR/html-aria/#el-option
+    // TODO: Only an option element that is in a list of options or that represents a suggestion in a datalist should
+    //       return option.
+    case HTMLOptionElement:
+        return ARIA::Role::option;
+    // https://www.w3.org/TR/html-aria/#el-output
+    case HTMLOutputElement:
+        return ARIA::Role::status;
+    // https://www.w3.org/TR/html-aria/#el-p
+    case HTMLParagraphElement:
+        return ARIA::Role::paragraph;
+    // https://www.w3.org/TR/html-aria/#el-pre
+    case HTMLPreElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-progress
+    case HTMLProgressElement:
+        return ARIA::Role::progressbar;
+    // https://www.w3.org/TR/html-aria/#el-selectedcontent
+    case HTMLSelectedContentElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-span
+    case HTMLSpanElement:
+        return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-details
+    case HTMLSummaryElement:
+        return ARIA::Role::button;
+    // https://www.w3.org/TR/html-aria/#el-caption
+    case HTMLTableCaptionElement:
+        return ARIA::Role::caption;
+    // https://www.w3.org/TR/html-aria/#el-table
+    case HTMLTableElement:
+        return ARIA::Role::table;
+    // https://www.w3.org/TR/html-aria/#el-tr
+    case HTMLTableRowElement:
+        return ARIA::Role::row;
+    // https://www.w3.org/TR/html-aria/#el-tbody
+    // https://www.w3.org/TR/html-aria/#el-tfoot
+    // https://www.w3.org/TR/html-aria/#el-thead
+    case HTMLTableSectionElement:
+        return ARIA::Role::rowgroup;
+    // https://www.w3.org/TR/html-aria/#el-textarea
+    case HTMLTextAreaElement:
+        return ARIA::Role::textbox;
+    // https://www.w3.org/TR/html-aria/#el-time
+    case HTMLTimeElement:
+        return ARIA::Role::time;
+    // https://www.w3.org/TR/html-aria/#el-ul
+    case HTMLUListElement:
+        return ARIA::Role::list;
+    default:
+        return {};
+    }
+}
+
 Optional<ARIA::Role> HTMLElement::default_role() const
 {
+    // NB: A class whose elements' default role hangs on nothing but their class has no default_role() of its own. Being
+    //     a customized built-in element changes none of those roles.
+    if (auto role = default_role_of_class(node_class_id()); role.has_value())
+        return role;
+
+    if (is_html_anchor_element() || is_html_area_element()) {
+        // https://www.w3.org/TR/html-aria/#el-a-no-href
+        // https://www.w3.org/TR/html-aria/#el-area-no-href
+        if (!hyperlink_href().is_empty())
+            return ARIA::Role::link;
+        // https://www.w3.org/TR/html-aria/#el-a
+        // https://www.w3.org/TR/html-aria/#el-area
+        return ARIA::Role::generic;
+    }
+
+    // https://www.w3.org/TR/html-aria/#el-li
+    if (is_html_li_element()) {
+        for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+            if (ancestor->role_or_default() == ARIA::Role::list)
+                return ARIA::Role::listitem;
+        }
+        // https://w3c.github.io/core-aam/#roleMappingComputedRole
+        // When an element has a role but is not contained in the required context (for example, an orphaned listitem
+        // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
+        // computedrole as if the ignored role token had not been included.
+        return ARIA::Role::none;
+    }
+
+    if (node_class_id() == DOM::NodeClassId::HTMLTableCellElement) {
+        // A cell that isn't in a table (one a script inserted into some other element, e.g.) has none of the roles below.
+        auto const* table_element = first_ancestor_of_type<HTMLTableElement>();
+        if (!table_element)
+            return {};
+
+        if (local_name() == TagNames::th) {
+            // https://w3c.github.io/html-aam/#el-th-columnheader
+            // th (is a column header or column group header): columnheader role
+            // https://w3c.github.io/html-aam/#el-th-rowheader
+            // th (is a row header or row group header): rowheader role
+            // Which of those a th is, the HTML table model derives from its scope attribute: A header cell "is said to be a
+            // column header if any of the following are true: the cell's scope attribute is in the Column state; or the
+            // cell's scope attribute is in the Auto state, and there are no data cells in any of the cells covering slots
+            // with y-coordinates y .. y+height-1", and likewise "a row header if any of the following are true: the cell's
+            // scope attribute is in the Row state; or the cell's scope attribute is in the Auto state, the cell is not a
+            // column header, and there are no data cells in any of the cells covering slots with x-coordinates x ..
+            // x+width-1". The colgroup and rowgroup keywords make it a column group header or a row group header. Blink
+            // (AXNodeObject::DetermineTableCellRole), WebKit (AccessibilityNodeObject::isColumnHeader) and Gecko
+            // (HTMLTableHeaderCellAccessible::NativeRole) all map the four keywords this way before any heuristic.
+            // https://html.spec.whatwg.org/multipage/tables.html#column-header
+            auto scope = get_attribute_value(HTML::AttributeNames::scope);
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("col"sv, "colgroup"sv))
+                return ARIA::Role::columnheader;
+            if (scope.utf16_view().is_one_of_ignoring_ascii_case("row"sv, "rowgroup"sv))
+                return ARIA::Role::rowheader;
+            for (auto ancestor = parent_element(); ancestor; ancestor = ancestor->parent_element()) {
+                // AD-HOC: The ancestor checks here aren’t explicitly defined in the spec, but implicitly follow from what
+                // the spec does state, and from the physical placement/layout of elements. Also, the el-th and el-th-in-row
+                // tests at https://wpt.fyi/results/html-aam/table-roles.html require doing these ancestor checks — and
+                // implementing them causes the behavior to match that of other engines.
+                if (ancestor->local_name() == TagNames::thead)
+                    return ARIA::Role::columnheader;
+                if (ancestor->local_name() == TagNames::tbody)
+                    return ARIA::Role::rowheader;
+            }
+        }
+        // https://w3c.github.io/html-aam/#el-td
+        // https://w3c.github.io/html-aam/#el-th/
+        // (ancestor table element has table role)
+        if (table_element->role_or_default() == ARIA::Role::table)
+            return ARIA::Role::cell;
+        // https://w3c.github.io/html-aam/#el-td-gridcell
+        // https://w3c.github.io/html-aam/#el-th-gridcell
+        // (ancestor table element has grid or treegrid role)
+        if (first_is_one_of(table_element->role_or_default(), ARIA::Role::grid, ARIA::Role::gridcell))
+            return ARIA::Role::gridcell;
+        return {};
+    }
+
     // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
     // In addition to the rules there, for a custom element element, the default ARIA role semantics are determined as
     // follows:
@@ -1563,12 +1544,18 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-bdo
     if (local_name() == TagNames::bdo)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-blockquote
+    if (local_name() == TagNames::blockquote)
+        return ARIA::Role::blockquote;
     // https://www.w3.org/TR/html-aria/#el-code
     if (local_name() == TagNames::code)
         return ARIA::Role::code;
     // https://w3c.github.io/html-aam/#el-dd
     if (local_name() == TagNames::dd)
         return ARIA::Role::definition;
+    // https://www.w3.org/TR/html-aria/#el-del
+    if (local_name() == TagNames::del)
+        return ARIA::Role::deletion;
     // https://wpt.fyi/results/html-aam/dir-role.tentative.html
     if (local_name() == TagNames::dir)
         return ARIA::Role::list;
@@ -1614,6 +1601,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-i
     if (local_name() == TagNames::i)
         return ARIA::Role::generic;
+    // https://www.w3.org/TR/html-aria/#el-ins
+    if (local_name() == TagNames::ins)
+        return ARIA::Role::insertion;
     // https://www.w3.org/TR/html-aria/#el-main
     if (local_name() == TagNames::main)
         return ARIA::Role::main;
@@ -1623,6 +1613,9 @@ Optional<ARIA::Role> HTMLElement::default_role() const
     // https://www.w3.org/TR/html-aria/#el-nav
     if (local_name() == TagNames::nav)
         return ARIA::Role::navigation;
+    // https://www.w3.org/TR/html-aria/#el-q
+    if (local_name() == TagNames::q)
+        return ARIA::Role::generic;
     // https://www.w3.org/TR/html-aria/#el-s
     if (local_name() == TagNames::s)
         return ARIA::Role::deletion;
@@ -1698,911 +1691,14 @@ WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
     return { internals };
 }
 
-Optional<Utf16FlyString> HTMLElement::popover_value_to_state(Optional<Utf16View> value)
-{
-    if (!value.has_value())
-        return {};
-
-    if (value->is_empty() || value->equals_ignoring_ascii_case(u"auto"sv))
-        return "auto"_utf16_fly_string;
-
-    if (value->equals_ignoring_ascii_case(u"hint"sv))
-        return "hint"_utf16_fly_string;
-
-    return "manual"_utf16_fly_string;
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#dom-popover
-Optional<Utf16FlyString> HTMLElement::popover() const
-{
-    // FIXME: This should probably be `Reflect` in the IDL.
-    // The popover IDL attribute must reflect the popover attribute, limited to only known values.
-    auto value = get_attribute(HTML::AttributeNames::popover);
-    return popover_value_to_state(optional_utf16_view(value));
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#dom-popover
-void HTMLElement::set_popover(Optional<Utf16String> value)
-{
-    // FIXME: This should probably be `Reflect` in the IDL.
-    // The popover IDL attribute must reflect the popover attribute, limited to only known values.
-    if (value.has_value())
-        set_attribute_value(HTML::AttributeNames::popover, value.release_value());
-    else
-        remove_attribute(HTML::AttributeNames::popover);
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#check-popover-validity
-// https://whatpr.org/html/9457/popover.html#check-popover-validity
-WebIDL::ExceptionOr<bool> HTMLElement::check_popover_validity(ExpectedToBeShowing expected_to_be_showing, ThrowExceptions throw_exceptions, GC::Ptr<DOM::Document> expected_document, IgnoreDomState ignore_dom_state)
-{
-    // 1. If ignoreDomState is false and element's popover attribute is in the No Popover state, then:
-    if (ignore_dom_state == IgnoreDomState::No && !popover().has_value()) {
-        // 1.1. If throwExceptions is true, then throw a "NotSupportedError" DOMException.
-        if (throw_exceptions == ThrowExceptions::Yes)
-            return WebIDL::NotSupportedError::create("Element is not a popover"_utf16);
-        // 1.2. Return false.
-        return false;
-    }
-
-    // 2. If any of the following are true:
-    // - expectedToBeShowing is true and element's popover visibility state is not showing; or
-    // - expectedToBeShowing is false and element's popover visibility state is not hidden,
-    if ((expected_to_be_showing == ExpectedToBeShowing::Yes && m_popover_visibility_state != PopoverVisibilityState::Showing) || (expected_to_be_showing == ExpectedToBeShowing::No && m_popover_visibility_state != PopoverVisibilityState::Hidden)) {
-        // then return false.
-        return false;
-    }
-
-    // 3. If any of the following are true:
-    // - ignoreDomState is false and element is not connected;
-    // - element's node document is not fully active;
-    // - ignoreDomState is false and expectedDocument is not null and element's node document is not expectedDocument;
-    // - element is a dialog element and its is modal flag is set to true; or
-    // - FIXME: element's fullscreen flag is set,
-    // then:
-    // 3.1 If throwExceptions is true, then throw an "InvalidStateError" DOMException.
-    // 3.2 Return false.
-
-    if ((ignore_dom_state == IgnoreDomState::No && !is_connected())
-        || !document().is_fully_active()
-        || (ignore_dom_state == IgnoreDomState::No && expected_document && &document() != expected_document.ptr())
-        || (is<HTMLDialogElement>(*this) && as<HTMLDialogElement>(*this).is_modal())) {
-        if (throw_exceptions == ThrowExceptions::Yes)
-            return WebIDL::InvalidStateError::create("Element is not in a valid state to show a popover"_utf16);
-        return false;
-    }
-
-    // 4. Return true.
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#dom-showpopover
-WebIDL::ExceptionOr<void> HTMLElement::show_popover(ShowPopoverOptions const& options)
-{
-    // 1. Let source be options["source"] if it exists; otherwise, null.
-    auto source = options.source;
-    // 2. Run show popover given this, true, and source.
-    return show_popover(ThrowExceptions::Yes, source);
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#show-popover
-// https://whatpr.org/html/9457/popover.html#show-popover
-WebIDL::ExceptionOr<void> HTMLElement::show_popover(ThrowExceptions throw_exceptions, GC::Ptr<HTMLElement> source)
-{
-    // 1. If the result of running check popover validity given element, false, throwExceptions, null and false is false, then return.
-    if (!TRY(check_popover_validity(ExpectedToBeShowing::No, throw_exceptions, nullptr, IgnoreDomState::No)))
-        return {};
-
-    auto& rare_data = ensure_html_element_rare_data();
-
-    // 2. Let document be element's node document.
-    auto& document = this->document();
-
-    // 3. Assert: element's popover trigger is null.
-    VERIFY(!rare_data.popover_trigger);
-
-    // 4. Assert: element is not in document's top layer.
-    VERIFY(!in_top_layer());
-
-    // 5. Let nestedShow be element's popover showing or hiding.
-    auto nested_show = m_popover_showing_or_hiding;
-
-    // 6. Let fireEvents be the boolean negation of nestedShow.
-    FireEvents fire_events = nested_show ? FireEvents::No : FireEvents::Yes;
-
-    // 7. Set element's popover showing or hiding to true.
-    m_popover_showing_or_hiding = true;
-
-    // 8. Let cleanupShowingFlag be the following steps:
-    auto cleanup_showing_flag = [&nested_show, this] {
-        // 8.1. If nestedShow is false, then set element's popover showing or hiding to false.
-        if (!nested_show)
-            m_popover_showing_or_hiding = false;
-    };
-
-    // 9. If the result of firing an event named beforetoggle, using ToggleEvent, with the cancelable attribute
-    //    initialized to true, the oldState attribute initialized to "closed", the newState attribute initialized to
-    //    "open" at element, and the source attribute initialized to source at element is false,
-    //    then run cleanupShowingFlag and return.
-    if (!dispatch_event(create_toggle_event(relevant_realm(*this), HTML::EventNames::beforetoggle, { .cancelable = true }, "closed"_utf16_fly_string, "open"_utf16_fly_string, source))) {
-        cleanup_showing_flag();
-        return {};
-    }
-
-    // 10. If the result of running check popover validity given element, false, throwExceptions, document, and false is false, then run cleanupShowingFlag and return.
-    if (!TRY(check_popover_validity(ExpectedToBeShowing::No, throw_exceptions, document, IgnoreDomState::No))) {
-        cleanup_showing_flag();
-        return {};
-    }
-
-    // 11. Let shouldRestoreFocus be false.
-    auto should_restore_focus = FocusPreviousElement::No;
-
-    // 12. Let originalType be the current state of element's popover attribute.
-    auto original_type = popover();
-
-    // 13. Let stackToAppendTo be null.
-    enum class StackToAppendTo : u8 {
-        Null,
-        Auto,
-        Hint,
-    };
-    StackToAppendTo stack_to_append_to = StackToAppendTo::Null;
-
-    // NB: Steps 14 and 15 are implemented inside step 17 instead, see note below.
-
-    // 16. If originalType is the Auto state, then:
-    if (original_type == u"auto"sv) {
-        // 1. Run close entire popover list given document's showing hint popover list, shouldRestoreFocus, and fireEvents.
-        close_entire_popover_list(document.showing_hint_popover_list(), should_restore_focus, fire_events);
-
-        // 2. Let ancestor be the result of running the topmost popover ancestor algorithm given element, document's showing auto popover list, source, and true.
-        Variant<GC::Ptr<HTMLElement>, GC::Ptr<DOM::Document>> ancestor = topmost_popover_ancestor(this, document.showing_auto_popover_list(), source, IsPopover::Yes);
-
-        // 3. If ancestor is null, then set ancestor to document.
-        if (!ancestor.get<GC::Ptr<HTMLElement>>())
-            ancestor = GC::Ptr(document);
-
-        // 4. Run hide all popovers until given ancestor, shouldRestoreFocus, and fireEvents.
-        hide_all_popovers_until(ancestor, should_restore_focus, fire_events);
-
-        // 5. Set stackToAppendTo to "auto".
-        stack_to_append_to = StackToAppendTo::Auto;
-    }
-
-    // 17. If originalType is the hint state, then:
-    if (original_type == u"hint"sv) {
-
-        // AD-HOC: Steps 14 and 15 have been moved here to avoid hitting the `popover != manual` assertion in the topmost popover ancestor algorithm.
-        // Spec issue: https://github.com/whatwg/html/issues/10988.
-        // 14. Let autoAncestor be the result of running the topmost popover ancestor algorithm given element, document's showing auto popover list, invoker, and true.
-        auto auto_ancestor = topmost_popover_ancestor(this, document.showing_auto_popover_list(), source, IsPopover::Yes);
-
-        // 15. Let hintAncestor be the result of running the topmost popover ancestor algorithm given element, document's showing hint popover list, invoker, and true.
-        auto hint_ancestor = topmost_popover_ancestor(this, document.showing_hint_popover_list(), source, IsPopover::Yes);
-
-        // 1. If hintAncestor is not null, then:
-        if (hint_ancestor) {
-            // 1. Run hide all popovers until given hintAncestor, shouldRestoreFocus, and fireEvents.
-            hide_all_popovers_until(hint_ancestor, should_restore_focus, fire_events);
-
-            // 2. Set stackToAppendTo to "hint".
-            stack_to_append_to = StackToAppendTo::Hint;
-        }
-        // 2. Otherwise:
-        else {
-            // 1. Run close entire popover list given document's showing hint popover list, shouldRestoreFocus, and fireEvents.
-            close_entire_popover_list(document.showing_hint_popover_list(), should_restore_focus, fire_events);
-
-            // 2. If autoAncestor is not null, then:
-            if (auto_ancestor) {
-                // 1. Run hide all popovers until given autoAncestor, shouldRestoreFocus, and fireEvents.
-                hide_all_popovers_until(auto_ancestor, should_restore_focus, fire_events);
-
-                // 2. Set stackToAppendTo to "auto".
-                stack_to_append_to = StackToAppendTo::Auto;
-            }
-            // 3. Otherwise, set stackToAppendTo to "hint".
-            else {
-                stack_to_append_to = StackToAppendTo::Hint;
-            }
-        }
-    }
-
-    // 18. If originalType is auto or hint, then:
-    if (original_type.has_value() && original_type.value().is_one_of(u"auto"sv, u"hint"sv)) {
-        // 1. Assert: stackToAppendTo is not null.
-        VERIFY(stack_to_append_to != StackToAppendTo::Null);
-
-        // 2. If originalType is not equal to the value of element's popover attribute, then:
-        if (original_type != popover()) {
-            // 1. If throwExceptions is true, then throw an "InvalidStateError" DOMException.
-            if (throw_exceptions == ThrowExceptions::Yes)
-                return WebIDL::InvalidStateError::create("Element is not in a valid state to show a popover"_utf16);
-
-            // 2. Return.
-            return {};
-        }
-
-        // 3. If the result of running check popover validity given element, false, throwExceptions, document, and false is false, then run cleanupShowingFlag and return.
-        if (!TRY(check_popover_validity(ExpectedToBeShowing::No, throw_exceptions, document, IgnoreDomState::No))) {
-            cleanup_showing_flag();
-            return {};
-        }
-
-        // 4. If the result of running topmost auto or hint popover on document is null, then set shouldRestoreFocus to true.
-        if (!document.topmost_auto_or_hint_popover())
-            should_restore_focus = FocusPreviousElement::Yes;
-
-        // 5. If stackToAppendTo is "auto":
-        if (stack_to_append_to == StackToAppendTo::Auto) {
-            // 1. Assert: document's showing auto popover list does not contain element.
-            VERIFY(!document.showing_auto_popover_list().contains_slow(GC::Ref(*this)));
-
-            // AD-HOC: Append element to the document's showing auto popover list.
-            // Spec issue: https://github.com/whatwg/html/issues/11007
-            document.showing_auto_popover_list().append(*this);
-
-            // 2. Set element's opened in popover mode to "auto".
-            rare_data.opened_in_popover_mode = "auto"_utf16_fly_string;
-        }
-        // Otherwise:
-        else {
-            // 1. Assert: stackToAppendTo is "hint".
-            VERIFY(stack_to_append_to == StackToAppendTo::Hint);
-
-            // 2. Assert: document's showing hint popover list does not contain element.
-            VERIFY(!document.showing_hint_popover_list().contains_slow(GC::Ref(*this)));
-
-            // AD-HOC: Append element to the document's showing hint popover list.
-            // Spec issue: https://github.com/whatwg/html/issues/11007
-            document.showing_hint_popover_list().append(*this);
-
-            // 3. Set element's opened in popover mode to "hint".
-            rare_data.opened_in_popover_mode = "hint"_utf16_fly_string;
-        }
-
-        // 6. Set element's popover close watcher to the result of establishing a close watcher given element's relevant global object, with:
-        // - cancelAction being to return true.
-        // NB: We simply don't add an event listener for the cancel action.
-        // - closeAction being to hide a popover given element, true, true, false, and null.
-        auto close_callback_function = JS::NativeFunction::create(
-            HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
-                MUST(self.hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::No, IgnoreDomState::No, nullptr));
-
-                return JS::js_undefined();
-            }),
-            0, Utf16FlyString {}, &HTML::relevant_realm(*this));
-        auto close_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*close_callback_function, HTML::relevant_realm(*this));
-        // - getEnabledState being to return true.
-        auto get_enabled_state = GC::create_function(GC::Heap::the(), [] { return true; });
-
-        rare_data.popover_close_watcher = CloseWatcher::establish(*document.window(), move(get_enabled_state));
-        rare_data.popover_close_watcher->add_event_listener_without_options(HTML::EventNames::close, DOM::IDLEventListener::create(close_callback));
-    }
-    // 19. Set element's previously focused element to null.
-    rare_data.previously_focused_element = nullptr;
-    // 20. Let originallyFocusedElement be document's focused area of the document's DOM anchor.
-    auto originally_focused_element = document.focused_area();
-    // NB: A null focused area represents viewport focus.
-    if (!originally_focused_element)
-        originally_focused_element = &document;
-    // 21. Add an element to the top layer given element.
-    document.add_an_element_to_the_top_layer(*this);
-    // 22. Set element's popover visibility state to showing.
-    set_popover_visibility_state(PopoverVisibilityState::Showing);
-    // 23. Set element's popover trigger to source.
-    rare_data.popover_trigger = source;
-    // 24. Set element's implicit anchor element to source.
-    set_implicit_anchor_element(source);
-    // 25. Run the popover focusing steps given element.
-    run_popover_focusing_steps(*this);
-    // 26. If shouldRestoreFocus is true and element's popover attribute is not in the No Popover state, then set element's previously focused element to originallyFocusedElement.
-    if (should_restore_focus == FocusPreviousElement::Yes && popover().has_value())
-        rare_data.previously_focused_element = originally_focused_element;
-    // 27. Queue a popover toggle event task given element, "closed", "open", and source.
-    queue_a_popover_toggle_event_task("closed"_utf16_fly_string, "open"_utf16_fly_string, source);
-    // 28. Run cleanupShowingFlag.
-    cleanup_showing_flag();
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#dom-hidepopover
-// https://whatpr.org/html/9457/popover.html#dom-hidepopover
-WebIDL::ExceptionOr<void> HTMLElement::hide_popover_for_bindings()
-{
-    // The hidePopover() method steps are to run the hide popover algorithm given this, true, true, true, false, and null.
-    return hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::Yes, IgnoreDomState::No, nullptr);
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#hide-popover-algorithm
-// https://whatpr.org/html/9457/popover.html#hide-popover-algorithm
-WebIDL::ExceptionOr<void> HTMLElement::hide_popover(FocusPreviousElement focus_previous_element, FireEvents fire_events, ThrowExceptions throw_exceptions, IgnoreDomState ignore_dom_state, GC::Ptr<HTMLElement> source)
-{
-    // 1. If the result of running check popover validity given element, true, throwExceptions, null and ignoreDomState is false, then return.
-    if (!TRY(check_popover_validity(ExpectedToBeShowing::Yes, throw_exceptions, nullptr, ignore_dom_state)))
-        return {};
-
-    auto& rare_data = ensure_html_element_rare_data();
-
-    // 2. Let document be element's node document.
-    auto& document = this->document();
-
-    // 3. Let nestedHide be element's popover showing or hiding.
-    auto nested_hide = m_popover_showing_or_hiding;
-
-    // 4. Set element's popover showing or hiding to true.
-    m_popover_showing_or_hiding = true;
-
-    // 5. If nestedHide is true, then set fireEvents to false.
-    if (nested_hide)
-        fire_events = FireEvents::No;
-
-    // 6. Let cleanupSteps be the following steps:
-    auto cleanup_steps = [&nested_hide, &rare_data, this] {
-        // 6.1. If nestedHide is false, then set element's popover showing or hiding to false.
-        if (!nested_hide)
-            m_popover_showing_or_hiding = false;
-        // 6.2. If element's popover close watcher is not null, then:
-        if (rare_data.popover_close_watcher) {
-            // 6.2.1. Destroy element's popover close watcher.
-            rare_data.popover_close_watcher->destroy();
-            // 6.2.2. Set element's popover close watcher to null.
-            rare_data.popover_close_watcher = nullptr;
-        }
-    };
-
-    // 7. If element's opened in popover mode is "auto" or "hint", then:
-    if (rare_data.opened_in_popover_mode.has_value() && rare_data.opened_in_popover_mode->is_one_of(u"auto"sv, u"hint"sv)) {
-        // 7.1. Run hide all popovers until given element, focusPreviousElement, and fireEvents.
-        hide_all_popovers_until(GC::Ptr(this), focus_previous_element, fire_events);
-
-        // 7.2. If the result of running check popover validity given element, true, throwExceptions, and ignoreDomState is false, then run cleanupSteps and return.
-        if (!TRY(check_popover_validity(ExpectedToBeShowing::Yes, throw_exceptions, nullptr, ignore_dom_state))) {
-            cleanup_steps();
-            return {};
-        }
-    }
-    // 8. Let autoPopoverListContainsElement be true if document's showing auto popover list's last item is element, otherwise false.
-    auto const& showing_popovers = document.showing_auto_popover_list();
-    bool auto_popover_list_contains_element = !showing_popovers.is_empty() && showing_popovers.last().ptr() == this;
-
-    // 9. If fireEvents is true:
-    if (fire_events == FireEvents::Yes) {
-        // 1. Fire an event named beforetoggle, using ToggleEvent, with the oldState attribute initialized to "open",
-        //    the newState attribute initialized to "closed", and the source attribute set to source at element.
-        dispatch_event(create_toggle_event(relevant_realm(*this), HTML::EventNames::beforetoggle, {}, "open"_utf16_fly_string, "closed"_utf16_fly_string, source));
-
-        // 2. If autoPopoverListContainsElement is true and document's showing auto popover list's last item is not
-        //    element, then run hide all popovers until given element, focusPreviousElement, and false.
-        if (auto_popover_list_contains_element && (showing_popovers.is_empty() || showing_popovers.last().ptr() != this))
-            hide_all_popovers_until(GC::Ptr(this), focus_previous_element, FireEvents::No);
-
-        // 3. If the result of running check popover validity given element, true, throwExceptions, null, and
-        //    ignoreDomState is false, then run cleanupSteps and return.
-        if (!TRY(check_popover_validity(ExpectedToBeShowing::Yes, throw_exceptions, nullptr, ignore_dom_state))) {
-            cleanup_steps();
-            return {};
-        }
-        // 9.4. Request an element to be removed from the top layer given element.
-        document.request_an_element_to_be_remove_from_the_top_layer(*this);
-
-        // 9.5. Set element's implicit anchor element to null.
-        set_implicit_anchor_element(nullptr);
-    }
-    // 10. Otherwise, remove an element from the top layer immediately given element.
-    else {
-        document.remove_an_element_from_the_top_layer_immediately(*this);
-        set_implicit_anchor_element(nullptr);
-    }
-
-    // AD-HOC: The following block of code is all ad-hoc.
-    // Spec issue: https://github.com/whatwg/html/issues/11007
-
-    // If element's opened in popover mode is "auto" or "hint":
-    if (rare_data.opened_in_popover_mode.has_value() && rare_data.opened_in_popover_mode->is_one_of(u"auto"sv, u"hint"sv)) {
-        // If document's showing hint popover list's last item is element:
-        auto& hint_popovers = document.showing_hint_popover_list();
-        if (!hint_popovers.is_empty() && hint_popovers.last().ptr() == this) {
-            // Assert: element's opened in popover mode is "hint".
-            VERIFY(rare_data.opened_in_popover_mode == u"hint"sv);
-
-            // Remove the last item from document's showing hint popover list.
-            hint_popovers.remove(hint_popovers.size() - 1);
-        }
-        // Otherwise:
-        else {
-            // Assert: document's showing auto popover list's last item is element.
-            auto& auto_popovers = document.showing_auto_popover_list();
-            VERIFY(!auto_popovers.is_empty() && auto_popovers.last().ptr() == this);
-
-            // Remove the last item from document's showing auto popover list.
-            auto_popovers.remove(auto_popovers.size() - 1);
-        }
-    }
-
-    // 11. Set element's popover trigger to null.
-    rare_data.popover_trigger = nullptr;
-
-    // 12. Set element's opened in popover mode to null.
-    rare_data.opened_in_popover_mode = {};
-
-    // 13. Set element's popover visibility state to hidden.
-    set_popover_visibility_state(PopoverVisibilityState::Hidden);
-
-    // 14. If fireEvents is true, then queue a popover toggle event task given element, "open", "closed", and source.
-    if (fire_events == FireEvents::Yes)
-        queue_a_popover_toggle_event_task("open"_utf16_fly_string, "closed"_utf16_fly_string, source);
-
-    // 15. Let previouslyFocusedElement be element's previously focused element.
-    auto previously_focused_element = rare_data.previously_focused_element;
-
-    // 16. If previouslyFocusedElement is not null, then:
-    if (previously_focused_element) {
-        // 1. Set element's previously focused element to null.
-        rare_data.previously_focused_element = nullptr;
-
-        // 2. If focusPreviousElement is true and document's focused area of the document's DOM anchor is a
-        //    shadow-including inclusive descendant of element, then run the focusing steps for
-        //    previouslyFocusedElement; the viewport should not be scrolled by doing this step.
-        auto focused_element = document.focused_area();
-        if (focus_previous_element == FocusPreviousElement::Yes && focused_element && focused_element->is_shadow_including_inclusive_descendant_of(*this))
-            run_focusing_steps(previously_focused_element, nullptr, FocusTrigger::Other, ScrollIntoView::No);
-    }
-
-    // 17. Run cleanupSteps.
-    cleanup_steps();
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#dom-togglepopover
-// https://whatpr.org/html/9457/popover.html#dom-togglepopover
-WebIDL::ExceptionOr<bool> HTMLElement::toggle_popover(TogglePopoverOptionsOrForceBoolean const& options)
-{
-    // 1. Let force be null.
-    Optional<bool> force;
-    GC::Ptr<HTMLElement> source;
-
-    // 2. If options is a boolean, set force to options.
-    options.visit(
-        [&force](bool forceBool) {
-            force = forceBool;
-        },
-        [&force, &source](TogglePopoverOptions const& options) {
-            // 3. Otherwise, if options["force"] exists, set force to options["force"].
-            force = options.force;
-            // 4. Let source be options["source"] if it exists; otherwise, null.
-            source = options.source;
-        });
-
-    // 5. If this's popover visibility state is showing, and force is null or false, then run the hide popover algorithm given this, true, true, true, false, and null.
-    if (popover_visibility_state() == PopoverVisibilityState::Showing && (!force.has_value() || !force.value()))
-        TRY(hide_popover(FocusPreviousElement::Yes, FireEvents::Yes, ThrowExceptions::Yes, IgnoreDomState::No, nullptr));
-    // 6. Otherwise, if force is not present or true, then run show popover given this true, and source.
-    else if (!force.has_value() || force.value())
-        TRY(show_popover(ThrowExceptions::Yes, source));
-    // 7. Otherwise:
-    else {
-        // 7.1 Let expectedToBeShowing be true if this's popover visibility state is showing; otherwise false.
-        ExpectedToBeShowing expected_to_be_showing = popover_visibility_state() == PopoverVisibilityState::Showing ? ExpectedToBeShowing::Yes : ExpectedToBeShowing::No;
-        // 7.2 Run check popover validity given expectedToBeShowing, true, null, and false.
-        TRY(check_popover_validity(expected_to_be_showing, ThrowExceptions::Yes, nullptr, IgnoreDomState::No));
-    }
-    // 8. Return true if this's popover visibility state is showing; otherwise false.
-    return popover_visibility_state() == PopoverVisibilityState::Showing;
-}
-
-// AD-HOC: This implementation checks "opened in popover mode" instead of the current popover state.
-// Spec issue: https://github.com/whatwg/html/issues/10996.
-// https://html.spec.whatwg.org/multipage/popover.html#hide-all-popovers-until
-void HTMLElement::hide_all_popovers_until(Variant<GC::Ptr<HTMLElement>, GC::Ptr<DOM::Document>> endpoint, FocusPreviousElement focus_previous_element, FireEvents fire_events)
-{
-    // To hide all popovers until, given an HTML element or Document endpoint, a boolean focusPreviousElement, and a boolean fireEvents:
-
-    // 1. If endpoint is an HTML element and endpoint is not in the popover showing state, then return.
-    if (endpoint.has<GC::Ptr<HTMLElement>>() && endpoint.get<GC::Ptr<HTMLElement>>()->popover_visibility_state() != PopoverVisibilityState::Showing)
-        return;
-
-    // 2. Let document be endpoint's node document.
-    auto const* document = endpoint.visit([](auto endpoint) { return &endpoint->document(); });
-
-    // 3. Assert: endpoint is a Document or endpoint's popover visibility state is showing.
-    VERIFY(endpoint.has<GC::Ptr<DOM::Document>>() || endpoint.get<GC::Ptr<HTMLElement>>()->popover_visibility_state() == PopoverVisibilityState::Showing);
-
-    // 4. Assert: endpoint is a Document or endpoint's popover attribute is in the auto state or endpoint's popover attribute is in the hint state.
-    VERIFY(endpoint.has<GC::Ptr<DOM::Document>>() || endpoint.get<GC::Ptr<HTMLElement>>()->opened_in_popover_mode()->is_one_of(u"auto"sv, u"hint"sv));
-
-    // 5. If endpoint is a Document:
-    if (endpoint.has<GC::Ptr<DOM::Document>>()) {
-        // 1. Run close entire popover list given document's showing hint popover list, focusPreviousElement, and fireEvents.
-        close_entire_popover_list(document->showing_hint_popover_list(), focus_previous_element, fire_events);
-
-        // 2. Run close entire popover list given document's showing auto popover list, focusPreviousElement, and fireEvents.
-        close_entire_popover_list(document->showing_auto_popover_list(), focus_previous_element, fire_events);
-
-        // 3. Return.
-        return;
-    }
-
-    // 6. If document's showing hint popover list contains endpoint:
-    auto endpoint_element = endpoint.get<GC::Ptr<HTMLElement>>();
-    if (document->showing_hint_popover_list().contains_slow(GC::Ref(*endpoint_element))) {
-        // 1. Assert: endpoint's popover attribute is in the hint state.
-        VERIFY(endpoint_element->opened_in_popover_mode() == u"hint"sv);
-
-        // 2. Run hide popover stack until given endpoint, document's showing hint popover list, focusPreviousElement, and fireEvents.
-        endpoint_element->hide_popover_stack_until(document->showing_hint_popover_list(), focus_previous_element, fire_events);
-
-        // 3. Return.
-        return;
-    }
-
-    // 7. Run close entire popover list given document's showing hint popover list, focusPreviousElement, and fireEvents.
-    close_entire_popover_list(document->showing_hint_popover_list(), focus_previous_element, fire_events);
-
-    // 8. If document's showing auto popover list does not contain endpoint, then return.
-    if (!document->showing_auto_popover_list().contains_slow(GC::Ref(*endpoint_element)))
-        return;
-
-    // 9. Run hide popover stack until given endpoint, document's showing auto popover list, focusPreviousElement, and fireEvents.
-    endpoint_element->hide_popover_stack_until(document->showing_auto_popover_list(), focus_previous_element, fire_events);
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#hide-popover-stack-until
-void HTMLElement::hide_popover_stack_until(Vector<GC::Ref<HTMLElement>> const& popover_list, FocusPreviousElement focus_previous_element, FireEvents fire_events)
-{
-    // To hide popover stack until, given an HTML element endpoint, a list popoverList, a boolean focusPreviousElement, and a boolean fireEvents:
-
-    // 1. Let repeatingHide be false.
-    bool repeating_hide = false;
-
-    // 2. Perform the following steps at least once:
-    do {
-        // 1. Let lastToHide be null.
-        GC::Ptr<HTMLElement> last_to_hide;
-
-        // 2. For each popover in popoverList:
-        // AD-HOC: This needs to be iterated in reverse because step 4 hides items in reverse.
-        for (auto const& popover : popover_list.in_reverse()) {
-            // 1. If popover is endpoint, then break.
-            if (popover.ptr() == this)
-                break;
-
-            // 2. Set lastToHide to popover.
-            last_to_hide = popover;
-        }
-
-        // 3. If lastToHide is null, then return.
-        if (!last_to_hide)
-            return;
-
-        // 4. While lastToHide's popover visibility state is showing:
-        while (last_to_hide->popover_visibility_state() == PopoverVisibilityState::Showing) {
-            // 1. Assert: popoverList is not empty.
-            VERIFY(!popover_list.is_empty());
-
-            // 2. Run the hide popover algorithm given the last item in popoverList, focusPreviousElement, fireEvents, false, and null.
-            MUST(popover_list.last()->hide_popover(focus_previous_element, fire_events, ThrowExceptions::No, IgnoreDomState::No, nullptr));
-        }
-
-        // 5. Assert: repeatingHide is false or popoverList's last item is endpoint.
-        VERIFY(!repeating_hide || popover_list.last().ptr() == this);
-
-        // 6. Set repeatingHide to true if popoverList contains endpoint and popoverList's last item is not endpoint, otherwise false.
-        repeating_hide = popover_list.contains_slow(GC::Ref(*this)) && popover_list.last().ptr() != this;
-
-        // 7. If repeatingHide is true, then set fireEvents to false.
-        if (repeating_hide)
-            fire_events = FireEvents::No;
-
-    } while (repeating_hide);
-    // and keep performing them while repeatingHide is true.
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#close-entire-popover-list
-void HTMLElement::close_entire_popover_list(Vector<GC::Ref<HTMLElement>> const& popover_list, FocusPreviousElement focus_previous_element, FireEvents fire_events)
-{
-    // To close entire popover list given a list popoverList, a boolean focusPreviousElement, and a boolean fireEvents:
-
-    // FIXME: If an event handler opens a new popover then this could be an infinite loop.
-    // 1. While popoverList is not empty:
-    while (!popover_list.is_empty()) {
-        // 1. Run the hide popover algorithm given popoverList's last item, focusPreviousElement, fireEvents, false, and null.
-        MUST(popover_list.last()->hide_popover(focus_previous_element, fire_events, ThrowExceptions::No, IgnoreDomState::No, nullptr));
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#topmost-popover-ancestor
-GC::Ptr<HTMLElement> HTMLElement::topmost_popover_ancestor(GC::Ptr<DOM::Node> new_popover_or_top_layer_element, Vector<GC::Ref<HTMLElement>> const& popover_list, GC::Ptr<HTMLElement> source, IsPopover is_popover)
-{
-    // To find the topmost popover ancestor, given a Node newPopoverOrTopLayerElement, a list popoverList, an HTML
-    // element or null source, and a boolean isPopover, perform the following steps. They return an HTML element or null.
-
-    // 1. If isPopover is true:
-    auto* new_popover = as_if<HTML::HTMLElement>(*new_popover_or_top_layer_element);
-    if (is_popover == IsPopover::Yes) {
-        // 1. Assert: newPopoverOrTopLayerElement is an HTML element.
-        VERIFY(new_popover);
-
-        // 2. Assert: newPopoverOrTopLayerElement's popover attribute is not in the No Popover state or the manual state.
-        VERIFY(!new_popover->popover().has_value() || new_popover->popover().value() != u"manual"sv);
-
-        // 3. Assert: newPopoverOrTopLayerElement's popover visibility state is not in the popover showing state.
-        VERIFY(new_popover->popover_visibility_state() != PopoverVisibilityState::Showing);
-    }
-    // 2. Otherwise:
-    else {
-        // 1. Assert: source is null.
-        VERIFY(!source);
-    }
-
-    // 3. Let popoverPositions be an empty ordered map.
-    GC::OrderedRootHashMap<GC::Ref<HTMLElement>, int> popover_positions;
-
-    // 4. Let index be 0.
-    int index = 0;
-
-    // 5. For each popover of popoverList:
-    for (auto const& popover : popover_list) {
-        // 1. Set popoverPositions[popover] to index.
-        popover_positions.set(*popover, index);
-
-        // 2. Increment index by 1.
-        index++;
-    }
-
-    // 6. If isPopover is true, then set popoverPositions[newPopoverOrTopLayerElement] to index.
-    if (is_popover == IsPopover::Yes)
-        popover_positions.set(*new_popover, index);
-
-    // 7. Increment index by 1.
-    index++;
-
-    // 8. Let topmostPopoverAncestor be null.
-    GC::Ptr<HTMLElement> topmost_popover_ancestor;
-
-    // 9. Let checkAncestor be an algorithm which performs the following steps given candidate:
-    auto check_ancestor = [&](auto candidate) {
-        // 1. If candidate is null, then return.
-        if (!candidate)
-            return;
-
-        // 2. Let okNesting be false.
-        bool ok_nesting = false;
-
-        // 3. Let candidateAncestor be null.
-        GC::Ptr<HTMLElement> candidate_ancestor;
-
-        // 4. While okNesting is false:
-        while (!ok_nesting) {
-            // 1. Set candidateAncestor to the result of running nearest inclusive open popover given candidate.
-            candidate_ancestor = candidate->nearest_inclusive_open_popover();
-
-            // 2. If candidateAncestor is null or popoverPositions does not contain candidateAncestor, then return.
-            if (!candidate_ancestor || !popover_positions.contains(*candidate_ancestor))
-                return;
-
-            // 3. Assert: candidateAncestor's popover attribute is not in the manual or none state.
-            VERIFY(!candidate_ancestor->popover().has_value() || candidate_ancestor->popover().value() != u"manual"sv);
-
-            // 4. Set okNesting to true if isPopover is false, newPopoverOrTopLayerElement's popover attribute is in the hint state, or candidateAncestor's popover attribute is in the auto state.
-            if (is_popover == IsPopover::No || new_popover->popover() == u"hint"sv || candidate_ancestor->popover() == u"auto"sv)
-                ok_nesting = true;
-
-            // 5. If okNesting is false, then set candidate to candidateAncestor's parent in the flat tree.
-            if (!ok_nesting)
-                candidate = candidate_ancestor->first_flat_tree_ancestor_of_type<HTMLElement>();
-        }
-
-        // 5. Let candidatePosition be popoverPositions[candidateAncestor].
-        auto candidate_position = popover_positions.get(*candidate_ancestor).value();
-
-        // 6. If topmostPopoverAncestor is null or popoverPositions[topmostPopoverAncestor] is less than candidatePosition, then set topmostPopoverAncestor to candidateAncestor.
-        if (!topmost_popover_ancestor || popover_positions.get(*topmost_popover_ancestor).value() < candidate_position)
-            topmost_popover_ancestor = candidate_ancestor;
-    };
-
-    // 10. Run checkAncestor given newPopoverOrTopLayerElement's parent node within the flat tree.
-    check_ancestor(new_popover_or_top_layer_element->first_flat_tree_ancestor_of_type<HTMLElement>());
-
-    // 11. Run checkAncestor given source.
-    check_ancestor(source.ptr());
-
-    // 12. Return topmostPopoverAncestor.
-    return topmost_popover_ancestor;
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#nearest-inclusive-open-popover
-GC::Ptr<HTMLElement> HTMLElement::nearest_inclusive_open_popover()
-{
-    // To find the nearest inclusive open popover given a Node node, perform the following steps. They return an HTML element or null.
-
-    // 1. Let currentNode be node.
-    auto* current_node = this;
-
-    // 2. While currentNode is not null:
-    while (current_node) {
-        // 1. If currentNode's popover attribute is in the Auto state or the Hint state, and currentNode's popover visibility state is showing, then return currentNode.
-        if (current_node->popover().has_value() && current_node->popover().value().is_one_of(u"auto"sv, u"hint"sv) && current_node->popover_visibility_state() == PopoverVisibilityState::Showing)
-            return current_node;
-
-        // 2. Set currentNode to currentNode's parent in the flat tree.
-        current_node = current_node->first_flat_tree_ancestor_of_type<HTMLElement>();
-    }
-
-    // 3. Return null.
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#nearest-inclusive-target-popover
-GC::Ptr<HTMLElement> HTMLElement::nearest_inclusive_target_popover()
-{
-    // To find the nearest inclusive target popover given a Node node:
-
-    // 1. Let currentNode be node.
-    auto* current_node = this;
-
-    // 2. While currentNode is not null:
-    while (current_node) {
-        // 1. Let targetPopover be currentNode's popover target element.
-        auto target_popover = PopoverTargetAttributes::get_the_popover_target_element(*current_node);
-
-        // 2. If targetPopover is not null and targetPopover's popover attribute is in the Auto state or the Hint state, and targetPopover's popover visibility state is showing, then return targetPopover.
-        if (target_popover) {
-            if (target_popover->popover().has_value() && target_popover->popover().value().is_one_of(u"auto"sv, u"hint"sv) && target_popover->popover_visibility_state() == PopoverVisibilityState::Showing)
-                return target_popover;
-        }
-
-        // 3. Set currentNode to currentNode's ancestor in the flat tree.
-        current_node = current_node->first_flat_tree_ancestor_of_type<HTMLElement>();
-    }
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#queue-a-popover-toggle-event-task
-void HTMLElement::queue_a_popover_toggle_event_task(Utf16FlyString old_state, Utf16FlyString new_state, GC::Ptr<HTMLElement> source)
-{
-    auto& popover_toggle_task_tracker = ensure_html_element_rare_data().popover_toggle_task_tracker;
-
-    // 1. If element's popover toggle task tracker is not null, then:
-    if (popover_toggle_task_tracker.has_value()) {
-        // 1. Set oldState to element's popover toggle task tracker's old state.
-        old_state = move(popover_toggle_task_tracker->old_state);
-
-        // 2. Remove element's popover toggle task tracker's task from its task queue.
-        HTML::main_thread_event_loop().task_queue().remove_tasks_matching([&](auto const& task) {
-            return task.id() == popover_toggle_task_tracker->task_id;
-        });
-
-        // 3. Set element's popover toggle task tracker to null.
-        popover_toggle_task_tracker.clear();
-    }
-
-    // 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
-    auto task_id = queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(*this, old_state, move(new_state), source), [](auto& self, auto& old_state, auto& new_state, auto& source) {
-        // 1. Fire an event named toggle at element, using ToggleEvent, with the oldState attribute initialized to
-        //    oldState, the newState attribute initialized to newState, and the source attribute initialized to source.
-        self.dispatch_event(create_toggle_event(relevant_realm(self), HTML::EventNames::toggle, {}, old_state, new_state, source));
-
-        // 2. Set element's popover toggle task tracker to null.
-        self.ensure_html_element_rare_data().popover_toggle_task_tracker = {};
-    }));
-
-    // 3. Set element's popover toggle task tracker to a struct with task set to the just-queued task and old state set to oldState.
-    popover_toggle_task_tracker = ToggleTaskTracker {
-        .task_id = task_id,
-        .old_state = move(old_state),
-    };
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#light-dismiss-open-popovers
-void HTMLElement::light_dismiss_open_popovers(UIEvents::PointerEvent const& event, GC::Ptr<DOM::Node> const target)
-{
-    // To light dismiss open popovers, given a PointerEvent event:
-
-    // 1. Assert: event's isTrusted attribute is true.
-    VERIFY(event.is_trusted());
-
-    // 2. Let target be event's target.
-    // FIXME: The event's target hasn't been initialized yet, so it's passed as an argument
-
-    // 3. Let document be target's node document.
-    auto& document = target->document();
-
-    // 4. Let topmostPopover be the result of running topmost auto popover given document.
-    auto topmost_popover = document.topmost_auto_or_hint_popover();
-
-    // 5. If topmostPopover is null, then return.
-    if (!topmost_popover)
-        return;
-
-    // 6. If event's type is "pointerdown", then: set document's popover pointerdown target to the result of running topmost clicked popover given target.
-    if (event.type() == UIEvents::EventNames::pointerdown)
-        document.set_popover_pointerdown_target(topmost_clicked_popover(target));
-
-    // 7. If event's type is "pointerup", then:
-    if (event.type() == UIEvents::EventNames::pointerup) {
-        // 1. Let ancestor be the result of running topmost clicked popover given target.
-        auto const ancestor = topmost_clicked_popover(target);
-
-        // 2. Let sameTarget be true if ancestor is document's popover pointerdown target.
-        bool const same_target = ancestor == document.popover_pointerdown_target();
-
-        // 3. Set document's popover pointerdown target to null.
-        document.set_popover_pointerdown_target({});
-
-        // 4. If ancestor is null, then set ancestor to document.
-        Variant<GC::Ptr<HTMLElement>, GC::Ptr<DOM::Document>> ancestor_or_document = ancestor;
-        if (!ancestor)
-            ancestor_or_document = GC::Ptr(document);
-
-        // 5. If sameTarget is true, then run hide all popovers until given ancestor, false, and true.
-        if (same_target)
-            hide_all_popovers_until(ancestor_or_document, FocusPreviousElement::No, FireEvents::Yes);
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#get-the-popover-stack-position
-size_t HTMLElement::popover_stack_position()
-{
-    // To get the popover stack position, given an HTML element popover:
-
-    // 1. Let hintList be popover's node document's showing hint popover list.
-    auto const& hint_list = document().showing_hint_popover_list();
-
-    // 2. Let autoList be popover's node document's showing auto popover list.
-    auto const& auto_list = document().showing_auto_popover_list();
-
-    // 3. If popover is in hintList, then return the index of popover in hintList + the size of autoList + 1.
-    if (hint_list.contains_slow(GC::Ref(*this)))
-        return hint_list.find_first_index(GC::Ref(*this)).value() + auto_list.size() + 1;
-
-    // 4. If popover is in autoList, then return the index of popover in autoList + 1.
-    if (auto_list.contains_slow(GC::Ref(*this)))
-        return auto_list.find_first_index(GC::Ref(*this)).value() + 1;
-
-    // 5. Return 0.
-    return 0;
-}
-
-// https://html.spec.whatwg.org/multipage/popover.html#topmost-clicked-popover
-GC::Ptr<HTMLElement> HTMLElement::topmost_clicked_popover(GC::Ptr<DOM::Node> node)
-{
-    // To find the topmost clicked popover, given a Node node:
-
-    GC::Ptr<HTMLElement> nearest_element = as_if<HTMLElement>(*node);
-    if (!nearest_element)
-        nearest_element = node->first_flat_tree_ancestor_of_type<HTMLElement>();
-
-    if (!nearest_element)
-        return {};
-
-    // 1. Let clickedPopover be the result of running nearest inclusive open popover given node.
-    auto clicked_popover = nearest_element->nearest_inclusive_open_popover();
-
-    // 2. Let targetPopover be the result of running nearest inclusive target popover given node.
-    auto target_popover = nearest_element->nearest_inclusive_target_popover();
-
-    if (!clicked_popover)
-        return target_popover;
-
-    if (!target_popover)
-        return clicked_popover;
-
-    // 3. If the result of getting the popover stack position given clickedPopover is greater than the result of
-    //    getting the popover stack position given targetPopover, then return clickedPopover.
-    if (clicked_popover->popover_stack_position() > target_popover->popover_stack_position())
-        return clicked_popover;
-
-    // 4. Return targetPopover.
-    return target_popover;
-}
-
 void HTMLElement::did_receive_focus()
 {
+    // NB: The images that use the image map of a focused area element paint its focus outline.
+    if (is_html_area_element()) {
+        HTMLImageElement::repaint_images_associated_with_area(*this);
+        return;
+    }
+
     if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
@@ -2646,6 +1742,11 @@ void HTMLElement::did_receive_focus()
 
 void HTMLElement::did_lose_focus()
 {
+    if (is_html_area_element()) {
+        HTMLImageElement::repaint_images_associated_with_area(*this);
+        return;
+    }
+
     if (!first_is_one_of(m_content_editable_state, ContentEditableState::True, ContentEditableState::PlaintextOnly))
         return;
 
@@ -2668,8 +1769,7 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     //    no longer in the same tree, then reset the form owner of removedNode.
     // FIXME: Follow the spec here.
     if (is_form_associated_element()) {
-        form_node_was_removed();
-        form_associated_element_was_removed(old_ancestor);
+        DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
 
         // The control took its constraints out of the form and fieldsets it was under, and they
         // answer for `:valid`/`:invalid` on behalf of what is left.
@@ -2681,8 +1781,9 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     //    removedNode, false, false, false, true, and null.
     // OPTIMIZATION: The hide popover algorithm immediately returns for a hidden popover, so avoid parsing the
     //               attribute unless removal can actually hide it.
+    // NB: libweb_rust runs the hide popover algorithm, see Rust/src/html/popover.rs.
     if (popover_visibility_state() == PopoverVisibilityState::Showing)
-        MUST(hide_popover(FocusPreviousElement::No, FireEvents::No, ThrowExceptions::No, IgnoreDomState::Yes, nullptr));
+        DOM::RustFFI::rust_html_popover_removing_steps(this);
 
     // AD-HOC: Update inertness
     if (nearest_html_element_is_inert(old_ancestor) && !has_attribute(HTML::AttributeNames::inert))
@@ -2702,10 +1803,8 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     // 2. If movedNode is a form-associated element with a non-null form owner and movedNode and its form owner are no
     //    longer in the same tree, then reset the form owner of movedNode.
     // FIXME: Follow the spec here.
-    if (is_form_associated_element()) {
-        form_node_was_moved();
-        form_associated_element_was_moved(old_ancestor);
-    }
+    if (is_form_associated_element())
+        DOM::RustFFI::rust_html_form_associated_element_was_moved(this);
 
     // AD-HOC: Update inertness
     if (!has_attribute(HTML::AttributeNames::inert)) {
@@ -2715,420 +1814,29 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     }
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-accesskeylabel
-Utf16String HTMLElement::access_key_label() const
-{
-    // The accessKeyLabel IDL attribute must return a string that represents the element's assigned access key, if any.
-    // If the element does not have one, then the IDL attribute must return the empty string.
-
-    // An element's assigned access key is a key combination derived from the element's accesskey content attribute.
-    // https://html.spec.whatwg.org/multipage/interaction.html#assigned-access-key
-
-    // 1. If the element has no accesskey attribute, then skip to the fallback step below.
-    auto access_key = get_attribute(HTML::AttributeNames::accesskey);
-    if (!access_key.has_value() || access_key->is_empty())
-        return {};
-
-    // 2. Otherwise, split the attribute's value on ASCII whitespace, and let keys be the resulting tokens.
-    // 3. For each value in keys in turn, in the order the tokens appeared in the attribute's value, run the following substeps:
-    //    3.1. If the value is not a string exactly one code point in length, then skip the remainder of these steps for this value.
-    // NB: We mimic Chromium here and treat the attribute value as a single key rather than splitting on whitespace.
-    //     The spec says to split on whitespace and try each token, but no browser besides IE/Edge implemented that.
-    //     If there is more than one code point, no access key is assigned. https://github.com/whatwg/html/issues/3769
-    if (access_key->length_in_code_points() > 1)
-        return {};
-
-    // FIXME: 3.2. If the value does not correspond to a key on the system's keyboard, then skip the remainder of these steps for this value.
-    // FIXME: 3.3. If the user agent can find a mix of zero or more modifier keys that, combined with the key that corresponds to
-    //             the value given in the attribute, can be used as the access key, then the user agent may assign that combination
-    //             of keys as the element's assigned access key and return.
-    return access_key.release_value();
-
-    // 4. Fallback: Optionally, the user agent may assign a key combination of its choosing as the element's assigned access key
-    //    and then return.
-    // 5. If this step is reached, the element has no assigned access key.
-}
-
-// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
 bool HTMLElement::draggable() const
 {
-    auto attribute = this->attribute(HTML::AttributeNames::draggable);
-
-    // If an element's draggable content attribute has the state True, the draggable IDL attribute must return true.
-    if (attribute.has_value() && attribute->equals_ignoring_ascii_case(u"true"sv)) {
-        return true;
-    }
-
-    // If an element's draggable content attribute has the state False, the draggable IDL attribute must return false.
-    if (attribute.has_value() && attribute->equals_ignoring_ascii_case(u"false"sv)) {
-        return false;
-    }
-
-    // Otherwise, the element's draggable content attribute has the state Auto.
-
-    // If the element is an img element, the draggable IDL attribute must return true.
-    if (is<HTML::HTMLImageElement>(*this)) {
-        return true;
-    }
-
-    // If the element is an object element that represents an image, the draggable IDL attribute must return true.
-    if (is<HTML::HTMLObjectElement>(*this)) {
-        if (auto type_attribute = this->attribute(HTML::AttributeNames::type); type_attribute.has_value() && type_attribute->equals_ignoring_ascii_case(u"image"sv))
-            return true;
-    }
-
-    // If the element is an a element with an href content attribute, the draggable IDL attribute must return true.
-    if (is<HTML::HTMLAnchorElement>(*this) && has_attribute(HTML::AttributeNames::href)) {
-        return true;
-    }
-
-    // Otherwise, the draggable IDL attribute must return false.
-    return false;
+    return DOM::RustFFI::rust_html_draggable(this);
 }
 
-void HTMLElement::set_draggable(bool draggable)
-{
-    set_attribute_value(HTML::AttributeNames::draggable, draggable ? "true"_utf16 : "false"_utf16);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
 bool HTMLElement::spellcheck() const
 {
-    // The spellcheck attribute is an enumerated attribute with the following keywords and states:
-    // Keyword            | State | Brief description
-    // true               | True  | Spelling and grammar will be checked.
-    // (the empty string) |       |
-    // false              | False | and grammar will not be checked.
-
-    // The attribute's missing value default and invalid value default are both the Default state. The default state
-    // indicates that the element is to act according to a default behavior, possibly based on the parent element's
-    // own spellcheck state, as defined below.
-
-    // For each element, user agents must establish a default behavior, either through defaults or through preferences
-    // expressed by the user. There are three possible default behaviors for each element:
-
-    // true-by-default
-    //     The element will be checked for spelling and grammar if its contents are editable and spellchecking is not
-    //     explicitly disabled through the spellcheck attribute.
-    // false-by-default
-    //     The element will never be checked for spelling and grammar unless spellchecking is explicitly enabled
-    //     through the spellcheck attribute.
-    // inherit-by-default
-    //     The element's default behavior is the same as its parent element's. Elements that have no parent element
-    //     cannot have this as their default behavior.
-
-    // NOTE: We use "true-by-default" for elements which are editable, editing hosts, or form associated text control
-    //       elements "false-by-default" for root elements, and "inherit-by-default" for other elements.
-
-    auto maybe_spellcheck_attribute = attribute(HTML::AttributeNames::spellcheck);
-
-    // The spellcheck IDL attribute, on getting, must return true if the element's spellcheck content attribute is in the True state,
-    if (maybe_spellcheck_attribute.has_value() && (maybe_spellcheck_attribute.value().equals_ignoring_ascii_case(u"true"sv) || maybe_spellcheck_attribute.value().is_empty()))
-        return true;
-
-    if (!maybe_spellcheck_attribute.has_value() || !maybe_spellcheck_attribute.value().equals_ignoring_ascii_case(u"false"sv)) {
-        // or if the element's spellcheck content attribute is in the Default state and the element's default behavior is true-by-default,
-        if (is_editable_or_editing_host() || is<FormAssociatedTextControlElement>(this))
-            return true;
-
-        // or if the element's spellcheck content attribute is in the Default state and the element's default behavior is inherit-by-default
-        if (auto* parent_html_element = first_ancestor_of_type<HTMLElement>()) {
-            // and the element's parent element's spellcheck IDL attribute would return true;
-            if (parent_html_element->spellcheck())
-                return true;
-        }
-    }
-
-    // if none of those conditions applies, then the attribute must instead return false.
-    return false;
+    return DOM::RustFFI::rust_html_spellcheck(this);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
-void HTMLElement::set_spellcheck(bool spellcheck)
+bool HTMLElement::writing_suggestions_are_false() const
 {
-    // On setting, if the new value is true, then the element's spellcheck content attribute must be set to "true", otherwise it must be set to "false".
-    if (spellcheck)
-        set_attribute_value(HTML::AttributeNames::spellcheck, "true"_utf16);
-    else
-        set_attribute_value(HTML::AttributeNames::spellcheck, "false"_utf16);
+    return DOM::RustFFI::rust_html_writing_suggestions_are_false(this);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-Utf16FlyString HTMLElement::writing_suggestions() const
-{
-    // The writingsuggestions content attribute is an enumerated attribute with the following keywords and states:
-    // Keyword            | State | Brief description
-    // true               | True  | Writing suggestions should be offered on this element.
-    // (the empty string) |       |
-    // false              | False | Writing suggestions should not be offered on this element.
-
-    // The attribute's missing value default is the Default state. The default state indicates that the element is to
-    // act according to a default behavior, possibly based on the parent element's own writingsuggestions state, as
-    // defined below.
-
-    // The attribute's invalid value default is the True state.
-
-    // 1. If element's writingsuggestions content attribute is in the False state, return "false".
-    auto maybe_writing_suggestions_attribute = attribute(HTML::AttributeNames::writingsuggestions);
-
-    if (maybe_writing_suggestions_attribute.has_value() && maybe_writing_suggestions_attribute.value().equals_ignoring_ascii_case(u"false"sv))
-        return "false"_utf16_fly_string;
-
-    // 2. If element's writingsuggestions content attribute is in the Default state, element has a parent element, and the computed writing suggestions value of element's parent element is "false", then return "false".
-    if (!maybe_writing_suggestions_attribute.has_value() && first_ancestor_of_type<HTMLElement>() && first_ancestor_of_type<HTMLElement>()->writing_suggestions() == u"false"sv) {
-        return "false"_utf16_fly_string;
-    }
-
-    // 3. Return "true".
-    return "true"_utf16_fly_string;
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-void HTMLElement::set_writing_suggestions(Utf16View given_value)
-{
-    // 1. Set this's writingsuggestions content attribute to the given value.
-    set_attribute_value(HTML::AttributeNames::writingsuggestions, given_value);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#own-autocapitalization-hint
-HTMLElement::AutocapitalizationHint HTMLElement::own_autocapitalization_hint() const
-{
-    // The autocapitalization processing model is based on selecting among five autocapitalization hints, defined as follows:
-    //
-    // Default
-    //     The user agent and input method should make their own determination of whether or not to enable autocapitalization.
-    // none
-    //     No autocapitalization should be applied (all letters should default to lowercase).
-    // Sentences
-    //     The first letter of each sentence should default to a capital letter; all other letters should default to lowercase.
-    // Words
-    //     The first letter of each word should default to a capital letter; all other letters should default to lowercase.
-    // Characters
-    //     All letters should default to uppercase.
-
-    // The autocapitalize attribute is an enumerated attribute whose states are the possible autocapitalization hints.
-    // The autocapitalization hint specified by the attribute's state combines with other considerations to form the
-    // used autocapitalization hint, which informs the behavior of the user agent. The keywords for this attribute and
-    // their state mappings are as follows:
-
-    // Keyword    | State
-    // off        | None
-    // none       |
-    // on         | Sentences
-    // sentences  |
-    // words      | Words
-    // characters | Characters
-
-    // The attribute's missing value default is the Default state, and its invalid value default is the Sentences state.
-
-    // To compute the own autocapitalization hint of an element element, run the following steps:
-    // 1. If the autocapitalize content attribute is present on element, and its value is not the empty string, return the
-    //    state of the attribute.
-    auto maybe_autocapitalize_attribute = attribute(HTML::AttributeNames::autocapitalize);
-
-    if (maybe_autocapitalize_attribute.has_value() && !maybe_autocapitalize_attribute.value().is_empty()) {
-        if (maybe_autocapitalize_attribute->equals_ignoring_ascii_case(u"off"sv)
-            || maybe_autocapitalize_attribute->equals_ignoring_ascii_case(u"none"sv))
-            return AutocapitalizationHint::None;
-
-        if (maybe_autocapitalize_attribute->equals_ignoring_ascii_case(u"words"sv))
-            return AutocapitalizationHint::Words;
-
-        if (maybe_autocapitalize_attribute->equals_ignoring_ascii_case(u"characters"sv))
-            return AutocapitalizationHint::Characters;
-
-        return AutocapitalizationHint::Sentences;
-    }
-
-    // 2. If element is an autocapitalize-and-autocorrect inheriting element and has a non-null form owner, return the
-    //    own autocapitalization hint of element's form owner.
-    auto const* form_associated_element = as_if<FormAssociatedElement>(this);
-    if (form_associated_element && form_associated_element->is_autocapitalize_and_autocorrect_inheriting() && form_associated_element->form())
-        return form_associated_element->form()->own_autocapitalization_hint();
-
-    // 3. Return Default.
-    return AutocapitalizationHint::Default;
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#attr-autocapitalize
-Utf16FlyString HTMLElement::autocapitalize() const
-{
-    // The autocapitalize getter steps are to:
-    // 1. Let state be the own autocapitalization hint of this.
-    auto state = own_autocapitalization_hint();
-
-    // 2. If state is Default, then return the empty string.
-    // 3. If state is None, then return "none".
-    // 4. If state is Sentences, then return "sentences".
-    // 5. Return the keyword value corresponding to state.
-    switch (state) {
-    case AutocapitalizationHint::Default:
-        return {};
-    case AutocapitalizationHint::None:
-        return "none"_utf16_fly_string;
-    case AutocapitalizationHint::Sentences:
-        return "sentences"_utf16_fly_string;
-    case AutocapitalizationHint::Words:
-        return "words"_utf16_fly_string;
-    case AutocapitalizationHint::Characters:
-        return "characters"_utf16_fly_string;
-    }
-
-    VERIFY_NOT_REACHED();
-}
-
-void HTMLElement::set_autocapitalize(Utf16View given_value)
-{
-    // The autocapitalize setter steps are to set the autocapitalize content attribute to the given value.
-    set_attribute_value(HTML::AttributeNames::autocapitalize, given_value);
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#used-autocorrection-state
 HTMLElement::AutocorrectionState HTMLElement::used_autocorrection_state() const
 {
-    // The autocorrect attribute is an enumerated attribute with the following keywords and states:
-    // Keyword            | State | Brief description
-    // on                 | On    | The user agent is permitted to automatically correct spelling errors while the user
-    // (the empty string) |       | types. Whether spelling is automatically corrected while typing left is for the user
-    //                    |       | agent to decide, and may depend on the element as well as the user's preferences.
-    // off                | Off   | The user agent is not allowed to automatically correct spelling while the user types.
-
-    // The attribute's invalid value default and missing value default are both the On state.
-
-    auto autocorrect_attribute_state = [](Optional<Utf16View> attribute) {
-        if (attribute.has_value() && attribute->equals_ignoring_ascii_case(u"off"sv))
-            return AutocorrectionState::Off;
-
-        return AutocorrectionState::On;
-    };
-
-    // To compute the used autocorrection state of an element element, run these steps:
-    // 1. If element is an input element whose type attribute is in one of the URL, E-mail, or Password states, then
-    //    return Off.
-    if (auto const* input_element = as_if<HTMLInputElement>(this)) {
-        if (first_is_one_of(input_element->type_state(), HTMLInputElement::TypeAttributeState::URL, HTMLInputElement::TypeAttributeState::Email, HTMLInputElement::TypeAttributeState::Password))
-            return AutocorrectionState::Off;
-    }
-
-    // 2. If the autocorrect content attribute is present on element, then return the state of the attribute.
-    auto maybe_autocorrect_attribute = attribute(HTML::AttributeNames::autocorrect);
-
-    if (maybe_autocorrect_attribute.has_value())
-        return autocorrect_attribute_state(optional_utf16_view(maybe_autocorrect_attribute));
-
-    // 3. If element is an autocapitalize-and-autocorrect inheriting element and has a non-null form owner, then return
-    //    the state of element's form owner's autocorrect attribute.
-    if (auto const* form_associated_element = as_if<FormAssociatedElement>(this)) {
-        if (form_associated_element->is_autocapitalize_and_autocorrect_inheriting() && form_associated_element->form())
-            return autocorrect_attribute_state(optional_utf16_view(form_associated_element->form()->attribute(HTML::AttributeNames::autocorrect)));
-    }
-
-    // 4. Return On.
-    return AutocorrectionState::On;
+    return DOM::RustFFI::rust_html_used_autocorrection_state(this);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-autocorrect
-bool HTMLElement::autocorrect() const
-{
-    // The autocorrect getter steps are: return true if the element's used autocorrection state is On and false if the
-    // element's used autocorrection state is Off.
-    return used_autocorrection_state() == AutocorrectionState::On;
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-autocorrect
-void HTMLElement::set_autocorrect(bool given_value)
-{
-    // The setter steps are: if the given value is true, then the element's autocorrect attribute must be set to "on";
-    // otherwise it must be set to "off".
-    if (given_value)
-        set_attribute_value(HTML::AttributeNames::autocorrect, "on"_utf16);
-    else
-        set_attribute_value(HTML::AttributeNames::autocorrect, "off"_utf16);
-}
-
-// https://html.spec.whatwg.org/multipage/sections.html#get-an-element's-computed-heading-level
 WebIDL::UnsignedLong HTMLElement::computed_heading_level() const
 {
-    // 1. Let level be 0.
-    auto level = 0u;
-
-    // 2. If element's local name is h1, then set level to 1.
-    if (local_name() == TagNames::h1)
-        level = 1;
-    // 3. If element's local name is h2, then set level to 2.
-    else if (local_name() == TagNames::h2)
-        level = 2;
-    // 4. If element's local name is h3, then set level to 3.
-    else if (local_name() == TagNames::h3)
-        level = 3;
-    // 5. If element's local name is h4, then set level to 4.
-    else if (local_name() == TagNames::h4)
-        level = 4;
-    // 6. If element's local name is h5, then set level to 5.
-    else if (local_name() == TagNames::h5)
-        level = 5;
-    // 7. If element's local name is h6, then set level to 6.
-    else if (local_name() == TagNames::h6)
-        level = 6;
-
-    // 8. Assert: level is not 0.
-    VERIFY(level != 0);
-
-    // 9. Increment level by the result of getting an element's computed heading offset given element.
-    level += computed_heading_offset();
-
-    // 10. If level is greater than 9, then return 9.
-    if (level > 9)
-        return 9;
-
-    // 11. Return level.
-    return level;
-}
-
-WebIDL::UnsignedLong HTMLElement::computed_heading_offset() const
-{
-    // 1. Let offset be 0.
-    auto offset = 0u;
-
-    // 2. Let inclusiveAncestor be element.
-    DOM::Node const* inclusive_ancestor = this;
-
-    // 3. While inclusiveAncestor is not null:
-    while (inclusive_ancestor) {
-        // 1. Let nextOffset be 0.
-        auto next_offset = 0u;
-
-        // 2. If inclusiveAncestor is an HTML element and has a headingoffset attribute, then parse its value using the
-        //    rules for parsing non-negative integers.
-        //    If the result of parsing the value is not an error, then set nextOffset to that value.
-        auto const* inclusive_ancestor_html_element = as_if<HTMLElement>(*inclusive_ancestor);
-        if (inclusive_ancestor_html_element) {
-            if (auto attribute = inclusive_ancestor_html_element->get_attribute(AttributeNames::headingoffset); attribute.has_value()) {
-                if (auto heading_offset = parse_non_negative_integer(attribute.value()); heading_offset.has_value())
-                    next_offset = *heading_offset;
-            }
-        }
-
-        // 3. Increment offset by nextOffset.
-        offset += next_offset;
-
-        // 4. If inclusiveAncestor is an HTML element and has a headingreset attribute, then return offset.
-        if (inclusive_ancestor_html_element && inclusive_ancestor_html_element->has_attribute(AttributeNames::headingreset))
-            return offset;
-
-        // 5. If inclusiveAncestor's parent is a shadow root, then set inclusiveAncestor to that shadow root's host
-        //    and continue.
-        if (auto const* shadow_root = as_if<DOM::ShadowRoot>(inclusive_ancestor->parent())) {
-            inclusive_ancestor = shadow_root->host();
-            continue;
-        }
-
-        // 6. Set inclusiveAncestor to inclusiveAncestor's parent element.
-        inclusive_ancestor = inclusive_ancestor->parent_element().ptr();
-    }
-
-    // 4. Return offset.
-    return offset;
+    return DOM::RustFFI::rust_html_computed_heading_level(this);
 }
 
 // A user-agent shadow tree's inner elements share their default declarations, parsed once, but each
@@ -3161,6 +1869,15 @@ static GC::Ref<CSS::CSSStyleProperties> slider_track_style_without_native_appear
     return *style;
 }
 
+void HTMLElement::computed_properties_changed()
+{
+    // NB: libweb_rust keeps the shadow trees of progress and meter elements, see Rust/src/html/gauges.rs.
+    if (!is<HTMLMeterElement>(*this) && !is<HTMLProgressElement>(*this))
+        return;
+    if (auto* slider_track = DOM::RustFFI::rust_html_slider_track(this))
+        update_slider_track_style(static_cast<DOM::Element&>(*slider_track));
+}
+
 void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
 {
     auto style = computed_style();
@@ -3171,6 +1888,28 @@ void HTMLElement::update_slider_track_style(DOM::Element& slider_track) const
         slider_track.set_inline_style(nullptr);
     else
         set_own_inline_style(slider_track, slider_track_style_without_native_appearance());
+}
+
+GC::Ptr<DOM::EventTarget> HTMLElement::global_event_handlers_to_event_target(Utf16FlyString const& event_name)
+{
+    // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset element,
+    //     the one that document.body returns, are those of the window of its node document.
+    // AD-HOC: This is the window of the node document even where that document is not active, which determining the
+    //         target of an event handler has no target for.
+    if ((is<HTMLBodyElement>(*this) || is<HTMLFrameSetElement>(*this)) && DOM::is_window_reflecting_body_element_event_handler(event_name))
+        return document().window();
+    return *this;
+}
+
+void assign_slottables_if_needed(HTMLSlotElement const& slot)
+{
+    if (auto* shadow_root = as_if<DOM::ShadowRoot>(const_cast<HTMLSlotElement&>(slot).root()))
+        shadow_root->assign_slottables_if_needed();
+}
+
+GC::Ref<DOM::DocumentFragment> template_contents(HTMLTemplateElement const& template_element)
+{
+    return static_cast<DOM::DocumentFragment&>(*DOM::RustFFI::rust_html_template_contents(&template_element));
 }
 
 }

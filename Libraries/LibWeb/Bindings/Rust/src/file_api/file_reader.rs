@@ -73,7 +73,6 @@ pub(crate) enum PackagedData {
 
 // https://w3c.github.io/FileAPI/#dfn-filereader
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct FileReader {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
@@ -123,14 +122,13 @@ struct QueuedSteps<C> {
 
 // SAFETY: The steps are a plain function, which holds no cells.
 unsafe impl<C: Trace> Trace for QueuedSteps<C> {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.captures.trace(visitor);
     }
 }
 
 /// The state of a read operation, https://w3c.github.io/FileAPI/#readOperation, which its steps keep across chunks.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct ReadOperation {
     reader: Ref<ReadableStreamDefaultReader>,
     #[gc(untraced)]

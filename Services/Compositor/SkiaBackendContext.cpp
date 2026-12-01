@@ -16,9 +16,10 @@
 #endif
 #include <Compositor/SkiaBackendContext.h>
 
+#include <core/SkGraphics.h>
 #include <core/SkSurface.h>
-#include <gpu/ganesh/GrContextOptions.h>
 #include <gpu/ganesh/GrDirectContext.h>
+#include <stdlib.h>
 
 #ifdef USE_DIRECTX
 #    include <AK/Windows.h>
@@ -113,11 +114,19 @@ static void flush_surface(SkiaBackendContext& backend_context, PaintingSurface& 
     context.flush(&surface.sk_surface(), backend_access_for(surface), flush_info);
 }
 
+// A lost GPU context can't be recovered in place, so the Compositor exits and the Browser relaunches it.
+[[noreturn]] static void exit_for_lost_gpu_context()
+{
+    warnln("Compositor: The GPU context was lost, so the Compositor exits to be relaunched");
+    _Exit(1);
+}
+
 void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 {
     auto& context = *sk_context();
     flush_surface(*this, surface, {});
-    context.submit(GrSyncCpu::kYes);
+    if (!context.submit(GrSyncCpu::kYes))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -129,7 +138,8 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     flush_surface(*this, surface, flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -141,7 +151,8 @@ void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     context.flush(flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -200,6 +211,11 @@ bool SkiaBackendContext::can_hold_texture_of_size(IntSize size) const
         return false;
     auto max_texture_size = context->maxTextureSize();
     return size.width() <= max_texture_size && size.height() <= max_texture_size;
+}
+
+void SkiaBackendContext::initialize_cpu_raster_for_this_cpu()
+{
+    SkGraphics::Init();
 }
 
 void SkiaBackendContext::initialize_gpu_backend(Optional<GpuDeviceIdentity> const& preferred_device)
@@ -363,10 +379,7 @@ RefPtr<SkiaBackendContext> SkiaBackendContext::create_vulkan_context(VulkanConte
     backend_context.fMemoryAllocator = create_skia_vulkan_memory_allocator(vulkan_context);
     VERIFY(backend_context.fMemoryAllocator);
 
-    GrContextOptions options;
-    options.fReduceOpsTaskSplitting = GrContextOptions::Enable::kNo;
-
-    sk_sp<GrDirectContext> ctx = GrDirectContexts::MakeVulkan(backend_context, options);
+    sk_sp<GrDirectContext> ctx = GrDirectContexts::MakeVulkan(backend_context);
     VERIFY(ctx);
     ctx->setResourceCacheLimit(skia_resource_cache_limit);
     return adopt_ref(*new SkiaVulkanBackendContext(ctx, vulkan_context, move(extensions)));

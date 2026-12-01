@@ -24,7 +24,8 @@ use crate::visual_context::world_transforms::{
     bounds_of_projected_rect_if_corners_in_front_of_eye, translation_on_whole_device_pixels,
 };
 use crate::visual_context::{
-    ClipNodeData, CompositorScrollNodeRecord, RasterRoot, SpatialData, StickyData, VisualContextTree, WorldTransforms,
+    ClipNodeData, CompositorScrollNodeRecord, EntriesWorkedOutAsRead, RasterRoot, SpatialData, SpatialNodeTransforms,
+    StickyData, VisualContextTree, WorldTransformsWorkedOutAsRead,
 };
 use libgfx_rust::{CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, IntPoint, IntRect, enclosing_int_rect};
 use libipc_rust::wire::{Decode, Encode};
@@ -278,10 +279,6 @@ impl<T: Copy> ValuesFoldedDownSpatialChains<T> {
 
 /// Per spatial node, whether where it lands can change while the list and the tree's structure stay: it is under a
 /// sticky box, an anchor scroll shift or a transform the compositor animates.
-pub fn spatial_nodes_that_move_on_their_own(tree: &VisualContextTree) -> Vec<bool> {
-    spatial_nodes_that_move_on_their_own_relative_to_spaces_at(tree, None)
-}
-
 pub(crate) fn spatial_nodes_that_move_on_their_own_relative_to_spaces_at(
     tree: &VisualContextTree,
     anchors: Option<&[SpatialNodeIndex]>,
@@ -541,10 +538,8 @@ fn scrollers_to_give_spaces_parents_first(
 /// scrollers that can be held at a sticky edge, held or not, so that a box that starts or stops being held moves its
 /// space rather than changing the spaces. Each kind goes shallowest first and then in tree order up to as many as it
 /// may have.
-pub fn raster_space_anchors(
-    tree: &VisualContextTree,
-    spatial_nodes_that_move_on_their_own: &[bool],
-) -> Vec<SpatialNodeIndex> {
+pub fn raster_space_anchors(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
+    let spatial_nodes_that_move_on_their_own = &spatial_nodes_that_move_on_their_own_relative_to_spaces_at(tree, None);
     let mut depths_below_viewport = DepthsBelowViewportOnWholeDevicePixels::new(spatial_nodes_that_move_on_their_own);
     let candidate_scrollers: Vec<ScrollerThatCanHaveSpace> = tree
         .compositor_scroll_table()
@@ -848,7 +843,7 @@ pub(crate) fn chain_bounds_of_clip(clip: ClipNodeIndex, bounds_by_clip: &[Option
     }
 }
 
-pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> Reach<IntRect> {
+fn reach_within_extent_limit(bounds: Option<FloatRect>) -> Reach<FloatRect> {
     let Some(bounds) = bounds.filter(|bounds| is_finite_rect(*bounds)) else {
         return Reach::Anywhere;
     };
@@ -856,33 +851,59 @@ pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> R
     if bounds.is_empty() {
         return Reach::Nothing;
     }
-    let margin = ANTIALIASING_MARGIN_IN_DEVICE_PIXELS;
-    Reach::Within(enclosing_int_rect(bounds).inflated_edges(margin, margin, margin, margin))
+    Reach::Within(bounds)
 }
 
-/// What the geometries of every space of a tree share: the order its spatial nodes are filled in, and what it culls.
+fn antialiased_reach_of(reach: Reach<FloatRect>) -> Reach<IntRect> {
+    let margin = ANTIALIASING_MARGIN_IN_DEVICE_PIXELS;
+    match reach {
+        Reach::Nothing => Reach::Nothing,
+        Reach::Within(bounds) => {
+            Reach::Within(enclosing_int_rect(bounds).inflated_edges(margin, margin, margin, margin))
+        }
+        Reach::Anywhere => Reach::Anywhere,
+    }
+}
+
+pub(crate) fn antialiased_reach_in_device_pixels(bounds: Option<FloatRect>) -> Reach<IntRect> {
+    antialiased_reach_of(reach_within_extent_limit(bounds))
+}
+
+/// What the geometries of every space of a tree share: what the tree culls.
 pub struct WhatEverySpaceOfTreeShares {
-    spatial_dependency_order: Vec<u32>,
     culling: TreeCullingScratch,
 }
 
 impl WhatEverySpaceOfTreeShares {
     pub fn of(tree: &VisualContextTree) -> Rc<Self> {
+        Self::of_tree_leaving_out(tree, &[], &[])
+    }
+
+    /// As `of`, for rasters that leave out the clips and effects `clips_left_out` and `effects_left_out` mark.
+    pub(crate) fn of_tree_leaving_out(
+        tree: &VisualContextTree,
+        clips_left_out: &[bool],
+        effects_left_out: &[bool],
+    ) -> Rc<Self> {
+        let is_marked = |marks: &[bool], index: u32| marks.get(index as usize).copied().unwrap_or(false);
         let mut culling = TreeCullingScratch::default();
-        tree.fill_culling_scratch(&mut culling);
-        Rc::new(Self {
-            spatial_dependency_order: tree.spatial_dependency_order(),
-            culling,
-        })
+        tree.fill_culling_scratch_leaving_out(
+            &mut culling,
+            |clip| is_marked(clips_left_out, clip.0),
+            |effect| is_marked(effects_left_out, effect.0),
+        );
+        Rc::new(Self { culling })
     }
 }
 
 /// Where the content of one raster space lands in the space's raster coordinates under the scroll offsets of a frame:
 /// the transforms of the tree's spatial nodes with the anchors of the space's chain at their origin, what the tree
 /// culls, and the bounds of its clip chains.
-pub struct RasterSpaceGeometry {
-    pub raster_scroll_offsets: Vec<FloatPoint>,
-    pub world: Rc<WorldTransforms>,
+pub struct RasterSpaceGeometry<'a> {
+    pub raster_scroll_offsets: Rc<[FloatPoint]>,
+    /// Works out the transforms of the nodes it is asked for, of which a space reads those of its own content and the
+    /// chains above them.
+    pub world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
     what_every_space_of_tree_shares: Rc<WhatEverySpaceOfTreeShares>,
     /// Empty for the viewport's space, which applies every clip.
     pub clips_left_to_composite: Rc<[bool]>,
@@ -890,11 +911,11 @@ pub struct RasterSpaceGeometry {
     pub(crate) rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>>,
 }
 
-impl RasterSpaceGeometry {
+impl<'a> RasterSpaceGeometry<'a> {
     /// `viewport_to_raster_transform` maps the device pixels of the viewport into those of the raster. It is the
     /// identity wherever there is more than one space.
     pub fn new(
-        tree: &VisualContextTree,
+        tree: &'a VisualContextTree,
         spaces: &RasterSpaces,
         space: RasterSpaceIndex,
         scroll_offsets: &[FloatPoint],
@@ -902,14 +923,14 @@ impl RasterSpaceGeometry {
         what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
     ) -> Self {
         debug_assert!(viewport_to_raster_transform == FloatMatrix4x4::identity() || spaces.len() == 1);
-        let raster_scroll_offsets = raster_scroll_offsets(spaces.spaces(), space, scroll_offsets);
-        let mut world = WorldTransforms::default();
-        world.fill(
+        let raster_scroll_offsets: Rc<[FloatPoint]> =
+            raster_scroll_offsets(spaces.spaces(), space, scroll_offsets).into();
+        let world = WorldTransformsWorkedOutAsRead::new(
             tree,
-            &what_every_space_of_tree_shares.spatial_dependency_order,
-            &raster_scroll_offsets,
+            raster_scroll_offsets.clone(),
             Some(viewport_to_raster_transform),
             spaces.spaces()[space.0].raster_root(),
+            EntriesWorkedOutAsRead::default(),
         );
         Self::with_world(
             tree,
@@ -921,13 +942,13 @@ impl RasterSpaceGeometry {
         )
     }
 
-    /// As `new`, with the world transforms that `new` fills for the space under `raster_scroll_offsets`.
-    pub(crate) fn with_world(
+    /// As `new`, with world transforms that hold what `new` fills for the space under `raster_scroll_offsets`.
+    pub fn with_world(
         tree: &VisualContextTree,
         spaces: &RasterSpaces,
         space: RasterSpaceIndex,
-        raster_scroll_offsets: Vec<FloatPoint>,
-        world: Rc<WorldTransforms>,
+        raster_scroll_offsets: Rc<[FloatPoint]>,
+        world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
         what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
     ) -> Self {
         let clips_left_to_composite = if space == RasterSpaceIndex::VIEWPORT {
@@ -935,6 +956,24 @@ impl RasterSpaceGeometry {
         } else {
             spaces.clips_left_to_composite(space, tree)
         };
+        Self::with_world_leaving_clips_to_composite(
+            tree,
+            raster_scroll_offsets,
+            world,
+            what_every_space_of_tree_shares,
+            clips_left_to_composite,
+        )
+    }
+
+    /// As `with_world`, for a raster that leaves the clips `clips_left_to_composite` marks to be applied as it is
+    /// composited.
+    pub(crate) fn with_world_leaving_clips_to_composite(
+        tree: &VisualContextTree,
+        raster_scroll_offsets: Rc<[FloatPoint]>,
+        world: Rc<WorldTransformsWorkedOutAsRead<'a>>,
+        what_every_space_of_tree_shares: &Rc<WhatEverySpaceOfTreeShares>,
+        clips_left_to_composite: Rc<[bool]>,
+    ) -> Self {
         let mut rastered_affine_clip_chain_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
         let mut rastered_affine_own_clip_bounds_by_clip: Vec<Option<FloatRect>> = vec![None; tree.clip_nodes.len()];
         tree.visit_clip_nodes_parents_first(|index| {
@@ -978,7 +1017,7 @@ impl RasterSpaceGeometry {
                 .what_every_space_of_tree_shares
                 .culling
                 .context_culls_everything(context)
-            || self.world.backface_culled[context.spatial.0 as usize]
+            || self.world.is_backface_culled(context.spatial)
     }
 
     /// Where content of `context` can show in the space's raster coordinates, antialiased: drawn within `drawn_within`
@@ -1031,6 +1070,29 @@ impl RasterSpaceGeometry {
         read_reach_of_filters_left_out: Option<i32>,
         bounds_of_rastered_clips: impl FnOnce(ClipNodeIndex, ClipNodeIndex) -> Option<FloatRect>,
     ) -> Reach<IntRect> {
+        antialiased_reach_of(self.bounds_of_content_inside_composited_effect(
+            list,
+            filters_inside_composited_effects,
+            drawn_within,
+            context,
+            composited_effect,
+            read_reach_of_filters_left_out,
+            bounds_of_rastered_clips,
+        ))
+    }
+
+    /// As `reach_of_content_inside_composited_effect`, without the margin antialiasing can show content past.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bounds_of_content_inside_composited_effect(
+        &self,
+        list: &FiltersAndClipsOfList<'_>,
+        filters_inside_composited_effects: &FiltersOfEffects,
+        drawn_within: FloatRect,
+        context: ContextRef,
+        composited_effect: EffectNodeIndex,
+        read_reach_of_filters_left_out: Option<i32>,
+        bounds_of_rastered_clips: impl FnOnce(ClipNodeIndex, ClipNodeIndex) -> Option<FloatRect>,
+    ) -> Reach<FloatRect> {
         if self.shows_nothing_of(drawn_within, context) {
             return Reach::Nothing;
         }
@@ -1063,7 +1125,7 @@ impl RasterSpaceGeometry {
                 let twice_read_reach = 2.0 * read_reach as f32;
                 Some(bounds.inflated(twice_read_reach, twice_read_reach))
             });
-        antialiased_reach_in_device_pixels(intersect_bounds(
+        reach_within_extent_limit(intersect_bounds(
             intersect_bounds(bounds, bounds_of_clips_inside_composited_effect),
             clips_entered_within_widened_by_what_filters_left_out_read,
         ))

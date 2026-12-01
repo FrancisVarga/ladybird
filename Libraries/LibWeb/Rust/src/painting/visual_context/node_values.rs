@@ -850,11 +850,10 @@ fn published_svg_filter(
     }
 }
 
-/// A box's effects, if it references an SVG filter, and that filter's bounds. A filter can be referenced and still have
-/// no bounds (on a box with an empty border box, e.g.).
+/// A box's effects, and the bounds of the SVG filter it references. A filter can be referenced and still have no
+/// bounds (on a box with an empty border box, e.g.).
 pub(crate) struct ResolvedEffects {
     pub(crate) effects: Option<EffectsData>,
-    pub(crate) references_svg_filter: bool,
     pub(crate) svg_filter_bounds: Option<crate::layout::used_values::FfiCssPixelRect>,
 }
 
@@ -896,7 +895,6 @@ pub(crate) fn resolve_effects_data(
     let style = layout_arena.node_style_if_live(slot)?;
     let effects_values = style.effects();
     let isolation = stacking_context_needs_isolation(layout_arena, slot);
-    let mut references_svg_filter = false;
     let mut svg_filter_bounds = None;
     let filter = if crate::painting::css_filter::contains_url(&effects_values.filter) {
         let resolved_svg_filter = published_svg_filter(
@@ -906,7 +904,6 @@ pub(crate) fn resolve_effects_data(
             style,
             device_pixels_per_css_pixel,
         );
-        references_svg_filter = !resolved_svg_filter.failed;
         svg_filter_bounds = resolved_svg_filter
             .svg_filter_bounds
             .has_value
@@ -934,7 +931,6 @@ pub(crate) fn resolve_effects_data(
     {
         return Some(ResolvedEffects {
             effects: None,
-            references_svg_filter,
             svg_filter_bounds,
         });
     }
@@ -948,7 +944,6 @@ pub(crate) fn resolve_effects_data(
     let needs_effects_node = effects.needs_layer() || keeps_effects_node_for_later_values;
     Some(ResolvedEffects {
         effects: needs_effects_node.then_some(effects),
-        references_svg_filter,
         svg_filter_bounds,
     })
 }
@@ -1056,6 +1051,17 @@ pub(super) fn mask_layer_presence(layout_arena: &impl PaintRead, slot: NodeSlotI
                 kind: libgfx_rust::MaskKind::Alpha,
             });
         }
+    } else if layout_arena
+        .node_style_if_live(slot)
+        .is_some_and(|style| style_queries::clip_path_is_url(style.mask()))
+        && let Some(clip_area) = crate::painting::svg_masking::css_box_clip_path_mask_area(layout_arena, slot)
+    {
+        let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
+        layers.push(MaskLayerPresenceEntry {
+            origin: MaskLayerOrigin::SvgClip,
+            area: clip_area.translated_by(border_box.location()),
+            kind: libgfx_rust::MaskKind::Alpha,
+        });
     }
     layers
 }

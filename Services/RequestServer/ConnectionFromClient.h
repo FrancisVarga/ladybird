@@ -28,6 +28,7 @@
 #include <RequestServer/IsPrivate.h>
 #include <RequestServer/RequestClientEndpoint.h>
 #include <RequestServer/RequestServerEndpoint.h>
+#include <RequestServer/RequestType.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace RequestServer {
@@ -70,6 +71,7 @@ public:
     virtual void die() override;
 
     bool websocket_retrieved_http_cookie(Badge<ControlConnectionFromClient>, u64 websocket_id, u64 cookie_request_id, String cookie);
+    bool looked_up_known_hsts_host(Badge<ControlConnectionFromClient>, u64 lookup_id, bool is_known);
 
     IsPrivate is_private() const { return m_is_private; }
 
@@ -96,8 +98,9 @@ private:
     virtual void import_request(u64 request_id, Requests::ExportedRequest, bool create_transfer_lease) override;
     virtual void ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level) override;
     virtual void resolve_host(u64 lookup_id, ByteString host) override;
+    virtual void look_up_known_hsts_host(u64 lookup_id, String host) override;
 
-    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64 originating_page_id, HTTP::Cookie::SameSiteContext) override;
+    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64 originating_page_id, HTTP::Cookie::SameSiteContext, HTTP::Cookie::IncludeCredentials) override;
     virtual void websocket_send(u64 websocket_id, bool, ByteBuffer) override;
     virtual void websocket_send_shared(u64 websocket_id, bool, Core::AnonymousBuffer) override;
     virtual void websocket_close(u64 websocket_id, u16, ByteString) override;
@@ -106,6 +109,7 @@ private:
     static int on_timeout_callback(void*, long timeout_ms, void* user_data);
     bool is_live_request_id(u64 request_id) const;
     void cancel_owned_work();
+    void remove_completed_request_later(u64 request_id, RequestType);
     void check_active_requests();
     void complete_aia_fetch(void* easy_handle, int result_code);
     void fail_websocket(u64 websocket_id, Requests::WebSocket::Error);
@@ -164,6 +168,7 @@ private:
         Function<void(String)> continuation;
     };
     HashMap<u64, WebSocketCookieRequest> m_websocket_cookie_requests;
+    HashTable<u64> m_pending_known_hsts_host_lookups;
     HashMap<u64, RefPtr<WebSocket::WebSocket>> m_websockets;
 
     HashMap<int, NonnullRefPtr<Core::Notifier>> m_read_notifiers;

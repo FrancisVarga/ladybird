@@ -14,6 +14,8 @@
 #include <AK/Utf16FlyString.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibJS/Runtime/NativeFunction.h>
@@ -26,7 +28,6 @@
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWeb/Fetch/Response.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -39,15 +40,14 @@
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/IncrementalDocumentParser.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibXML/Parser/Parser.h>
 
@@ -67,7 +67,7 @@ static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch
         }),
         0, Utf16FlyString {}, &realm);
     auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*listener_function, realm);
-    document.add_event_listener_without_options("ladybirdviewerready"_utf16_fly_string, *DOM::IDLEventListener::create(*callback));
+    document.add_event_listener("ladybirdviewerready"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
 }
 
 // Replaces a document's content with a simple error message.
@@ -96,7 +96,7 @@ static void convert_to_xml_error_document(DOM::Document& document, Utf16String e
 }
 
 // https://www.rfc-editor.org/rfc/rfc7303#section-3.2
-static StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
+StringView determine_xml_encoding(ReadonlyBytes data, Optional<StringView> content_encoding)
 {
     // NB: A BOM takes precedence over the transport charset, followed by the XML declaration. Return canonical
     //     encoding labels so that these views do not refer to the temporary sniffing results.
@@ -491,7 +491,7 @@ static GC::Ref<DOM::Document> load_pdf_document(HTML::NavigationParams const& na
     auto policy_container = HTML::PolicyContainer::create();
     if (navigation_params.navigable->parent()) {
         auto container_state = navigation_params.navigable->container_state();
-        policy_container->inherit_insecure_requests_policy(container_state.document_insecure_requests_policy, container_state.document_upgrade_insecure_navigations_set);
+        policy_container->inherit_insecure_requests_policy(container_state.document_policy_container.insecure_requests_policy, container_state.document_policy_container.upgrade_insecure_navigations_set);
     }
     document->set_policy_container(policy_container);
 
@@ -542,7 +542,7 @@ bool can_load_document_with_type(MimeSniff::MimeType const& type)
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
 // AD-HOC: This returns the document to create in place of the Document, which is created once navigationParams's
 //         navigable's active document is unloaded.
-GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, ReadonlyBytes sniff_bytes)
+GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, ReadonlyBytes sniff_bytes, Optional<URL::Origin> pdf_viewer_origin)
 {
     // To load a document given navigation params navigationParams, source snapshot params sourceSnapshotParams,
     // and origin initiatorOrigin, perform the following steps. They return a Document or null.
@@ -611,14 +611,16 @@ GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> na
 
     // -> "application/pdf"
     // -> "text/pdf"
-    if (type.essence() == "application/pdf"_string
-        || type.essence() == "text/pdf"_string) {
-        // AD-HOC: The PDF viewer runs with an origin of its own.
+    // AD-HOC: The PDF viewer runs with an opaque origin of its own, which the UI process gives it. That keeps the
+    //         viewers of different PDFs apart, and gives them no storage.
+    if ((type.essence() == "application/pdf"_string
+            || type.essence() == "text/pdf"_string)
+        && pdf_viewer_origin.has_value()) {
         return HTML::DocumentToCreate::create(
             navigation_params, GC::create_function(GC::Heap::the(), [](HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
                 return load_pdf_document(navigation_params);
             }),
-            URL::Origin("resource"_string, String {}, {}));
+            pdf_viewer_origin.release_value());
     }
 
     // Otherwise, proceed onward.

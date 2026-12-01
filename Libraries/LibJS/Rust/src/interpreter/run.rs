@@ -55,7 +55,7 @@ pub fn should_dump_interpreter_assembly() -> bool {
         if value == "1" {
             return true;
         }
-        eprintln!(
+        ak::warnln!(
             "Ignoring LADYBIRD_JS_INTERPRETER_DUMP value '{}': expected 0 or 1",
             value.to_string_lossy()
         );
@@ -234,7 +234,7 @@ impl Vm {
     #[inline(never)]
     fn register_executable_with_debugger(&self, executable: Gc<Executable>) {
         if let Some(debugger) = self.debugger() {
-            debugger.register_executable(self, executable);
+            debugger.register_executable(executable);
         }
     }
 

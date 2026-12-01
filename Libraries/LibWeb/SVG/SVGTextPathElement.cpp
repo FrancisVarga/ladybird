@@ -6,16 +6,13 @@
 
 #include <LibGC/Heap.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGTextPathElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGTextPathElement);
-
-SVGTextPathElement::SVGTextPathElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGTextContentElement(document, move(qualified_name))
+SVGTextPathElement::SVGTextPathElement(DOM::RustMadePrefix prefix)
+    : SVGTextContentElement(prefix)
 {
 }
 
@@ -38,11 +35,6 @@ void SVGTextPathElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     SVGURIReferenceMixin::visit_edges(visitor);
-}
-
-CSS::ElementBoxKind SVGTextPathElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgTextPath;
 }
 
 // https://svgwg.org/svg2-draft/text.html#__svg__SVGTextPathElement__method

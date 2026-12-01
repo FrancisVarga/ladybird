@@ -77,6 +77,9 @@ interface Internals {
     DOMString writingSuggestion();
     Promise<undefined> writingSuggestionSettled();
     Promise<undefined> writingSuggestionRequestSent();
+
+    // Text replacements
+    Promise<undefined> textReplacementSettled();
     Promise<DOMString> activateSpellingMenuItem(SpellingMenuItem item, optional unsigned long guessIndex = 0);
 
     const unsigned short MOD_NONE = 0;
@@ -104,6 +107,8 @@ interface Internals {
     [CreatesPromise] Promise<undefined> performActions(DOMString actions);
     [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {});
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
+    // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character.
+    undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0);
     undefined sendTextEditingCommand(HTMLElement target, DOMString commandName, optional boolean extendSelection = false);
     undefined paste(HTMLElement target, DOMString text);
     undefined pasteFromClipboard();
@@ -134,15 +139,20 @@ interface Internals {
     DOMString currentCursor();
     // The color of one pixel of the current image cursor's bitmap, or null when the cursor is no image.
     DOMString? currentCursorPixel(long x, long y);
+    // The rect of the drag image in CSS pixels in the layout viewport, or null when none shows.
+    DOMString? dragImageRect();
+    // The color of one pixel of the drag image's bitmap, or null when none shows.
+    DOMString? dragImagePixel(long x, long y);
     DOMString themeColor();
 
     // Returns the text that would be placed on the clipboard if the user copied the current selection now.
     // Excludes nodes whose used value of user-select is 'none' — mirroring what browsers actually copy.
     DOMString selectedTextForClipboard();
 
-    undefined findInPage(DOMString query, optional boolean highlightAll = false);
+    undefined findInPage(DOMString query, optional boolean highlightAll = false, optional boolean caseSensitive = false, optional boolean dimPage = false);
     undefined findInPageNextMatch();
     undefined findInPageEnd();
+    boolean isDimmedForFindInPage();
 
     undefined setClipboardFile(DOMString name, DOMString mimeType, DOMString data);
 
@@ -173,6 +183,8 @@ interface Internals {
     undefined spoofCurrentURL(USVString url);
     // Gives the document the URL's origin in this process only, as a compromised process would claim it.
     undefined spoofCurrentOriginInThisProcess(USVString url);
+    // Gives the document the URL in this process only, leaving the Hub process's view of the document as it is.
+    undefined spoofCurrentURLInThisProcess(USVString url);
     // Sets the navigator compatibility mode of this process; the realms created afterwards expose what that mode has.
     undefined setNavigatorCompatibilityMode(InternalsNavigatorCompatibilityMode mode);
 
@@ -240,12 +252,13 @@ interface Internals {
     DOMString getComputedAriaLevel(Element element);
     undefined setAccessibilityFocusTarget(Element element);
     undefined setAccessibilityInterested();
+    undefined setListenForDOMMutations();
     unsigned short getEchoServerPort();
     unsigned short getHttpsEchoServerPort();
 
     undefined setHSTSPolicy(DOMString domain, unsigned long long maxAge, boolean includeSubDomains);
     undefined ingestHSTSHeader(USVString url, DOMString headerValue);
-    boolean isKnownHSTSHost(DOMString domain);
+    Promise<boolean> isKnownHSTSHost(DOMString domain);
 
     undefined setBrowserZoom(double factor);
     undefined setDevicePixelRatio(double ratio);
@@ -335,6 +348,9 @@ interface Internals {
     DOMString microphoneState();
     // Whether this process has a capture waiting on the AudioServer for its device.
     boolean audioCaptureIsPending();
+    // A live video track that keeps delivering the encoded frames of the media's first video track, the way a track
+    // received from a peer does.
+    MediaStreamTrack createEncodedVideoTrack(BufferSource media);
     undefined releaseHeldPermissionPrompt(optional unsigned long waiters = 1);
     Promise<undefined> advancePermissionClock(unsigned long long milliseconds);
     sequence<DOMString> permissionCacheOrigins();
@@ -343,6 +359,10 @@ interface Internals {
     // browser's id of each), the ids closed, the pages focused by a click, and the URLs opened by a click on a
     // notification whose page was gone. "{}" outside test-web.
     DOMString notificationsStateForTesting();
+
+    // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, with its
+    // parameters as JSON, and returns {"value": ...} or {"error": a WebDriver error code} as JSON.
+    DOMString virtualAuthenticatorCommandForTesting(DOMString command, DOMString parameters);
     // Acts on a shown notification as the user would: by its Notification object, or by the browser's id, for a
     // notification whose page is gone.
     undefined clickNotificationForTesting(Notification notification);
@@ -443,6 +463,9 @@ interface Internals {
     // Whether the rendering update in flight holds back the tasks of the document, as it does where no test holds it.
     boolean renderingUpdateHoldsTasksOf(Document document);
     undefined updateCompositorAnimations();
+    // Whether a frame can skip the style update of the effect of the animation associated with the element, as decided
+    // from the document's state now.
+    boolean animationCanSkipPerFrameStyleUpdate(Element element);
     boolean runEmptyAnimationStyleUpdateForTesting();
     undefined armCompositorAnimationTimersForTesting();
     undefined fireCompositorAnimationWakeupForTesting(double frameTimeMs);
@@ -465,6 +488,11 @@ interface Internals {
     // What the document's style engine holds on the heap, by owner, with the C++ style state its elements hold:
     // { owners: { name: bytes }, elements, styledElements }.
     object styleMemoryReport();
+
+    // What the document's layout holds on the heap: `owners` maps each owner to its bytes, beside `slots` (the rows the
+    // layout node arena has room for), `liveRows` (those of them that hold a box or a text node) and `layoutNodes`
+    // (the rows a C++ layout node was made for).
+    object layoutMemoryReport();
     // What the style engines of the document and the documents in its frames hold on the heap, each allocation counted
     // once however many of them share it.
     unsigned long long styleMemoryOfFrames();
@@ -528,6 +556,9 @@ interface Internals {
     boolean tabIsUsingMicrophone();
     // Whether the AudioServer holds a capture stream for this window's tab, whatever the tab shows.
     boolean tabIsCapturingAudio();
+    // Whether the page of the tab holds a capture stream of a camera, and how many this process has, opening or open.
+    boolean tabIsCapturingVideo();
+    unsigned long cameraCaptureStreamCount();
     // Has the UI process hear of a capture stream of this process whose label names none of its pages.
     undefined reportAudioCaptureOfUnknownPage(boolean capturing);
     // The ID of the page that shows this page's Picture-in-Picture window.

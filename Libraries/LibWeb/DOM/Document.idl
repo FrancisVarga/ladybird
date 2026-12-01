@@ -12,25 +12,25 @@ interface Document : Node {
     readonly attribute DOMString inputEncoding; // legacy alias of .characterSet
     readonly attribute DOMString contentType;
 
-    readonly attribute DocumentType? doctype;
-    readonly attribute Element? documentElement;
+    [ImplementedIn=Rust] readonly attribute DocumentType? doctype;
+    [ImplementedIn=Rust] readonly attribute Element? documentElement;
     HTMLCollection getElementsByTagName([FlyString] DOMString tagName);
     HTMLCollection getElementsByTagNameNS([FlyString] DOMString? namespace, [FlyString] DOMString localName);
     HTMLCollection getElementsByClassName(DOMString classNames);
 
     [CEReactions, NewObject] Element createElement([FlyString] DOMString localName, optional (DOMString or ElementCreationOptions) options = {});
     [CEReactions, NewObject] Element createElementNS([FlyString] DOMString? namespace, DOMString qualifiedName, optional (DOMString or ElementCreationOptions) options = {});
-    [NewObject] DocumentFragment createDocumentFragment();
-    [NewObject] Text createTextNode(DOMString data);
-    [NewObject] CDATASection createCDATASection(DOMString data);
-    [NewObject] Comment createComment(DOMString data);
-    [NewObject] ProcessingInstruction createProcessingInstruction([FlyString] DOMString target, DOMString data);
+    [ImplementedIn=Rust, NewObject] DocumentFragment createDocumentFragment();
+    [ImplementedIn=Rust, NewObject] Text createTextNode(DOMString data);
+    [ImplementedIn=Rust, NewObject] CDATASection createCDATASection(DOMString data);
+    [ImplementedIn=Rust, NewObject] Comment createComment(DOMString data);
+    [ImplementedIn=Rust, NewObject] ProcessingInstruction createProcessingInstruction(DOMString target, DOMString data);
 
     [CEReactions, NewObject] Node importNode(Node node, optional (boolean or ImportNodeOptions) options = false);
-    [CEReactions] Node adoptNode(Node node);
+    [CEReactions, ImplementedIn=Rust] Node adoptNode(Node node);
 
-    [NewObject] Attr createAttribute([FlyString] DOMString localName);
-    [NewObject] Attr createAttributeNS([FlyString] DOMString? namespace, [FlyString] DOMString qualifiedName);
+    [ImplementedIn=Rust, NewObject] Attr createAttribute(DOMString localName);
+    [ImplementedIn=Rust, NewObject] Attr createAttributeNS(DOMString? namespace, DOMString qualifiedName);
 
     [NewObject] Event createEvent([FlyString] DOMString interface); // legacy
 
@@ -73,7 +73,7 @@ partial interface Document {
     // DOM tree accessors
     getter object (DOMString name);
     [CEReactions] attribute DOMString title;
-    [CEReactions] attribute DOMString dir;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString dir;
     [CEReactions] attribute HTMLElement? body;
     readonly attribute HTMLHeadElement? head;
     [SameObject] readonly attribute HTMLCollection images;

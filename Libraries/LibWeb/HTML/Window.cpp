@@ -46,11 +46,12 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/HTMLCollection.h>
+#include <LibWeb/DOM/ParentNode.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/DocumentState.h>
@@ -339,6 +340,7 @@ GC::Ref<Window> Window::create()
 Window::Window()
     : DOM::EventTarget()
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_WINDOW);
     all_windows().set(*this);
 }
 
@@ -375,7 +377,7 @@ void Window::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_animation_frame_callback_driver);
     visitor.visit(m_idle_request_callbacks);
     visitor.visit(m_runnable_idle_callbacks);
-    visitor.visit(m_close_watcher_manager);
+    DOM::RustFFI::rust_html_trace_close_watcher_manager(&m_close_watcher_manager, reinterpret_cast<GCVisitor*>(&visitor));
     visitor.visit(m_cookie_store);
     visitor.visit(m_speech_synthesis);
     visitor.visit(m_locationbar);
@@ -391,6 +393,7 @@ void Window::finalize()
 {
     Base::finalize();
     WindowOrWorkerGlobalScopeMixin::finalize();
+    DOM::RustFFI::rust_html_close_watcher_manager_destroy(&m_close_watcher_manager);
 }
 
 Window::~Window() = default;
@@ -902,7 +905,7 @@ void Window::notify_about_user_activation()
     m_has_sticky_activation = true;
 
     // 5.4. Notify the close watcher manager about user activation given window.
-    close_watcher_manager()->notify_about_user_activation();
+    DOM::RustFFI::rust_html_notify_the_close_watcher_manager_about_user_activation(&m_close_watcher_manager);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
@@ -1511,14 +1514,6 @@ GC::Ref<Navigator> Window::navigator()
     if (!m_navigator)
         m_navigator = Navigator::create(*this);
     return GC::Ref { *m_navigator };
-}
-
-// https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-GC::Ref<CloseWatcherManager> Window::close_watcher_manager()
-{
-    if (!m_close_watcher_manager)
-        m_close_watcher_manager = CloseWatcherManager::create();
-    return GC::Ref { *m_close_watcher_manager };
 }
 
 // https://cookiestore.spec.whatwg.org/#Window
@@ -2356,8 +2351,9 @@ Vector<Utf16FlyString> Window::supported_property_names() const
         if (auto name = element->name(); name.has_value())
             property_names.set(*name, AK::HashSetExistingEntryBehavior::Keep);
     }
-    associated_document().element_by_id().for_each_id([&](auto id) {
-        property_names.set(id, AK::HashSetExistingEntryBehavior::Keep);
+    // NB: libweb_rust keeps the document's elements by ID, see Rust/src/dom/id_map.rs.
+    DOM::RustFFI::rust_dom_for_each_id(&associated_document(), &property_names, [](void* context, size_t id) {
+        static_cast<HashTable<Utf16FlyString>*>(context)->set(Utf16FlyString::from_raw(id), AK::HashSetExistingEntryBehavior::Keep);
     });
 
     Vector<Utf16FlyString> result;
@@ -2372,7 +2368,7 @@ bool Window::is_supported_property_name(Utf16FlyString const& name) const
     // OPTIMIZATION: Answer membership without constructing the full set of supported names.
     //               In particular, unrelated element IDs need not be visited for a property lookup.
     auto& document = associated_document();
-    if (document.element_by_id().contains(name))
+    if (DOM::RustFFI::rust_dom_has_element_with_id(&document, name.raw_identity()))
         return true;
     for (auto element : document.potentially_named_elements()) {
         if (is_named_element_by_name(*element) && element->name() == name)
@@ -2457,9 +2453,10 @@ Window::NamedObjects Window::named_objects(Utf16View name)
         if (auto element_name = element->name(); element_name.has_value() && element_name->view() == name)
             objects.elements.append(*element);
     }
-    associated_document().element_by_id().for_each_element_with_id(name, associated_document(), [&](auto& element) {
-        objects.elements.append(element);
-    });
+    DOM::RootedNodeList elements_with_id;
+    DOM::elements_with_id(associated_document(), name, DOM::InTreeOrder::Yes, elements_with_id);
+    for (auto const& element : elements_with_id.nodes())
+        objects.elements.append(static_cast<DOM::Element&>(*element));
 
     return objects;
 }
@@ -2474,19 +2471,15 @@ bool Window::find(Utf16View string)
     if (!selection)
         return false;
 
-    auto current_range = selection->range();
-    auto matches = document.find_matching_text(string, CaseSensitivity::CaseInsensitive);
-    auto match = matches.first_matching([&](auto const& match) {
-        if (!current_range)
-            return true;
-        auto position = DOM::position_of_boundary_point_relative_to_other_boundary_point_in_flat_tree(match->start(), current_range->end());
-        return !position.has_value() || *position != DOM::RelativeBoundaryPointPosition::Before;
-    });
-    if (!match.has_value())
+    Optional<DOM::BoundaryPoint> search_start;
+    if (auto current_range = selection->range())
+        search_start = current_range->end();
+    auto match = document.find_first_matching_text(string, CaseSensitivity::CaseInsensitive, search_start);
+    if (!match)
         return false;
 
-    auto start = (*match)->start();
-    auto end = (*match)->end();
+    auto start = match->start();
+    auto end = match->end();
     MUST(selection->set_base_and_extent(start.node, start.offset, end.node, end.offset));
     selection->scroll_focus_into_view();
     return true;

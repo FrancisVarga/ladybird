@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/MimeData.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Promise.h>
@@ -17,9 +18,11 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
+#include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CrossOrigin/AbstractOperations.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactions.h>
+#include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -41,6 +44,7 @@
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 
 // What the Rust bindings of the interfaces implemented in Rust ask of LibWeb's C++ bindings, declared on the Rust
 // side in Libraries/LibWeb/Bindings/Rust/src/bindings/services.rs.
@@ -101,10 +105,11 @@ JSCompletion web_bindings_invoke_callback_function(void* callback, bool has_this
 void web_bindings_invoke_callback_function_and_report(void* callback, ReadonlySpan<JSValue> arguments);
 JSObject* web_bindings_callback_function_callback(void* callback);
 void* web_bindings_invoke_promise_callback_function(void* callback, bool has_this_value, JSValue this_value, ReadonlySpan<JSValue> arguments);
-void web_bindings_push_element_queue();
-void web_bindings_pop_element_queue_and_invoke_reactions();
+HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
+void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack*);
 bool web_bindings_realm_is_window(void* realm);
 bool web_bindings_realm_is_secure_context(void* realm);
+bool web_bindings_realm_exposes_experimental_member(void* realm, ReadonlyBytes name);
 void web_bindings_report_an_exception(void* realm, JSValue exception);
 HTML::Window* web_bindings_window_from_global_object(JSObject* global_object);
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*));
@@ -115,6 +120,42 @@ bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
 bool web_bindings_window_has_transient_activation(HTML::Window*);
 void web_bindings_window_consume_user_activation(HTML::Window*);
 void web_bindings_window_give_transient_activation(HTML::Window*);
+bool web_bindings_is_dedicated_worker_global_scope(JSObject* global_object);
+void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t));
+
+// What the bucket file system of an environment answered, declared on the Rust side in
+// Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs.
+struct FfiFileSystemResponse {
+    u8 error;
+    bool has_child;
+    u8 child_kind;
+    i32 fd;
+    i32 lock_fd;
+    u64 handle;
+    u64 capacity;
+};
+// What the bucket file system of an environment is asked, declared on the Rust side in
+// Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs. The strings are UTF-8.
+struct FfiFileSystemRequest {
+    u8 operation;
+    u8 kind;
+    u8 lock_mode;
+    bool flag;
+    bool has_after;
+    u8 const* const* path_items;
+    size_t const* path_item_lengths;
+    size_t path_size;
+    u8 const* const* destination_path_items;
+    size_t const* destination_path_item_lengths;
+    size_t destination_path_size;
+    u8 const* name;
+    size_t name_length;
+    u8 const* after;
+    size_t after_length;
+    u64 handle;
+    u64 capacity;
+};
+void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 bool web_bindings_is_service_worker_global_scope(JSObject* global_object);
 DOM::EventTarget* web_bindings_window_as_event_target(HTML::Window*);
 HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document*);
@@ -154,10 +195,15 @@ GC::Cell* web_bindings_cell_of_wrapper(JSObject* wrapper);
 bool web_bindings_object_is_window_proxy(JSObject* object);
 JSObject* web_bindings_window_proxy_object_in_realm(JSObject* object, void* realm);
 JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, FlatPtr message);
+void* web_bindings_wrap_wrappable(void* realm, void* cell);
+bool web_bindings_a_require_trusted_types_for_directive_was_made();
+void* web_bindings_element_attribute_map(void* element);
+void* web_bindings_relevant_global_object_of_node_document(void* node);
+size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url);
 JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform_object, ReadonlyBytes identifier, u8 type);
+JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception);
 bool web_bindings_extract_an_origin(JSObject* object, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 
-void* web_css_wrap_object(void* realm, void* cell);
 void* web_css_realm_document(void* realm);
 
 void* web_bindings_wrapper_world(void* realm, bool* is_main_world)
@@ -180,12 +226,37 @@ void web_bindings_set_rust_wrapper(void* realm, void* cell, JSObject* wrapper)
     host_defined_wrapper_world(*static_cast<JS::Realm*>(realm)).set_rust_wrapper(*static_cast<RustInterfaceCell*>(cell), host_object);
 }
 
-void* web_css_wrap_object(void* realm, void* cell)
+void* web_bindings_wrap_wrappable(void* realm, void* cell)
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto& wrappable = *static_cast<GCAllocatedWrappable*>(static_cast<GC::Cell*>(cell));
     auto wrapper = wrap(host_defined_wrapper_world(js_realm), js_realm, GC::Ref<Wrappable> { wrappable });
     return JS::HostABI::object_to_abi(wrapper.ptr());
+}
+
+bool web_bindings_a_require_trusted_types_for_directive_was_made()
+{
+    return ContentSecurityPolicy::Directives::Directive::a_require_trusted_types_for_directive_was_made();
+}
+
+void* web_bindings_element_attribute_map(void* element)
+{
+    return static_cast<DOM::Element*>(static_cast<GC::Cell*>(element))->attributes().ptr();
+}
+
+void* web_bindings_relevant_global_object_of_node_document(void* node)
+{
+    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
+    return JS::HostABI::object_to_abi(&HTML::relevant_global_object(document));
+}
+
+size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url)
+{
+    auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
+    auto url_string = document.encoding_parse_and_serialize_url(Utf16String::from_raw(static_cast<FlatPtr>(url)));
+    if (!url_string.has_value())
+        return 0;
+    return static_cast<size_t>(move(*url_string).into_raw());
 }
 
 void* web_css_realm_document(void* realm)
@@ -198,19 +269,33 @@ bool web_bindings_realm_is_secure_context(void* realm)
     return HTML::is_secure_context(principal_host_defined_environment_settings_object(*static_cast<JS::Realm*>(realm)));
 }
 
+bool web_bindings_realm_exposes_experimental_member(void* realm, ReadonlyBytes name)
+{
+    auto& settings = principal_host_defined_environment_settings_object(*static_cast<JS::Realm*>(realm));
+    return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(settings, StringView { name });
+}
+
 void web_bindings_report_an_exception(void* realm, JSValue exception)
 {
     HTML::report_exception(JS::throw_completion(JS::HostABI::value_from_abi(exception)), *static_cast<JS::Realm*>(realm));
 }
 
-void web_bindings_push_element_queue()
+HTML::CustomElementReactionsStack* web_bindings_push_element_queue()
 {
-    main_thread_similar_origin_window_agent().custom_element_reactions_stack.element_queue_stack.append({});
+    auto& reactions_stack = main_thread_similar_origin_window_agent().custom_element_reactions_stack;
+    reactions_stack.element_queue_stack.append({});
+    return &reactions_stack;
 }
 
-void web_bindings_pop_element_queue_and_invoke_reactions()
+void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack* reactions_stack)
 {
-    auto queue = main_thread_similar_origin_window_agent().custom_element_reactions_stack.element_queue_stack.take_last();
+    auto& element_queue_stack = reactions_stack->element_queue_stack;
+    // OPTIMIZATION: Invoking the custom element reactions in an empty queue does nothing.
+    if (element_queue_stack.last().is_empty()) {
+        element_queue_stack.take_last();
+        return;
+    }
+    auto queue = element_queue_stack.take_last();
     HTML::invoke_custom_element_reactions(queue);
 }
 
@@ -268,6 +353,64 @@ void web_bindings_window_give_transient_activation(HTML::Window* window)
     window->set_has_sticky_activation(true);
 }
 
+bool web_bindings_is_dedicated_worker_global_scope(JSObject* global_object)
+{
+    auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object));
+    return worker_global_scope && is<HTML::DedicatedWorkerGlobalScope>(*worker_global_scope);
+}
+
+void web_bindings_file_system_request(HTML::EnvironmentSettingsObject* environment, FfiFileSystemRequest const* ffi_request, FfiFileSystemResponse* ffi_response, void* ctx, void (*on_child_name)(void*, u8 const*, size_t))
+{
+    auto to_string = [](u8 const* characters, size_t length) {
+        return String::from_utf8_without_validation({ characters, length });
+    };
+    auto to_path = [&](u8 const* const* items, size_t const* item_lengths, size_t size) {
+        Vector<String> path;
+        path.ensure_capacity(size);
+        for (size_t i = 0; i < size; ++i)
+            path.unchecked_append(to_string(items[i], item_lengths[i]));
+        return path;
+    };
+
+    FileSystem::Request request;
+    request.operation = static_cast<FileSystem::Operation>(ffi_request->operation);
+    request.path = to_path(ffi_request->path_items, ffi_request->path_item_lengths, ffi_request->path_size);
+    request.destination_path = to_path(ffi_request->destination_path_items, ffi_request->destination_path_item_lengths, ffi_request->destination_path_size);
+    request.name = to_string(ffi_request->name, ffi_request->name_length);
+    if (ffi_request->has_after)
+        request.after = to_string(ffi_request->after, ffi_request->after_length);
+    request.kind = static_cast<FileSystem::EntryKind>(ffi_request->kind);
+    request.lock_mode = static_cast<FileSystem::LockMode>(ffi_request->lock_mode);
+    request.flag = ffi_request->flag;
+    request.handle = ffi_request->handle;
+    request.capacity = ffi_request->capacity;
+
+    // NB: The process that keeps the files derives the storage key from the environment, and answers for its bucket.
+    auto response = Bindings::principal_host_defined_page(environment->realm()).client().page_did_request_file_system_operation(*environment, request);
+
+    auto took_lock = request.operation == FileSystem::Operation::OpenForSyncAccess || request.operation == FileSystem::Operation::OpenForWriting;
+    if (took_lock && response.error == FileSystem::Error::None)
+        FileSystem::did_take_lock(*environment);
+
+    ffi_response->error = to_underlying(response.error);
+    ffi_response->fd = response.file.has_value() ? response.file->take_fd() : -1;
+    ffi_response->lock_fd = response.lock.has_value() ? response.lock->take_fd() : -1;
+    ffi_response->handle = response.handle;
+    ffi_response->capacity = response.capacity;
+    ffi_response->has_child = response.child_name.has_value();
+    ffi_response->child_kind = to_underlying(response.child_kind);
+    if (response.child_name.has_value()) {
+        auto bytes = response.child_name->bytes();
+        on_child_name(ctx, bytes.data(), bytes.size());
+    }
+}
+
+void web_bindings_guess_mime_type_based_on_filename(u8 const* name, size_t name_length, void* ctx, void (*on_mime_type)(void*, u8 const*, size_t))
+{
+    auto mime_type = Core::guess_mime_type_based_on_filename({ name, name_length });
+    on_mime_type(ctx, mime_type.bytes().data(), mime_type.length());
+}
+
 bool web_bindings_is_service_worker_global_scope(JSObject* global_object)
 {
     auto* worker_global_scope = Bindings::worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object));
@@ -291,6 +434,8 @@ bool web_bindings_document_is_fully_active(DOM::Document* document)
 
 static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 3);
 static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 7);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 10);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 11);
 
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8 feature)
 {
@@ -500,11 +645,17 @@ JSObject* web_bindings_create_dom_exception(void* realm, ReadonlyBytes name, Fla
 JSCompletion web_bindings_perform_a_security_check(void* realm, JSValue platform_object, ReadonlyBytes identifier, u8 type)
 {
     auto& vm = static_cast<JS::Realm*>(realm)->vm();
-    auto identifier_string = Utf16String::from_utf8_without_validation(StringView { identifier });
-    auto result = HTML::perform_a_security_check(vm, JS::HostABI::value_from_abi(platform_object), identifier_string.utf16_view(), static_cast<HTML::SecurityCheckType>(type));
+    auto result = HTML::perform_a_security_check(vm, JS::HostABI::value_from_abi(platform_object), Utf16View::from_ascii(StringView { identifier }), static_cast<HTML::SecurityCheckType>(type));
     if (result.is_error())
         return JS::HostABI::throw_completion_to_abi(result.error().value());
     return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::js_undefined()));
+}
+
+JSCompletion web_bindings_throw_hook_exception(void* realm, DOM::RustFFI::HookException* exception)
+{
+    auto& js_realm = *static_cast<JS::Realm*>(realm);
+    auto completion = WebIDL::exception_to_throw_completion(js_realm.vm(), js_realm, DOM::take_hook_exception(*exception));
+    return JS::HostABI::throw_completion_to_abi(completion.value());
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin

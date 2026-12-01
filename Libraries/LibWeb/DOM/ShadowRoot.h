@@ -13,8 +13,6 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/AnchorNameMap.h>
 #include <LibWeb/DOM/DocumentFragment.h>
-#include <LibWeb/DOM/ElementByIdMap.h>
-#include <LibWeb/DOM/SlotRegistry.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/ObservableArray.h>
@@ -23,44 +21,39 @@ namespace Web::DOM {
 
 struct AdoptedStyleSheetsAccess;
 
+// NB: libweb_rust allocates, traces and destroys every shadow root, and makes the prefix of each, over which C++
+//     constructs the rest, see Rust/src/dom/node_objects.rs.
 class WEB_API ShadowRoot final : public DocumentFragment {
     WEB_WRAPPABLE(ShadowRoot, DocumentFragment);
-    GC_DECLARE_ALLOCATOR(ShadowRoot);
 
 public:
     [[nodiscard]] static GC::Ref<ShadowRoot> create(Document&, Element& host, ShadowRootMode);
 
-    ShadowRootMode mode() const { return m_mode; }
+    ShadowRootMode mode() const { return (m_core.flags & RustFFI::NODE_IS_CLOSED_SHADOW_ROOT) ? ShadowRootMode::Closed : ShadowRootMode::Open; }
 
-    SlotAssignmentMode slot_assignment() const { return m_slot_assignment; }
-    void set_slot_assignment(SlotAssignmentMode slot_assignment) { m_slot_assignment = slot_assignment; }
+    SlotAssignmentMode slot_assignment() const { return static_cast<SlotAssignmentMode>(m_shadow_root_core.slot_assignment); }
+    void set_slot_assignment(SlotAssignmentMode slot_assignment) { m_shadow_root_core.slot_assignment = to_underlying(slot_assignment); }
 
-    bool delegates_focus() const { return m_delegates_focus; }
-    void set_delegates_focus(bool delegates_focus) { m_delegates_focus = delegates_focus; }
+    bool delegates_focus() const { return has_shadow_root_flag(RustFFI::SHADOW_ROOT_DELEGATES_FOCUS); }
 
-    [[nodiscard]] bool declarative() const { return m_declarative; }
-    void set_declarative(bool declarative) { m_declarative = declarative; }
+    [[nodiscard]] bool declarative() const { return has_shadow_root_flag(RustFFI::SHADOW_ROOT_DECLARATIVE); }
+    void set_declarative(bool declarative) { set_shadow_root_flag(RustFFI::SHADOW_ROOT_DECLARATIVE, declarative); }
 
-    [[nodiscard]] bool clonable() const { return m_clonable; }
-    void set_clonable(bool clonable) { m_clonable = clonable; }
+    [[nodiscard]] bool clonable() const { return has_shadow_root_flag(RustFFI::SHADOW_ROOT_CLONABLE); }
 
-    [[nodiscard]] bool serializable() const { return m_serializable; }
-    void set_serializable(bool serializable) { m_serializable = serializable; }
+    [[nodiscard]] bool serializable() const { return has_shadow_root_flag(RustFFI::SHADOW_ROOT_SERIALIZABLE); }
 
     void set_onslotchange(WebIDL::CallbackType*);
     WebIDL::CallbackType* onslotchange();
 
-    bool available_to_element_internals() const { return m_available_to_element_internals; }
-    void set_available_to_element_internals(bool available_to_element_internals) { m_available_to_element_internals = available_to_element_internals; }
+    bool available_to_element_internals() const { return has_shadow_root_flag(RustFFI::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS); }
+    void set_available_to_element_internals(bool available_to_element_internals) { set_shadow_root_flag(RustFFI::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS, available_to_element_internals); }
 
     [[nodiscard]] bool is_user_agent_internal() const { return m_user_agent_internal; }
     void set_user_agent_internal(bool user_agent_internal) { m_user_agent_internal = user_agent_internal; }
 
     [[nodiscard]] bool uses_document_style_sheets() const { return m_uses_document_style_sheets; }
     void set_uses_document_style_sheets(bool value) { m_uses_document_style_sheets = value; }
-
-    // ^EventTarget
-    virtual EventTarget* get_parent(Event const&) override;
 
     WebIDL::ExceptionOr<Utf16String> inner_html() const;
     WebIDL::ExceptionOr<void> set_inner_html(Utf16View, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> = nullptr);
@@ -82,25 +75,11 @@ public:
     void for_each_css_style_sheet(Function<void(CSS::StyleSheetState&)>&& callback) const;
     void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
-    ElementByIdMap& element_by_id() const;
-
     AnchorNameMap& anchor_name_map() { return m_anchor_name_map; }
     AnchorNameMap const& anchor_name_map() const { return m_anchor_name_map; }
 
-    void register_slot(HTML::HTMLSlotElement&);
-    void unregister_slot(HTML::HTMLSlotElement&);
-
-    template<typename Callback>
-    void for_each_registered_slot(Callback callback)
-    {
-        if (m_slot_registry)
-            m_slot_registry->for_each_slot(callback);
-    }
-
-    GC::Ptr<HTML::HTMLSlotElement> first_slot_with_name(Utf16View name) const;
-
-    void set_needs_slot_assignment(HTML::HTMLSlotElement&);
     void assign_slottables_if_needed();
+    void did_start_needing_slot_assignment();
 
     CSS::StyleScope const& style_scope() const { return m_style_scope; }
     CSS::StyleScope& style_scope() { return m_style_scope; }
@@ -114,8 +93,9 @@ public:
     bool keep_custom_element_registry_null() const { return m_keep_custom_element_registry_null; }
     void set_keep_custom_element_registry_null(bool value) { m_keep_custom_element_registry_null = value; }
 
-    HTML::RadioButtonGroupRegistry& ensure_radio_button_group_registry();
-
+    // NB: The buffers of the core are freed when the cell is swept, not when it is finalized, as the C++ members that
+    //     held them were, so that the finalizer of another dead cell can still read them.
+    GC_ALLOW_CELL_DESTRUCTOR virtual ~ShadowRoot() override;
     virtual void finalize() override;
 
     GC::Ptr<Element> retargeted_fullscreen_element() const;
@@ -125,7 +105,6 @@ public:
     // tree: it is what a shadow-tree element's relations name, and it is what bounds the region a
     // `:host()` rule reaches. Without an identity of its own, that region has no name and every
     // route across the boundary widens to the document.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_style_node_id; }
     void set_style_node_id(CSS::StyleNodeID);
 
     // A shadow root is also a style scope, and that is a longer-lived thing than its place in the
@@ -133,8 +112,8 @@ public:
     // it leaves; the scope identity has to survive that, because a sheet adopted into the scope is
     // detached with the identity it was attached with. Only moving to another document retires it,
     // since identities belong to one document's engine.
-    [[nodiscard]] CSS::TreeScopeID style_engine_tree_scope() const { return m_style_engine_tree_scope; }
-    void set_style_engine_tree_scope(CSS::TreeScopeID tree_scope) { m_style_engine_tree_scope = tree_scope; }
+    [[nodiscard]] CSS::TreeScopeID style_engine_tree_scope() const { return m_document_fragment_core.style_engine_tree_scope; }
+    void set_style_engine_tree_scope(CSS::TreeScopeID tree_scope) { m_document_fragment_core.style_engine_tree_scope = tree_scope; }
 
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
@@ -144,40 +123,34 @@ private:
 
     GC::Ref<WebIDL::ObservableArray> adopted_style_sheets() const;
 
-    ShadowRoot(Document&, Element& host, ShadowRootMode);
+    explicit ShadowRoot(RustMadePrefix);
 
     // ^Node
-    virtual bool is_shadow_root() const final { return true; }
     virtual void adopted_from(Document&) override;
 
     void calculate_part_element_map();
 
-    CSS::StyleNodeID m_style_node_id;
-    CSS::TreeScopeID m_style_engine_tree_scope;
+    // NB: The slot assignment and the slots of the shadow tree, see Rust/src/dom/slots.rs. In a union, so that
+    //     ShadowRoot(RustMadePrefix, ...) can leave it as libweb_rust made it, and libweb_rust releases what it holds.
+    union {
+        RustFFI::ShadowRootCore m_shadow_root_core;
+    };
 
-    // NOTE: The specification doesn't seem to specify a default value for mode. Assuming closed for now.
-    ShadowRootMode m_mode { ShadowRootMode::Closed };
-    SlotAssignmentMode m_slot_assignment { SlotAssignmentMode::Named };
-    bool m_delegates_focus { false };
-    bool m_available_to_element_internals { false };
+    // NB: The delegates focus, available to element internals, declarative, clonable and serializable of the shadow
+    //     root are SHADOW_ROOT_* flags of its core, see Rust/src/dom/shadow_root.rs.
+    bool has_shadow_root_flag(u8 flag) const { return m_shadow_root_core.flags & flag; }
+    void set_shadow_root_flag(u8 flag, bool value)
+    {
+        if (value)
+            m_shadow_root_core.flags |= flag;
+        else
+            m_shadow_root_core.flags &= ~flag;
+    }
+
     bool m_user_agent_internal { false };
     bool m_uses_document_style_sheets { false };
 
-    // https://dom.spec.whatwg.org/#shadowroot-declarative
-    bool m_declarative { false };
-
-    // https://dom.spec.whatwg.org/#shadowroot-clonable
-    bool m_clonable { false };
-
-    // https://dom.spec.whatwg.org/#shadowroot-serializable
-    bool m_serializable { false };
-
-    mutable OwnPtr<ElementByIdMap> m_element_by_id;
-
     AnchorNameMap m_anchor_name_map;
-
-    OwnPtr<SlotRegistry> m_slot_registry;
-    Vector<GC::Ref<HTML::HTMLSlotElement>> m_slots_needing_assignment;
 
     GC::Member<CSS::StyleSheetList> m_style_sheets;
     mutable GC::Member<WebIDL::ObservableArray> m_adopted_style_sheets;
@@ -197,16 +170,11 @@ private:
     // https://dom.spec.whatwg.org/#shadowroot-keep-custom-element-registry-null
     bool m_keep_custom_element_registry_null { false };
 
-    GC::Member<HTML::RadioButtonGroupRegistry> m_radio_button_group_registry;
-
 public:
     using DocumentShadowRootList = IntrusiveList<&ShadowRoot::m_list_node>;
     using DocumentSlotAssignmentList = IntrusiveList<&ShadowRoot::m_slot_assignment_list_node>;
     using DocumentCounterStyleSettleList = IntrusiveList<&ShadowRoot::m_counter_style_settle_list_node>;
 };
-
-template<>
-inline bool Node::fast_is<ShadowRoot>() const { return node_type() == to_underlying(NodeType::DOCUMENT_FRAGMENT_NODE) && is_shadow_root(); }
 
 // https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
 // In shadow-including tree order is shadow-including preorder, depth-first traversal of a node tree.

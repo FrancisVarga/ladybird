@@ -1,0 +1,63 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The DOM, whose node and element state this crate defines the layout of. C++ embeds the structures in its DOM
+//! objects, which include them from the generated header LibWeb/DOM/RustFFI.h.
+
+pub mod adopt;
+pub mod attr;
+pub mod attributes;
+pub mod bindings;
+pub mod character_data;
+pub mod child_index;
+pub mod clone;
+pub mod collection;
+pub mod dispatch;
+pub mod element;
+pub mod element_core;
+pub mod element_kind_facts;
+pub mod element_objects;
+pub mod element_steps;
+pub mod event;
+pub mod event_listeners;
+pub mod event_target;
+pub mod fullscreen;
+pub mod hooks;
+pub mod id_map;
+pub mod insert;
+pub mod links;
+pub mod move_node;
+pub mod mutation_observers;
+pub mod node;
+pub mod node_class;
+pub mod node_core;
+pub mod node_directory;
+pub mod node_interface;
+pub mod node_mixins;
+pub mod node_objects;
+pub mod node_ref;
+pub mod pre_insert;
+pub mod prefix;
+pub mod qualified_name;
+pub mod queries;
+pub mod range;
+pub mod range_contents;
+pub mod rare_extras;
+pub mod remove;
+pub mod replace;
+pub mod rooted_nodes;
+pub mod shadow_root;
+pub mod slots;
+mod steps;
+pub mod strings;
+#[cfg(test)]
+pub(crate) mod test_tree;
+pub mod top_layer;
+pub mod trace;
+pub mod traversal;
+mod tree;
+pub mod tree_version;
+pub mod weak_cells;

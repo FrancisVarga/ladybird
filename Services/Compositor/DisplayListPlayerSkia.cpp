@@ -77,11 +77,6 @@ struct DisplayListPlayerSkia::RasterState {
     Vector<VectorImageInProgress, 2> vector_images_in_progress;
 };
 
-DisplayListPlayerSkia::DisplayListPlayerSkia()
-    : DisplayListPlayerSkia(Gfx::SkiaBackendContext::the_main_thread_context())
-{
-}
-
 DisplayListPlayerSkia::DisplayListPlayerSkia(RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
     : m_skia_backend_context(move(skia_backend_context))
     , m_raster_state(make<RasterState>())
@@ -254,7 +249,7 @@ static bool rect_is_pixel_aligned(SkRect const& rect)
     return rect.left() == roundf(rect.left()) && rect.top() == roundf(rect.top()) && rect.right() == roundf(rect.right()) && rect.bottom() == roundf(rect.bottom());
 }
 
-static void paint_scrollbar_into_surface(Gfx::PaintingSurface& surface, PresentedScrollbar const& scrollbar)
+void DisplayListPlayerSkia::paint_scrollbar(PresentedScrollbar const& scrollbar)
 {
     auto opacity = scrollbar.opacity;
     if (opacity <= 0)
@@ -266,7 +261,7 @@ static void paint_scrollbar_into_surface(Gfx::PaintingSurface& surface, Presente
     auto radius = thumb_rect.width() / 2;
     auto thumb_rrect = SkRRect::MakeRectXY(thumb_rect, radius, radius);
 
-    auto& canvas = surface.canvas();
+    auto& canvas = surface().canvas();
 
     SkPaint gutter_fill_paint;
     gutter_fill_paint.setColor(to_skia_color(scrollbar.track_color));
@@ -292,11 +287,6 @@ static void paint_scrollbar_into_surface(Gfx::PaintingSurface& surface, Presente
     stroke_paint.setColor(to_skia_color(scrollbar.thumb_outline_color));
     stroke_paint.setAlphaf(stroke_paint.getAlphaf() * opacity);
     canvas.drawRRect(thumb_rrect, stroke_paint);
-}
-
-void DisplayListPlayerSkia::paint_scrollbar(PresentedScrollbar const& scrollbar)
-{
-    paint_scrollbar_into_surface(surface(), scrollbar);
 }
 
 // The turn that sets a run laid out as horizontal text, from the top-left corner of rect, along a vertical line.
@@ -446,7 +436,18 @@ void DisplayListPlayerSkia::play_command(DrawCanvas const& command)
     if (!canvas_surface)
         return;
 
-    auto image = canvas_surface->sk_image_snapshot<sk_sp<SkImage>>();
+    sk_sp<SkImage> image;
+    RefPtr<Gfx::Bitmap> read_back_bitmap;
+    if (!m_skia_backend_context && canvas_surface->skia_backend_context()) {
+        auto bitmap = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, canvas_surface->size());
+        if (bitmap.is_error())
+            return;
+        read_back_bitmap = bitmap.release_value();
+        canvas_surface->read_into_bitmap(*read_back_bitmap);
+        image = Gfx::sk_image_from_bitmap(*read_back_bitmap, {});
+    } else {
+        image = canvas_surface->sk_image_snapshot<sk_sp<SkImage>>();
+    }
     if (!image)
         return;
 
@@ -894,9 +895,12 @@ void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
     SkMatrix matrix;
     matrix.setRotate(command.gradient_angle, rect_center.x(), rect_center.y());
 
+    // NB: A gradient that does not repeat extends its first and last colors past its gradient line. Repeating it
+    //     instead puts its first color where the edges of the box sample just past the end of the line.
+    auto tile_mode = command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp;
     auto color_space = SkColorSpace::MakeSRGB();
     auto interpolation = to_skia_interpolation(command.interpolation_method);
-    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, SkTileMode::kRepeat, color_space }, interpolation };
+    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
     auto shader = SkShaders::LinearGradient(points.data(), gradient, &matrix);
 
     SkPaint paint;
@@ -904,6 +908,18 @@ void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
     paint.setShader(shader);
     apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
     surface().canvas().drawRect(to_skia_rect(rect), paint);
+}
+
+// Skia scales the blur of a mask filter by how far apart the canvas matrix maps points around the origin of the local
+// coordinate system. A matrix with perspective maps them differently across the plane, so under one the blur is scaled
+// by how far apart the matrix maps points around the middle of the blurred shape instead.
+static sk_sp<SkMaskFilter> blur_mask_filter(SkCanvas const& canvas, float sigma, SkPoint middle_of_blurred_shape)
+{
+    auto matrix = canvas.getTotalMatrix();
+    if (!matrix.hasPerspective())
+        return SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma);
+    matrix.preTranslate(middle_of_blurred_shape.x(), middle_of_blurred_shape.y());
+    return SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, matrix.mapRadius(sigma), false);
 }
 
 void DisplayListPlayerSkia::play_command(PaintOuterBoxShadow const& command)
@@ -916,8 +932,8 @@ void DisplayListPlayerSkia::play_command(PaintOuterBoxShadow const& command)
     SkPaint paint;
     paint.setAntiAlias(true);
     paint.setColor(to_skia_color(command.color));
-    paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, command.blur_radius / 2));
     auto shadow_rounded_rect = to_skia_rrect(command.shadow_rect, command.shadow_corner_radii);
+    paint.setMaskFilter(blur_mask_filter(canvas, command.blur_radius / 2, shadow_rounded_rect.rect().center()));
     canvas.drawRRect(shadow_rounded_rect, paint);
     canvas.restore();
 }
@@ -931,7 +947,9 @@ void DisplayListPlayerSkia::play_command(PaintPathBoxShadow const& command)
     // The spread distance grows the shape of an outer shadow, and shrinks the shape whose outside casts an inner one,
     // by the outline of a stroke along the shape twice as wide.
     auto shadow_shape = shape;
-    if (command.spread_distance != 0) {
+    if (command.spread_shadow_shape_path_data.size != 0) {
+        shadow_shape = path_from_data(command.spread_shadow_shape_path_data);
+    } else if (command.spread_distance != 0) {
         SkPaint outline_paint;
         outline_paint.setStyle(SkPaint::kStroke_Style);
         outline_paint.setStrokeWidth(2 * AK::abs(command.spread_distance));
@@ -959,7 +977,7 @@ void DisplayListPlayerSkia::play_command(PaintPathBoxShadow const& command)
     paint.setAntiAlias(true);
     paint.setColor(to_skia_color(command.color));
     if (command.blur_radius > 0)
-        paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, command.blur_radius / 2));
+        paint.setMaskFilter(blur_mask_filter(canvas, command.blur_radius / 2, shape.getBounds().center()));
     canvas.drawPath(shadow_shape, paint);
     canvas.restore();
 }
@@ -982,7 +1000,7 @@ void DisplayListPlayerSkia::play_command(PaintInnerBoxShadow const& command)
     SkPaint path_paint;
     path_paint.setAntiAlias(true);
     path_paint.setColor(to_skia_color(command.color));
-    path_paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, command.blur_radius / 2));
+    path_paint.setMaskFilter(blur_mask_filter(canvas, command.blur_radius / 2, outer_rect.rect().center()));
     canvas.save();
     canvas.clipRRect(to_skia_rrect(command.device_content_rect, command.content_corner_radii), true);
     canvas.drawPath(result_path, path_paint);
@@ -1159,15 +1177,7 @@ static SkPaint gradient_paint_style_to_skia_paint(
 
     VERIFY(color_stop_colors.size() == color_stop_positions.size());
 
-    Vector<SkColor4f> colors;
-    colors.ensure_capacity(color_stop_colors.size());
-    Vector<SkScalar> positions;
-    positions.ensure_capacity(color_stop_positions.size());
-
-    for (auto color : color_stop_colors)
-        colors.unchecked_append(to_skia_color4f(color));
-    for (auto position : color_stop_positions)
-        positions.unchecked_append(position);
+    auto colors = to_skia_gradient_colors(color_stop_colors);
 
     SkMatrix matrix;
     matrix.setTranslate(bounding_rect.x(), bounding_rect.y());
@@ -1176,7 +1186,7 @@ static SkPaint gradient_paint_style_to_skia_paint(
 
     auto tile_mode = to_skia_tile_mode(paint_style.spread_method);
 
-    paint.setShader(make_shader(colors, positions, tile_mode, matrix));
+    paint.setShader(make_shader(colors, color_stop_positions, tile_mode, matrix));
     if (paint_style.color_space == Gfx::InterpolationColorSpace::LinearRGB) {
         paint.setColorFilter(SkColorFilters::LinearToSRGBGamma());
     }
@@ -1199,7 +1209,7 @@ SkPaint DisplayListPlayerSkia::paint_style_to_skia_paint(DisplayListPaintStyle c
     case DisplayListPaintStyleType::None:
         return {};
     case DisplayListPaintStyleType::LinearGradient:
-        return make_gradient_paint([&](Vector<SkColor4f> const& colors, Vector<SkScalar> const& positions, SkTileMode tile_mode, SkMatrix const& matrix) {
+        return make_gradient_paint([&](Vector<SkColor4f> const& colors, ReadonlySpan<float> positions, SkTileMode tile_mode, SkMatrix const& matrix) {
             Array points {
                 to_skia_point(paint_style.linear_gradient_start_point),
                 to_skia_point(paint_style.linear_gradient_end_point),
@@ -1208,7 +1218,7 @@ SkPaint DisplayListPlayerSkia::paint_style_to_skia_paint(DisplayListPaintStyle c
             return SkShaders::LinearGradient(points.data(), gradient, &matrix);
         });
     case DisplayListPaintStyleType::RadialGradient:
-        return make_gradient_paint([&](Vector<SkColor4f> const& colors, Vector<SkScalar> const& positions, SkTileMode tile_mode, SkMatrix const& matrix) {
+        return make_gradient_paint([&](Vector<SkColor4f> const& colors, ReadonlySpan<float> positions, SkTileMode tile_mode, SkMatrix const& matrix) {
             auto start_center = to_skia_point(paint_style.radial_gradient_start_center);
             auto end_center = to_skia_point(paint_style.radial_gradient_end_center);
             SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { positions.data(), positions.size() }, tile_mode }, {} };
@@ -1469,7 +1479,7 @@ void DisplayListPlayerSkia::end_isolated_group()
 // NB: Use this path from the first paint. Direct replay and a cached raster can produce different pixels,
 //     especially when a screenshot targets a CPU bitmap while the cached raster is rendered on the GPU.
 //     The number of previous paints must not change how the image is rendered.
-// Images with destination-reading blends or live content, or under rotated/skewed/mirrored transforms,
+// Images with live content, or under rotated/skewed/mirrored transforms,
 // replay directly. Near-integer placements at the raster's resolution avoid filtering; other placements resample.
 RustFFI::VectorImageReplay DisplayListPlayerSkia::begin_vector_image(RustFFI::VectorImagePlacement const& command, bool requires_direct_replay)
 {

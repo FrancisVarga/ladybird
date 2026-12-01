@@ -22,10 +22,10 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{
-    Attribute, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize,
-    FunctionObject, Gc, HostObject, JSHostClass, Object, PrimitiveString, PropertyAttributes, PropertyKey,
-    RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Trace, Value, Vm, get_function_realm,
-    host_class_of, host_data_of, is_host_instance_of,
+    Attribute, DeferGc, DirectGetterConfiguration, DirectGetterFunction, EmbedderCell, EmbedderClass, EmbedderValue,
+    ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject, JS_HOST_OBJECT_WRAPPABLE_OFFSET,
+    JSHostClass, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer,
+    Realm, ThrowCompletionOr, Trace, Value, Vm, get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 
 use crate::bindings::CallContext;
@@ -33,9 +33,9 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{
     web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
-    web_bindings_perform_a_security_check, web_bindings_realm_is_secure_context, web_bindings_realm_is_window,
-    web_bindings_report_an_exception, web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper,
-    web_bindings_with_temporary_execution_context,
+    web_bindings_perform_a_security_check, web_bindings_realm_exposes_experimental_member,
+    web_bindings_realm_is_secure_context, web_bindings_realm_is_window, web_bindings_report_an_exception,
+    web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper, web_bindings_with_temporary_execution_context,
 };
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
@@ -96,7 +96,6 @@ pub(crate) trait Wrappable {
 /// object holds its wrapper weakly until script makes the wrapper observable, which the wrapper of an interface
 /// implemented in Rust has no hooks to tell.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Wrapped<T: Trace> {
     main_world_wrapper: Cell<Option<Gc<HostObject>>>,
     implementation: T,
@@ -548,6 +547,12 @@ pub(crate) fn realm_is_secure_context(realm: Gc<Realm>) -> bool {
     unsafe { web_bindings_realm_is_secure_context(realm.as_ptr().cast()) }
 }
 
+/// Whether the realm exposes the [Experimental] member with the name, "Interface.member".
+pub(crate) fn realm_exposes_experimental_member(realm: Gc<Realm>, name: &str) -> bool {
+    // SAFETY: The realm is live, and the name is lent for the call.
+    unsafe { web_bindings_realm_exposes_experimental_member(realm.as_ptr().cast(), ak::Span::new(name.as_bytes())) }
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
 pub(crate) fn report_an_exception(realm: Gc<Realm>, exception: Value) {
     // SAFETY: The realm and the exception are live.
@@ -688,6 +693,43 @@ pub(crate) fn define_attribute(
         &PropertyKey::from_utf8(name),
         getter,
         setter,
+        PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
+    );
+}
+
+/// Defines a regular attribute that is read only and [DirectGetter] on the interface prototype object of a node
+/// interface: the engine follows the compressed pointer to a node at `node_member_offset` in the node that the wrapper
+/// wraps, and returns that node's wrapper in the main world, calling the getter only where either is missing, as
+/// LibWeb's C++ bindings define such an attribute.
+pub(crate) fn define_direct_getter_attribute(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    name: &str,
+    getter: RawNativeFunctionPointer,
+    node_member_offset: usize,
+) {
+    let property_key = PropertyKey::from_utf8(name);
+    let getter = DirectGetterFunction::create(
+        vm,
+        realm,
+        getter,
+        0,
+        &property_key,
+        DirectGetterConfiguration {
+            wrapper_implementation_offset: JS_HOST_OBJECT_WRAPPABLE_OFFSET,
+            implementation_value_offset: node_member_offset,
+            main_world_wrapper_offset: libweb_rust::dom::bindings::MAIN_WORLD_WRAPPER_OFFSET,
+            weak_impl_value_offset: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET,
+            implementation_value_is_compressed: true,
+        },
+        Some("get"),
+    );
+    prototype.define_direct_accessor(
+        vm,
+        &property_key,
+        Some(getter.upcast()),
+        None,
         PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
     );
 }

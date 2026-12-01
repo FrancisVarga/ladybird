@@ -14,12 +14,12 @@
 #include <AK/Queue.h>
 #include <AK/Time.h>
 #include <LibCore/Forward.h>
+#include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
-#include <LibWeb/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 
 namespace Web::Layout::RustFFI {
@@ -279,6 +279,7 @@ private:
     void note_clock_lanes(ClockAnimations);
 
     Type m_type { Type::Window };
+    u32 m_timer_nesting_level_for_microtasks { 0 };
 
     Vector<GC::Ref<GC::Function<void()>>> m_reached_step_1_tasks;
 
@@ -287,7 +288,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
     GC::Ptr<Task> m_currently_running_task { nullptr };
-    u32 m_timer_nesting_level_for_microtasks { 0 };
 
     u64 m_task_generation { 0 };
 

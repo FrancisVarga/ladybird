@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Atomic.h>
 #include <AK/Math.h>
 #include <AK/NumericLimits.h>
@@ -13,23 +14,25 @@
 #include <AK/Utf16String.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontTable.h>
-#include <LibGfx/TextLayout.h>
 #include <RustFFI.h>
 
+#include <harfbuzz/hb-aat.h>
 #include <harfbuzz/hb-ot.h>
 #include <harfbuzz/hb.h>
 
+// NB: Rust reads the features of a font as these.
+static_assert(sizeof(Gfx::FFI::FfiShapeFeature) == sizeof(Gfx::ShapeFeature));
+static_assert(alignof(Gfx::FFI::FfiShapeFeature) == alignof(Gfx::ShapeFeature));
+static_assert(offsetof(Gfx::FFI::FfiShapeFeature, tag) == offsetof(Gfx::ShapeFeature, tag));
+static_assert(offsetof(Gfx::FFI::FfiShapeFeature, value) == offsetof(Gfx::ShapeFeature, value));
+static_assert(offsetof(Gfx::FFI::FfiShapeFeature, set_by_feature_settings) == offsetof(Gfx::ShapeFeature, set_by_feature_settings));
+static_assert(offsetof(Gfx::FFI::FfiShapeFeature, requested_by_font_variant_caps) == offsetof(Gfx::ShapeFeature, requested_by_font_variant_caps));
+static_assert(IsTriviallyCopyable<Gfx::ShapeFeature>);
+
 extern "C" {
 void ladybird_gfx_font_snapshot(void const*, Gfx::FFI::FfiFontSnapshot*);
-void ladybird_gfx_font_character_advances(void const*, float* average, float* maximum);
-u32 ladybird_gfx_font_glyph_id(void const*, u32);
-bool ladybird_gfx_font_contains_glyph(void const*, u32);
 bool ladybird_gfx_font_is_emoji_font(void const*);
-bool ladybird_gfx_font_is_invisible(void const*);
-Gfx::FFI::FfiMathData const* ladybird_gfx_font_math_data(void const*);
-void ladybird_gfx_font_glyph_metrics(void const*, u32, Gfx::FFI::FfiGlyphMetrics*);
-size_t ladybird_gfx_font_math_glyph_variants(void const*, u32, bool, Gfx::FFI::FfiMathGlyphVariant*, size_t);
-size_t ladybird_gfx_font_math_glyph_assembly(void const*, u32, bool, Gfx::FFI::FfiMathGlyphPart*, size_t, float*);
+void const* ladybird_gfx_font_synthetic_small_caps_variant(void const*, u8);
 void ladybird_gfx_font_ref(void const*);
 void ladybird_gfx_font_unref(void const*);
 }
@@ -37,13 +40,6 @@ void ladybird_gfx_font_unref(void const*);
 namespace Gfx {
 
 static Atomic<u64> s_next_id { 1 };
-
-struct Font::MathData {
-    AK_ALLOC_WITH_KMALLOC;
-
-public:
-    FFI::FfiMathData data {};
-};
 
 Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis)
     : m_id(s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed))
@@ -122,6 +118,15 @@ FontPixelMetrics Font::compute_pixel_metrics() const
     if (hb_font_get_nominal_glyph(m_harfbuzz_font, '0', &glyph_id))
         metrics.advance_of_ascii_zero = static_cast<float>(hb_font_get_glyph_h_advance(m_harfbuzz_font, glyph_id)) / text_shaping_resolution;
 
+    auto* face = hb_font_get_face(m_harfbuzz_font);
+    auto design_units_to_pixels = m_pixel_size / m_typeface->units_per_em();
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/os2#xavgcharwidth
+    if (FontTable os2 { face, FourCC { "OS/2" } }; os2.contains(2, 2))
+        metrics.average_character_advance = max<i16>(0, os2.i16_at(2)) * design_units_to_pixels;
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/hhea
+    if (FontTable hhea { face, FourCC { "hhea" } }; hhea.contains(10, 2))
+        metrics.maximum_character_advance = hhea.u16_at(10) * design_units_to_pixels;
+
     return metrics;
 }
 
@@ -143,11 +148,207 @@ Optional<float> Font::vertical_advance_of_code_point(u32 code_point) const
     return static_cast<float>(advance < 0 ? -advance : advance) / text_shaping_resolution;
 }
 
-float Font::width(Utf16View const& view) const { return measure_text_width(view, *this); }
+// What shaping in Rust needs of the font: its immutable HarfBuzz font and its features, which it lends for as long as
+// it lives.
+static FFI::FfiShapingFont shaping_font_of(Font const& font)
+{
+    auto const& features = font.features();
+    return {
+        .harfbuzz_font = font.harfbuzz_font(),
+        .features = reinterpret_cast<FFI::FfiShapeFeature const*>(features.data()),
+        .feature_count = features.size(),
+        .case_mapping = to_underlying(font.synthesis().small_caps),
+        .case_language = to_underlying(font.synthesis().case_language),
+    };
+}
+
+float Font::width(Utf16View const& view) const
+{
+    // NB: Shaping takes ASCII text as Latin script and left to right without asking HarfBuzz, so the storage matters.
+    if (view.has_latin1_storage()) {
+        auto storage = view.has_ascii_storage() ? FFI::TextStorage::Ascii : FFI::TextStorage::Latin1;
+        return FFI::ladybird_gfx_font_measure_text_width(shaping_font_of(*this), storage, view.latin1_span().data(), view.length_in_code_units());
+    }
+    return FFI::ladybird_gfx_font_measure_text_width(shaping_font_of(*this), FFI::TextStorage::Utf16, view.utf16_span().data(), view.length_in_code_units());
+}
 
 NonnullRefPtr<Font> Font::invisible_variant() const
 {
     return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis);
+}
+
+static bool aat_feature_has_selector(hb_face_t* face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t selector)
+{
+    Array<hb_aat_layout_feature_selector_info_t, 16> selectors;
+    unsigned start_offset = 0;
+    while (true) {
+        unsigned count = selectors.size();
+        hb_aat_layout_feature_type_get_selector_infos(face, type, start_offset, &count, selectors.data(), nullptr);
+        for (unsigned index = 0; index < count; ++index) {
+            if (selectors[index].enable == selector)
+                return true;
+        }
+        if (count < selectors.size())
+            return false;
+        start_offset += count;
+    }
+}
+
+static bool face_has_aat_feature_type(hb_face_t* face, hb_aat_layout_feature_type_t type)
+{
+    Array<hb_aat_layout_feature_type_t, 32> types;
+    unsigned start_offset = 0;
+    while (true) {
+        unsigned count = types.size();
+        hb_aat_layout_get_feature_types(face, start_offset, &count, types.data());
+        for (unsigned index = 0; index < count; ++index) {
+            if (types[index] == type)
+                return true;
+        }
+        if (count < types.size())
+            return false;
+        start_offset += count;
+    }
+}
+
+// Whether the face substitutes glyphs for the OpenType feature, which HarfBuzz maps to the AAT features of a face that
+// has a morx table rather than a GSUB table.
+static bool face_supports_caps_feature(hb_face_t* face, FourCC tag)
+{
+    if (hb_ot_layout_has_substitution(face)) {
+        Array<hb_tag_t, 64> tags;
+        unsigned start_offset = 0;
+        while (true) {
+            unsigned count = tags.size();
+            hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GSUB, start_offset, &count, tags.data());
+            for (unsigned index = 0; index < count; ++index) {
+                if (tags[index] == tag.to_u32())
+                    return true;
+            }
+            if (count < tags.size())
+                return false;
+            start_offset += count;
+        }
+    }
+    if (!face_has_table(face, FourCC { "morx" }))
+        return false;
+    if (tag == FourCC { "smcp" }) {
+        return (face_has_aat_feature_type(face, HB_AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE) && aat_feature_has_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_LOWER_CASE_SMALL_CAPS))
+            || (face_has_aat_feature_type(face, HB_AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE) && aat_feature_has_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_SMALL_CAPS));
+    }
+    if (tag == FourCC { "c2sc" })
+        return face_has_aat_feature_type(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE) && aat_feature_has_selector(face, HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE, HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS);
+    return false;
+}
+
+SmallCapsSynthesis Font::small_caps_synthesis() const
+{
+    if (m_synthesis.small_caps != SmallCapsVariant::None)
+        return SmallCapsSynthesis::None;
+
+    // NB: font-variant-caps asks for the features, and font-feature-settings can turn them off again. Only the former
+    //     decides which letters are drawn as small capitals the face lacks.
+    auto is_requested = [&](FourCC tag) {
+        return any_of(m_shape_features, [&](ShapeFeature const& feature) {
+            return feature.requested_by_font_variant_caps && feature.value != 0 && FourCC { feature.tag } == tag;
+        });
+    };
+    auto turns_off_by_feature_settings = [&](FourCC tag) {
+        return any_of(m_shape_features, [&](ShapeFeature const& feature) {
+            return feature.set_by_feature_settings && feature.value == 0 && FourCC { feature.tag } == tag;
+        });
+    };
+    auto const smcp = FourCC { "smcp" };
+    auto const pcap = FourCC { "pcap" };
+    auto const unic = FourCC { "unic" };
+    bool wants_small_caps = is_requested(smcp);
+    bool wants_petite_caps = is_requested(pcap);
+    bool wants_unicase = is_requested(unic);
+    if (!wants_small_caps && !wants_petite_caps && !wants_unicase)
+        return SmallCapsSynthesis::None;
+    bool wants_all_letters = is_requested(FourCC { "c2sc" }) || is_requested(FourCC { "c2pc" });
+
+    auto* face = m_typeface->harfbuzz_typeface();
+    auto supports = [&](FourCC tag) { return face_supports_caps_feature(face, tag); };
+
+    // NB: A face that has small capitals draws them for the letters it lacks other forms for, from its small caps
+    //     variant, which is no synthesis. A face without them synthesizes them, where font-synthesis-small-caps allows.
+    // https://drafts.csswg.org/css-fonts-4/#font-synthesis-small-caps
+    if (!m_synthesis.allows_small_caps && !supports(smcp))
+        return SmallCapsSynthesis::None;
+
+    // NB: font-feature-settings applies last, so its "smcp" 0 turns off the face's own small capitals, which the
+    //     fallbacks below would otherwise draw with.
+    // https://drafts.csswg.org/css-fonts-4/#feature-variation-precedence
+    if (supports(smcp) && turns_off_by_feature_settings(smcp))
+        return SmallCapsSynthesis::None;
+
+    // https://drafts.csswg.org/css-fonts-4/#font-variant-caps-prop
+    // "If unicase is specified for a font that doesn't support that feature, the property behaves as if small-caps was
+    //  applied only to lowercased uppercase letters."
+    if (wants_unicase)
+        return supports(unic) ? SmallCapsSynthesis::None : SmallCapsSynthesis::UppercaseLetters;
+
+    // https://drafts.csswg.org/css-fonts-4/#font-variant-caps-prop
+    // "If either petite-caps or all-petite-caps is specified for a font that doesn't support these features, the
+    //  property behaves as if small-caps or all-small-caps, respectively, had been specified."
+    if (wants_petite_caps && supports(pcap) && (!wants_all_letters || supports(FourCC { "c2pc" })))
+        return SmallCapsSynthesis::None;
+    // NB: The face draws the small capitals that small-caps and all-small-caps ask for with its own features. Those that
+    //     petite-caps and all-petite-caps fall back to come from the small caps variant, which turns them on.
+    if (!wants_petite_caps && supports(smcp) && (!wants_all_letters || supports(FourCC { "c2sc" })))
+        return SmallCapsSynthesis::None;
+
+    // "For backwards compatibility with CSS 2.1, if small-caps or all-small-caps is specified but small-caps glyphs are
+    //  not available for a given font, user agents should simulate a small-caps font, for example by taking a normal
+    //  font and replacing the glyphs for lowercase letters with scaled versions of the glyphs for uppercase characters
+    //  (replacing the glyphs for both upper and lowercase letters in the case of all-small-caps)."
+    return wants_all_letters ? SmallCapsSynthesis::AllLetters : SmallCapsSynthesis::LowercaseLetters;
+}
+
+NonnullRefPtr<Font> Font::synthetic_small_caps_variant(CaseLanguage case_language) const
+{
+    auto synthesis = m_synthesis;
+    synthesis.case_language = case_language;
+
+    // NB: The variant leaves out the features that font-variant-caps turns on to substitute the face's own small,
+    //     petite or unicase capitals for the letters it draws, so that it draws each letter as a small capital once.
+    //     Those that font-feature-settings sets stay, as it applies last.
+    ShapeFeatures shape_features;
+    for (auto const& feature : m_shape_features) {
+        auto tag = FourCC { feature.tag };
+        bool is_caps_feature = tag == FourCC { "smcp" } || tag == FourCC { "c2sc" } || tag == FourCC { "pcap" } || tag == FourCC { "c2pc" } || tag == FourCC { "unic" };
+        if (!is_caps_feature || feature.set_by_feature_settings)
+            shape_features.append(feature);
+    }
+
+    // NB: A face that has small capitals draws its letters in lowercase with them.
+    if (face_supports_caps_feature(m_typeface->harfbuzz_typeface(), FourCC { "smcp" })) {
+        synthesis.small_caps = SmallCapsVariant::Native;
+        if (!any_of(shape_features, [](ShapeFeature const& feature) { return FourCC { feature.tag } == FourCC { "smcp" }; }))
+            shape_features.append({ { 's', 'm', 'c', 'p' }, 1 });
+        return derived_variant(m_point_height, shape_features, synthesis);
+    }
+
+    // NB: Small capitals are drawn at 70% of the font size, as in other engines.
+    static constexpr float small_caps_font_size_multiplier = 0.7f;
+    synthesis.small_caps = SmallCapsVariant::Synthesized;
+    return derived_variant(m_point_height * small_caps_font_size_multiplier, shape_features, synthesis);
+}
+
+NonnullRefPtr<Font> Font::with_small_caps_synthesis_allowed(bool allowed) const
+{
+    auto synthesis = m_synthesis;
+    synthesis.allows_small_caps = allowed;
+    return derived_variant(m_point_height, m_shape_features, synthesis);
+}
+
+NonnullRefPtr<Font> Font::derived_variant(float point_size, ShapeFeatures const& shape_features, FontSynthesis synthesis) const
+{
+    // NB: A variant of the invisible fallback of a face in its block period must draw nothing either.
+    if (m_is_invisible)
+        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis);
+    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis);
 }
 
 float Font::pixel_size() const
@@ -248,42 +449,6 @@ bool Font::is_emoji_font() const
     return m_is_emoji_font.load(AK::MemoryOrder::memory_order_relaxed) == TriState::True;
 }
 
-static float harfbuzz_position_to_pixels(hb_position_t position)
-{
-    return static_cast<float>(position) / text_shaping_resolution;
-}
-
-// https://learn.microsoft.com/en-us/typography/opentype/spec/math#mathconstants-table
-Font::MathData const& Font::math_data() const
-{
-    call_once(m_math_data_once, [&] {
-        auto math_data = make<MathData>();
-        auto* data = &math_data->data;
-        data->has_math_table = hb_ot_math_has_data(hb_font_get_face(m_harfbuzz_font));
-        if (data->has_math_table) {
-            static_assert(HB_OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT + 1 == sizeof(FFI::FfiMathData::constants) / sizeof(float));
-            for (size_t index = 0; index <= HB_OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT; ++index) {
-                auto constant = static_cast<hb_ot_math_constant_t>(index);
-                auto value = hb_ot_math_get_constant(m_harfbuzz_font, constant);
-                // NB: HarfBuzz scales every constant to the font size, except for the three percentages.
-                bool is_percentage = constant == HB_OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN
-                    || constant == HB_OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN
-                    || constant == HB_OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT;
-                data->constants[index] = is_percentage ? static_cast<float>(value) : harfbuzz_position_to_pixels(value);
-            }
-            data->horizontal_min_connector_overlap = harfbuzz_position_to_pixels(hb_ot_math_get_min_connector_overlap(m_harfbuzz_font, HB_DIRECTION_LTR));
-            data->vertical_min_connector_overlap = harfbuzz_position_to_pixels(hb_ot_math_get_min_connector_overlap(m_harfbuzz_font, HB_DIRECTION_BTT));
-        }
-
-        hb_position_t position = 0;
-        data->has_underline_thickness = hb_ot_metrics_get_position(m_harfbuzz_font, HB_OT_METRICS_TAG_UNDERLINE_SIZE, &position);
-        data->underline_thickness = harfbuzz_position_to_pixels(position);
-
-        m_math_data = move(math_data);
-    });
-    return *m_math_data;
-}
-
 }
 
 extern "C" void ladybird_gfx_font_snapshot(void const* font, Gfx::FFI::FfiFontSnapshot* out_snapshot)
@@ -292,125 +457,48 @@ extern "C" void ladybird_gfx_font_snapshot(void const* font, Gfx::FFI::FfiFontSn
     VERIFY(out_snapshot);
     auto const& typed_font = *static_cast<Gfx::Font const*>(font);
     auto const& metrics = typed_font.pixel_metrics();
+    auto bounding_box_of_all_glyphs = typed_font.typeface().bounding_box_in_font_units();
     *out_snapshot = {
         .id = typed_font.id(),
+        .shaping = Gfx::shaping_font_of(typed_font),
         .ascent = metrics.ascent,
         .descent = metrics.descent,
         .line_gap = metrics.line_gap,
         .x_height = metrics.x_height,
         .cap_height = metrics.cap_height,
         .zero_advance = metrics.advance_of_ascii_zero,
+        .average_character_advance = metrics.average_character_advance,
+        .maximum_character_advance = metrics.maximum_character_advance,
         .pixel_size = typed_font.pixel_size(),
         .point_size = typed_font.point_size(),
+        .has_bounding_box_of_all_glyphs = !bounding_box_of_all_glyphs.is_empty(),
+        .bounding_box_of_all_glyphs = {
+            .x_min = bounding_box_of_all_glyphs.x_min,
+            .y_min = bounding_box_of_all_glyphs.y_min,
+            .x_max = bounding_box_of_all_glyphs.x_max,
+            .y_max = bounding_box_of_all_glyphs.y_max,
+            .units_per_em = bounding_box_of_all_glyphs.units_per_em,
+        },
+        .synthetic_slant = hb_font_get_synthetic_slant(typed_font.harfbuzz_font()),
+        .has_synthetic_bold = typed_font.synthesis().bold,
+        .small_caps_synthesis = to_underlying(typed_font.small_caps_synthesis()),
+        .is_invisible = typed_font.is_invisible(),
+        .glyph_count = typed_font.typeface().glyph_count(),
     };
 }
 
-extern "C" void ladybird_gfx_font_character_advances(void const* font, float* average, float* maximum)
-{
-    auto const& typed_font = *static_cast<Gfx::Font const*>(font);
-    auto const& typeface = typed_font.typeface();
-    auto* face = typeface.harfbuzz_typeface();
-    auto design_units_to_pixels = typed_font.pixel_size() / typeface.units_per_em();
-
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/os2#xavgcharwidth
-    Gfx::FontTable os2 { face, Gfx::FourCC { "OS/2" } };
-    *average = os2.contains(2, 2) ? max<i16>(0, os2.i16_at(2)) * design_units_to_pixels : 0;
-
-    // https://learn.microsoft.com/en-us/typography/opentype/spec/hhea
-    Gfx::FontTable hhea { face, Gfx::FourCC { "hhea" } };
-    *maximum = hhea.contains(10, 2) ? hhea.u16_at(10) * design_units_to_pixels : 0;
-}
-
-extern "C" u32 ladybird_gfx_font_glyph_id(void const* font, u32 code_point)
+// Transfers one reference to the caller.
+extern "C" void const* ladybird_gfx_font_synthetic_small_caps_variant(void const* font, u8 case_language)
 {
     VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->glyph_id_for_code_point(code_point);
-}
-
-extern "C" bool ladybird_gfx_font_contains_glyph(void const* font, u32 code_point)
-{
-    VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->contains_glyph(code_point);
+    VERIFY(case_language <= to_underlying(Gfx::CaseLanguage::Armenian));
+    return &static_cast<Gfx::Font const*>(font)->synthetic_small_caps_variant(static_cast<Gfx::CaseLanguage>(case_language)).leak_ref();
 }
 
 extern "C" bool ladybird_gfx_font_is_emoji_font(void const* font)
 {
     VERIFY(font);
     return static_cast<Gfx::Font const*>(font)->is_emoji_font();
-}
-
-extern "C" bool ladybird_gfx_font_is_invisible(void const* font)
-{
-    VERIFY(font);
-    return static_cast<Gfx::Font const*>(font)->is_invisible();
-}
-
-extern "C" Gfx::FFI::FfiMathData const* ladybird_gfx_font_math_data(void const* font)
-{
-    VERIFY(font);
-    return &static_cast<Gfx::Font const*>(font)->math_data().data;
-}
-
-extern "C" void ladybird_gfx_font_glyph_metrics(void const* font, u32 glyph_id, Gfx::FFI::FfiGlyphMetrics* out_metrics)
-{
-    VERIFY(font);
-    VERIFY(out_metrics);
-    auto* harfbuzz_font = static_cast<Gfx::Font const*>(font)->harfbuzz_font();
-    hb_glyph_extents_t extents {};
-    if (!hb_font_get_glyph_extents(harfbuzz_font, glyph_id, &extents))
-        extents = {};
-    *out_metrics = {
-        .advance = Gfx::harfbuzz_position_to_pixels(hb_font_get_glyph_h_advance(harfbuzz_font, glyph_id)),
-        .ascent = Gfx::harfbuzz_position_to_pixels(extents.y_bearing),
-        .descent = -Gfx::harfbuzz_position_to_pixels(extents.y_bearing + extents.height),
-    };
-}
-
-static hb_direction_t math_stretch_direction(bool horizontal)
-{
-    return horizontal ? HB_DIRECTION_LTR : HB_DIRECTION_BTT;
-}
-
-extern "C" size_t ladybird_gfx_font_math_glyph_variants(void const* font, u32 glyph_id, bool horizontal, Gfx::FFI::FfiMathGlyphVariant* out_variants, size_t capacity)
-{
-    VERIFY(font);
-    VERIFY(out_variants || capacity == 0);
-    auto* harfbuzz_font = static_cast<Gfx::Font const*>(font)->harfbuzz_font();
-    Vector<hb_ot_math_glyph_variant_t, 8> variants;
-    variants.resize(capacity);
-    unsigned count = capacity;
-    auto total = hb_ot_math_get_glyph_variants(harfbuzz_font, glyph_id, math_stretch_direction(horizontal), 0, &count, variants.data());
-    for (size_t index = 0; index < count; ++index) {
-        out_variants[index] = {
-            .glyph_id = variants[index].glyph,
-            .advance_measurement = Gfx::harfbuzz_position_to_pixels(variants[index].advance),
-        };
-    }
-    return total;
-}
-
-extern "C" size_t ladybird_gfx_font_math_glyph_assembly(void const* font, u32 glyph_id, bool horizontal, Gfx::FFI::FfiMathGlyphPart* out_parts, size_t capacity, float* out_italics_correction)
-{
-    VERIFY(font);
-    VERIFY(out_parts || capacity == 0);
-    VERIFY(out_italics_correction);
-    auto* harfbuzz_font = static_cast<Gfx::Font const*>(font)->harfbuzz_font();
-    Vector<hb_ot_math_glyph_part_t, 8> parts;
-    parts.resize(capacity);
-    unsigned count = capacity;
-    hb_position_t italics_correction = 0;
-    auto total = hb_ot_math_get_glyph_assembly(harfbuzz_font, glyph_id, math_stretch_direction(horizontal), 0, &count, parts.data(), &italics_correction);
-    for (size_t index = 0; index < count; ++index) {
-        out_parts[index] = {
-            .glyph_id = parts[index].glyph,
-            .start_connector_length = Gfx::harfbuzz_position_to_pixels(parts[index].start_connector_length),
-            .end_connector_length = Gfx::harfbuzz_position_to_pixels(parts[index].end_connector_length),
-            .full_advance = Gfx::harfbuzz_position_to_pixels(parts[index].full_advance),
-            .is_extender = (parts[index].flags & HB_OT_MATH_GLYPH_PART_FLAG_EXTENDER) != 0,
-        };
-    }
-    *out_italics_correction = Gfx::harfbuzz_position_to_pixels(italics_correction);
-    return total;
 }
 
 extern "C" void ladybird_gfx_font_ref(void const* font)

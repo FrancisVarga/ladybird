@@ -514,6 +514,8 @@ static InputRoutingDecision input_routing_decision_for_finished_input_event(Even
         return InputRoutingDecision::FinishedDropped;
     case EventResult::Cancelled:
         return InputRoutingDecision::FinishedCancelled;
+    case EventResult::NothingToScroll:
+        return InputRoutingDecision::FinishedNothingToScroll;
     }
     VERIFY_NOT_REACHED();
 }
@@ -594,9 +596,9 @@ void EventLoop::process_input_events() const
                 [&](Web::KeyEvent const& key_event) {
                     switch (key_event.type) {
                     case Web::KeyEvent::Type::KeyDown:
-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll);
+                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key);
                     case Web::KeyEvent::Type::KeyUp:
-                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat);
+                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key);
                     }
                     VERIFY_NOT_REACHED();
                 },
@@ -646,6 +648,13 @@ void EventLoop::process_input_events() const
                 mouse_event.position = page.css_to_device_point(remote_target->position);
                 page_client.forward_mouse_event_to_remote_navigable(event.page_id, remote_target->navigable_id, move(mouse_event));
                 continue;
+            }
+
+            if (auto const* mouse_event = event.event.get_pointer<Web::MouseEvent>();
+                mouse_event && mouse_event->wheel_gesture_mark.has_value()
+                && mouse_event->wheel_gesture_mark->left_to_ui
+                && first_is_one_of(result, EventResult::Accepted, EventResult::Handled)) {
+                result = EventResult::NothingToScroll;
             }
 
             page_client.did_handle_input_event(event.page_id, event.event);
@@ -1465,7 +1474,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
 
     // 23. For each doc of docs, process top layer removals given doc.
     for (auto& document : docs) {
-        document->process_top_layer_removals();
+        DOM::RustFFI::rust_dom_process_top_layer_removals(document.ptr());
     }
 
     // NB: Where the update's layout flew, this runs once the docs no longer read as that layout left them: a FontFaceSet

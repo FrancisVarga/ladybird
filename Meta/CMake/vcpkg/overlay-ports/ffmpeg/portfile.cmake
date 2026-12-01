@@ -22,6 +22,8 @@ vcpkg_from_github(
         0100-ladybird-symbol-version-nodes.patch
         0101-vulkan-decode-dpb-distinct-no-drm-modifiers.patch
         0102-vulkan-av1-clear-unused-ref-frame-mvs.patch
+        0103-vulkan-dont-skip-switch-layout-in-prepare-frame.patch
+        0104-vulkan-wait-for-decode-before-export-layout-transition.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -286,8 +288,17 @@ if("ladybird-components" IN_LIST FEATURES)
     if("opus" IN_LIST FEATURES)
         set(OPTIONS "${OPTIONS} --enable-encoder=libopus")
     endif()
+    if("vpx" IN_LIST FEATURES)
+        set(OPTIONS "${OPTIONS} --enable-encoder=libvpx_vp8")
+    endif()
+    if("vulkan" IN_LIST FEATURES OR "vaapi" IN_LIST FEATURES)
+        set(OPTIONS "${OPTIONS} --enable-decoder=av1")
+    endif()
     if("vulkan" IN_LIST FEATURES)
-        set(OPTIONS "${OPTIONS} --enable-decoder=av1 --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
+        set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-libdrm")
+    endif()
+    if("vaapi" IN_LIST FEATURES)
+        set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_vaapi,av1_vaapi")
     endif()
 endif()
 

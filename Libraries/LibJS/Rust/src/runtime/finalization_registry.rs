@@ -6,13 +6,13 @@
 
 use core::ops::Deref;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::gc::weak_container::WeakContainer;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -36,7 +36,7 @@ struct FinalizationRecords(Vec<FinalizationRecord>);
 // SAFETY: Visits the held value and the unregister token of every record. The targets are held weakly, and cleared in
 // remove_dead_cells() once they die, which also hands the slots of those that survived to a collection that moves cells.
 unsafe impl Trace for FinalizationRecords {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for record in &self.0 {
             record.held_value.trace(visitor);
             record.unregister_token.trace(visitor);

@@ -6,19 +6,16 @@
  */
 
 #include <AK/GenericShorthands.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/EmbeddedContentInvalidator.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -34,19 +31,12 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLIFrameElement);
-
-HTMLIFrameElement::HTMLIFrameElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : NavigableContainer(document, move(qualified_name))
+HTMLIFrameElement::HTMLIFrameElement(DOM::RustMadePrefix prefix)
+    : NavigableContainer(prefix)
 {
 }
 
 HTMLIFrameElement::~HTMLIFrameElement() = default;
-
-CSS::ElementBoxKind HTMLIFrameElement::box_kind() const
-{
-    return CSS::ElementBoxKind::NavigableContainerViewport;
-}
 
 void HTMLIFrameElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
@@ -342,44 +332,6 @@ i32 HTMLIFrameElement::default_tab_index_value() const
 {
     // See the base function for the spec comments.
     return 0;
-}
-
-bool HTMLIFrameElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    return first_is_one_of(name, HTML::AttributeNames::align, HTML::AttributeNames::frameborder);
-}
-
-void HTMLIFrameElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-    // When an embed, iframe, img, or object element, or an input element whose type attribute is in the Image Button state,
-    // has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the string "middle",
-    // the user agent is expected to act as if the element's 'vertical-align' property was set to a value that aligns the
-    // vertical middle of the element with the parent element's baseline.
-    if (auto align = get_attribute(HTML::AttributeNames::align); align.has_value()) {
-        if (align->equals_ignoring_ascii_case(u"center"sv) || align->equals_ignoring_ascii_case(u"middle"sv))
-            properties.append({ .property_id = CSS::PropertyID::VerticalAlign, .value = CSS::KeywordStyleValue::create(CSS::Keyword::LibwebBaselineMiddle) });
-    }
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:attr-iframe-frameborder
-    // When an iframe element has a frameborder attribute whose value, when parsed using the rules for parsing integers,
-    // is zero or an error, the user agent is expected to have presentational hints setting the element's
-    // 'border-top-width', 'border-right-width', 'border-bottom-width', and 'border-left-width' properties to zero.
-    if (auto frameborder_attribute = get_attribute(HTML::AttributeNames::frameborder); frameborder_attribute.has_value()) {
-        auto frameborder = parse_integer(*frameborder_attribute);
-        if (!frameborder.has_value() || frameborder == 0) {
-            auto zero = CSS::LengthStyleValue::create(CSS::Length::make_px(0));
-            properties.append({ .property_id = CSS::PropertyID::BorderTopWidth, .value = zero });
-            properties.append({ .property_id = CSS::PropertyID::BorderRightWidth, .value = zero });
-            properties.append({ .property_id = CSS::PropertyID::BorderBottomWidth, .value = zero });
-            properties.append({ .property_id = CSS::PropertyID::BorderLeftWidth, .value = zero });
-        }
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-sandbox

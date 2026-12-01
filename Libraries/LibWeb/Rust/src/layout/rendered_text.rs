@@ -110,8 +110,8 @@ pub(super) fn transform_uses_locale(transform: u8) -> bool {
     )
 }
 
-/// Enrolls the text under `root` whose casing or loose line breaking depends on its language, and answers whether there was
-/// any. This only enrolls text; source views are requested after DOM language invalidation completes.
+/// Enrolls the text under `root` whose casing, small capitals or loose line breaking depends on its language, and answers
+/// whether there was any. This only enrolls text; source views are requested after DOM language invalidation completes.
 pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, root: NodeSlotId) -> bool {
     let depends_on_language = |arena: &LayoutNodeArena, node: NodeSlotId| {
         if !super::node_facts::kind_is_text(arena.data(node).kind.get()) {
@@ -122,6 +122,11 @@ pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, roo
             && arena.style_view(parent).is_some_and(|values| {
                 transform_uses_locale(values.inherited_text().text_transform)
                     || values.line_break() == crate::css::css_enums::line_break::LOOSE
+                    || values
+                        .font()
+                        .frozen_font_list
+                        .list()
+                        .is_some_and(|list| list.asks_for_small_capitals())
             })
     };
     let mut enrolled = Vec::new();
@@ -154,11 +159,11 @@ pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, roo
 pub(crate) struct TextChunkCacheKey {
     pub(crate) should_wrap_lines: bool,
     pub(crate) should_respect_linebreaks: bool,
-    pub(crate) unidirectional_ltr: bool,
     pub(crate) white_space_collapse: u8,
     pub(crate) word_break: u8,
     pub(crate) line_break: u8,
     pub(crate) line_break_language: super::text_chunker::LineBreakLanguage,
+    pub(crate) case_language: libgfx_rust::font::CaseLanguage,
     pub(crate) breaks_after_soft_hyphen: bool,
     pub(crate) font_variant_emoji: u8,
     /// A frozen cascade only moves when a load fills one of its faces in. The chunks made against it hold it.
@@ -171,14 +176,81 @@ pub(crate) struct TextChunkCacheKey {
 
 pub(crate) struct CachedTextChunks {
     key: TextChunkCacheKey,
+    chunks: CachedChunks,
+    /// The letter and word spacing, as their bits, for which horizontal LTR preparation kept every original chunk
+    /// separate, or `NO_SPACING_NOTED`. The first spacing noted stays.
+    independent_chunks_for_spacing: std::sync::atomic::AtomicU64,
+}
+
+// OPTIMIZATION: Every text node has one of these, which this size fits in an allocation of 96 bytes with its counts.
+const _: () = assert!(size_of::<CachedTextChunks>() <= 80);
+
+enum CachedChunks {
+    Plain(super::text_chunker::ChunkedText),
+    Bidi(Box<BidiChunks>),
+}
+
+struct BidiChunks {
     chunks: super::text_chunker::ChunkedText,
-    /// Spacing for which horizontal LTR preparation kept every original chunk separate.
-    pub(super) independent_chunks_for_spacing: std::sync::OnceLock<(u32, u32)>,
+    levels: Box<[u8]>,
+}
+
+impl CachedChunks {
+    fn chunks(&self) -> &super::text_chunker::ChunkedText {
+        match self {
+            Self::Plain(chunks) => chunks,
+            Self::Bidi(bidi) => &bidi.chunks,
+        }
+    }
+
+    fn bidi_levels(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Bidi(bidi) => Some(&bidi.levels),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let chunks = self.chunks();
+        size_of_val(&*chunks.chunks)
+            + size_of_val(&*chunks.fonts)
+            + match self {
+                Self::Plain(_) => 0,
+                Self::Bidi(bidi) => size_of::<BidiChunks>() + size_of_val(&*bidi.levels),
+            }
+    }
 }
 
 impl CachedTextChunks {
+    /// What no spacing reads as: both are NaNs with every bit set, and a spacing that did read so would only go
+    /// unnoted.
+    const NO_SPACING_NOTED: u64 = u64::MAX;
+
+    fn spacing_bits(letter_spacing: f32, word_spacing: f32) -> u64 {
+        u64::from(letter_spacing.to_bits()) << 32 | u64::from(word_spacing.to_bits())
+    }
+
+    /// Whether horizontal LTR preparation kept every original chunk separate for this spacing.
+    pub(super) fn has_independent_chunks_for_spacing(&self, letter_spacing: f32, word_spacing: f32) -> bool {
+        let noted = self
+            .independent_chunks_for_spacing
+            .load(std::sync::atomic::Ordering::Relaxed);
+        noted != Self::NO_SPACING_NOTED && noted == Self::spacing_bits(letter_spacing, word_spacing)
+    }
+
+    /// Notes that horizontal LTR preparation kept every original chunk separate for this spacing.
+    pub(super) fn note_independent_chunks_for_spacing(&self, letter_spacing: f32, word_spacing: f32) {
+        use std::sync::atomic::Ordering;
+        let _ = self.independent_chunks_for_spacing.compare_exchange(
+            Self::NO_SPACING_NOTED,
+            Self::spacing_bits(letter_spacing, word_spacing),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
     pub(crate) fn font_of(&self, chunk: &super::text_chunker::TextChunk) -> &libgfx_rust::font::FontHandle {
-        self.chunks.font_of(chunk)
+        self.chunks.chunks().font_of(chunk)
     }
 }
 
@@ -186,7 +258,7 @@ impl std::ops::Deref for CachedTextChunks {
     type Target = [super::text_chunker::TextChunk];
 
     fn deref(&self) -> &Self::Target {
-        &self.chunks
+        self.chunks.chunks()
     }
 }
 
@@ -254,6 +326,19 @@ impl Default for TextMemos {
 }
 
 impl TextMemos {
+    /// The bytes of the rows and of the chunks they hold.
+    pub(crate) fn heap_size(&self, sizer: &mut crate::heap_size::HeapSizer) -> usize {
+        self.chunks.heap_size(|row| {
+            row.as_ref().map_or(0, |row| {
+                let chunks = sizer.arc_shallow(&row.chunks);
+                if chunks == 0 {
+                    return 0;
+                }
+                chunks + row.chunks.chunks.heap_bytes()
+            })
+        }) + self.grapheme_segmenters.heap_size(|_| 0)
+    }
+
     /// The memos of a fork of the arena, which keeps the chunks and makes grapheme segmenters anew.
     pub(crate) fn fork(&self) -> Self {
         Self {
@@ -262,18 +347,23 @@ impl TextMemos {
         }
     }
 
-    /// The chunks of the text row `node`, whose rendered text is `rendered`, for `key`, made by `compute` where the last
-    /// run that chunked the row's text did so for another key.
+    /// The chunks of this rendered text row for the current style and bidi levels. Surrounding text can change the
+    /// levels without changing the rendered text snapshot.
     pub(crate) fn text_chunks(
         &self,
         text_state: u32,
         rendered: &Arc<RenderedText>,
         key: &TextChunkCacheKey,
+        bidi_levels: Option<&[u8]>,
         compute: impl FnOnce() -> super::text_chunker::ChunkedText,
     ) -> Arc<CachedTextChunks> {
         let index = text_state as usize;
         let memoized = self.chunks.with_row(index, |memo| match memo {
-            Some(Some(memo)) if Arc::ptr_eq(&memo.rendered, rendered) && memo.chunks.key == *key => {
+            Some(Some(memo))
+                if Arc::ptr_eq(&memo.rendered, rendered)
+                    && memo.chunks.key == *key
+                    && memo.chunks.chunks.bidi_levels() == bidi_levels =>
+            {
                 Some(memo.chunks.clone())
             }
             _ => None,
@@ -285,10 +375,17 @@ impl TextMemos {
         // A nested measurement can request a different key while an iterator
         // still uses the previous chunks. Keep the chunks and their fonts alive
         // until that iterator finishes, even if this snapshot is replaced.
+        let chunks = compute();
         let entry = Arc::new(CachedTextChunks {
             key: key.clone(),
-            chunks: compute(),
-            independent_chunks_for_spacing: Default::default(),
+            chunks: match bidi_levels {
+                Some(levels) => CachedChunks::Bidi(Box::new(BidiChunks {
+                    chunks,
+                    levels: levels.into(),
+                })),
+                None => CachedChunks::Plain(chunks),
+            },
+            independent_chunks_for_spacing: std::sync::atomic::AtomicU64::new(CachedTextChunks::NO_SPACING_NOTED),
         });
         self.chunks.with_row_mut(index, |memo| {
             *memo = Some(ChunksOfText {
@@ -334,7 +431,14 @@ impl TextMemos {
 }
 
 impl RenderedText {
-    pub(super) fn dom_range(&self) -> std::ops::Range<usize> {
+    /// The bytes the text holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::heap_size::vec_bytes(&self.text)
+            + crate::heap_size::vec_bytes(&self.edits)
+            + self.svg_source_text.as_deref().map_or(0, size_of_val)
+    }
+
+    pub(crate) fn dom_range(&self) -> std::ops::Range<usize> {
         self.dom_start_offset..self.dom_start_offset + self.dom_length_in_code_units
     }
 
@@ -600,11 +704,11 @@ mod tests {
         let mut key = TextChunkCacheKey {
             should_wrap_lines: true,
             should_respect_linebreaks: false,
-            unidirectional_ltr: true,
             white_space_collapse: 0,
             word_break: 0,
             line_break: crate::css::css_enums::line_break::LOOSE,
             line_break_language: LineBreakLanguage::Japanese,
+            case_language: libgfx_rust::font::CaseLanguage::Default,
             breaks_after_soft_hyphen: true,
             font_variant_emoji: 0,
             frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(&frozen_font_list, ()),
@@ -614,16 +718,16 @@ mod tests {
         let mut memos = TextMemos::default();
         memos.cover_text_states(1);
         let text_state = 0;
-        let mut previous = memos.text_chunks(text_state, content.rendered(), &key, ChunkedText::default);
+        let mut previous = memos.text_chunks(text_state, content.rendered(), &key, None, ChunkedText::default);
         for language in [
             LineBreakLanguage::Other,
             LineBreakLanguage::Chinese,
             LineBreakLanguage::Japanese,
         ] {
             key.line_break_language = language;
-            let chunks = memos.text_chunks(text_state, content.rendered(), &key, ChunkedText::default);
+            let chunks = memos.text_chunks(text_state, content.rendered(), &key, None, ChunkedText::default);
             assert!(!std::sync::Arc::ptr_eq(&previous, &chunks));
-            let hit = memos.text_chunks(text_state, content.rendered(), &key, || {
+            let hit = memos.text_chunks(text_state, content.rendered(), &key, None, || {
                 panic!("unchanged language should reuse chunks")
             });
             assert!(std::sync::Arc::ptr_eq(&chunks, &hit));
@@ -634,7 +738,7 @@ mod tests {
     #[test]
     fn text_chunk_users_survive_cache_and_snapshot_replacement() {
         use super::TextChunkCacheKey;
-        use crate::layout::text_chunker::{ChunkedText, TextChunk};
+        use crate::layout::text_chunker::{ChunkedText, GraphemeContinuation, TextChunk};
         use std::sync::Arc;
 
         let mut arena = LayoutNodeArena::new();
@@ -645,11 +749,13 @@ mod tests {
         let text_chunks = |scratch: &crate::layout::run_state::LayoutScratch,
                            arena: &LayoutNodeArena,
                            key: &TextChunkCacheKey,
+                           bidi_levels: Option<&[u8]>,
                            compute: &dyn Fn() -> ChunkedText| {
             scratch.text_memos().text_chunks(
                 arena.text_state_index(node).unwrap(),
                 arena.text_content(node).unwrap().rendered(),
                 key,
+                bidi_levels,
                 compute,
             )
         };
@@ -658,11 +764,11 @@ mod tests {
         let key = TextChunkCacheKey {
             should_wrap_lines: true,
             should_respect_linebreaks: false,
-            unidirectional_ltr: true,
             white_space_collapse: 0,
             word_break: 0,
             line_break: crate::css::css_enums::line_break::AUTO,
             line_break_language: crate::layout::text_chunker::LineBreakLanguage::Other,
+            case_language: libgfx_rust::font::CaseLanguage::Default,
             breaks_after_soft_hyphen: true,
             font_variant_emoji: 0,
             frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(&frozen_font_list, ()),
@@ -677,28 +783,24 @@ mod tests {
             has_breaking_tab: false,
             is_all_whitespace: false,
             can_break_after: true,
-            text_type: 0,
+            grapheme_continuation: GraphemeContinuation::None,
+            bidi_level: 0,
         };
         let font = unsafe { libgfx_rust::font::FontHandle::intern(std::ptr::dangling()) };
         let chunked_hello = || ChunkedText {
-            chunks: vec![chunk],
+            chunks: Box::new([chunk]),
             fonts: Box::new([font.clone()]),
             frozen_font_list_held_for_memo_key: None,
         };
-        let original = text_chunks(&scratch, &arena, &key, &chunked_hello);
-        let hit = text_chunks(&scratch, &arena, &key, &|| panic!("matching chunks should be cached"));
+        let levels = [1; 5];
+        let original = text_chunks(&scratch, &arena, &key, Some(&levels), &chunked_hello);
+        let hit = text_chunks(&scratch, &arena, &key, Some(&[1; 5]), &|| {
+            panic!("matching bidi levels should reuse chunks")
+        });
         assert!(Arc::ptr_eq(&original, &hit));
         drop(hit);
         let original_weak = Arc::downgrade(&original);
-        let replacement = text_chunks(
-            &scratch,
-            &arena,
-            &TextChunkCacheKey {
-                should_wrap_lines: false,
-                ..key.clone()
-            },
-            &ChunkedText::default,
-        );
+        let replacement = text_chunks(&scratch, &arena, &key, Some(&[0; 5]), &ChunkedText::default);
         assert!(replacement.is_empty());
         assert_eq!(&**original, std::slice::from_ref(&chunk));
         assert_eq!(Arc::strong_count(&original), 1);
@@ -736,7 +838,7 @@ mod tests {
             published_text(&arena.publish_paint_facts().text).text,
             "goodbye".encode_utf16().collect::<Vec<_>>()
         );
-        let new_chunks = text_chunks(&scratch, &arena, &key, &chunked_hello);
+        let new_chunks = text_chunks(&scratch, &arena, &key, None, &chunked_hello);
         assert_eq!(&**new_chunks, std::slice::from_ref(&chunk));
         drop(replacement);
         assert!(replacement_weak.upgrade().is_none());
@@ -749,7 +851,7 @@ mod tests {
     fn kept_prepared_inline_content_goes_with_an_epoch_bump_or_a_freed_slot_and_survives_a_fork() {
         use crate::layout::LayoutPass;
         use crate::layout::fc_run_cache::run_root_validity;
-        use crate::layout::prepared_inline_content::PreparedInlineContent;
+        use crate::layout::prepared_inline_content::InlineContentPreparationBuffers;
         use crate::layout::run_state::LayoutScratch;
         use std::sync::Arc;
 
@@ -763,19 +865,15 @@ mod tests {
                 &LayoutPass::for_test(arena, scratch, &host_findings_outside_runs),
                 block,
             );
-            let prepared = Arc::new(PreparedInlineContent {
-                validity,
-                items: Box::default(),
-                box_events: Box::default(),
-                fonts: Box::default(),
-                tab_stops: Box::default(),
-                tab_stop_items: Box::default(),
-                soft_wraps: Box::default(),
-            });
+            let prepared = Arc::new(InlineContentPreparationBuffers::default().take_prepared_inline_content(validity));
             scratch.prepared_inline_content_memos().keep(block, prepared.clone());
             (validity, Arc::downgrade(&prepared))
         };
-        let kept = |scratch: &LayoutScratch, validity| scratch.prepared_inline_content_memos().kept(block, validity);
+        let kept = |scratch: &LayoutScratch, validity| {
+            scratch
+                .prepared_inline_content_memos()
+                .kept(block, validity, crate::layout::CssPixels::default())
+        };
 
         let (validity, prepared) = keep(&arena, &scratch);
         arena.clear_committed_fragment_link(block);

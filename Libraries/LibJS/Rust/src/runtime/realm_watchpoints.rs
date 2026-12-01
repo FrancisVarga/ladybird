@@ -58,6 +58,10 @@ pub fn arm(vm: &Vm, realm: Gc<Realm>) {
         .iterator_prototype(vm)
         .convert_to_prototype_if_needed(vm);
     realm.object_prototype().convert_to_prototype_if_needed(vm);
+    // NB: Strings and numbers find their methods here without having these as their prototypes, and compiled code
+    //     watches the slots.
+    realm.string_prototype(vm).convert_to_prototype_if_needed(vm);
+    realm.number_prototype(vm).convert_to_prototype_if_needed(vm);
 
     realm
         .array_iterator_next_watchpoint_set
@@ -156,7 +160,9 @@ pub struct WatchedCondition {
 
 // SAFETY: Visits the one cell a watched condition holds.
 unsafe impl Trace for WatchedCondition {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // NB: The set is visited in place, in the storage of its realm's cell, so that a collection that moves it
+        //     rewrites it here rather than keeping it where it is.
         self.set.trace(visitor);
     }
 }

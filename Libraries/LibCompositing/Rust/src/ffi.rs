@@ -8,9 +8,7 @@
 //! animations, and the scroll queries of recorded display lists.
 
 use crate::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
-use crate::scrolling::{
-    AccumulatedVisualContextTree, AsyncScrollNodeKind, DisplayList, InputRoutingDecision, ScrollAnimationKind,
-};
+use crate::scrolling::{DisplayList, FirstWheelStepRouteForTesting, ScrollAnimationKind};
 use crate::time::Duration;
 use libgfx_rust::FloatPoint;
 use std::sync::Arc;
@@ -110,34 +108,21 @@ fn recorded_scroll_tree_of(
     newest_wheel_event_listener_state_generation: u64,
 ) -> (
     crate::scrolling::AsyncScrollTree,
-    AccumulatedVisualContextTree,
+    Arc<crate::visual_context::VisualContextTree>,
     crate::scrolling::ScrollStateSnapshot,
-    crate::scrolling::WheelRoutingAdmission,
+    Option<crate::scrolling::InputRoutingDecision>,
 ) {
-    let visual_context_tree = AccumulatedVisualContextTree::from_arc(visual_context_tree.clone());
-    snapshot.set_node_count(visual_context_tree.spatial_node_count());
-    let async_scrolling_state =
-        crate::scrolling::async_scrolling_state_from(display_list, visual_context_tree.as_arc());
-    let admission = crate::scrolling::wheel_routing_admission_for_with_generation(
+    let visual_context_tree = visual_context_tree.clone();
+    snapshot.set_node_count(visual_context_tree.spatial_nodes.len());
+    let async_scrolling_state = crate::scrolling::async_scrolling_state_from(display_list, &visual_context_tree);
+    let routing_refusal = crate::scrolling::wheel_routing_refusal_for_with_generation(
         &async_scrolling_state,
         newest_wheel_event_listener_state_generation,
     );
     let mut scroll_tree = crate::scrolling::AsyncScrollTree::default();
     scroll_tree.set_state(async_scrolling_state);
     scroll_tree.rebuild_wheel_hit_test_targets(Some(display_list), Some(&visual_context_tree), &snapshot);
-    (scroll_tree, visual_context_tree, snapshot, admission)
-}
-
-/// Where the first step of a wheel gesture goes, as `Compositing::FirstWheelStepRouteForTesting` holds it.
-#[repr(C)]
-pub struct FfiFirstWheelStepRouteForTesting {
-    pub decision: InputRoutingDecision,
-    pub has_scroller: bool,
-    pub scroller_node_id: i64,
-    pub scroller_kind: AsyncScrollNodeKind,
-    pub scroller_pseudo_element_type: u8,
-    pub has_document_id: bool,
-    pub document_id: i64,
+    (scroll_tree, visual_context_tree, snapshot, routing_refusal)
 }
 
 /// Where the first step of a wheel gesture at `position` by `delta_in_css_pixels` goes through `display_list`, a list this
@@ -149,33 +134,25 @@ pub fn recorded_display_list_route_first_wheel_step(
     newest_wheel_event_listener_state_generation: u64,
     position: FloatPoint,
     delta_in_css_pixels: FloatPoint,
-) -> FfiFirstWheelStepRouteForTesting {
-    let (scroll_tree, visual_context_tree, snapshot, admission) = recorded_scroll_tree_of(
+) -> FirstWheelStepRouteForTesting {
+    let (scroll_tree, visual_context_tree, snapshot, routing_refusal) = recorded_scroll_tree_of(
         display_list,
         visual_context_tree,
         snapshot,
         newest_wheel_event_listener_state_generation,
     );
     let delta = delta_in_css_pixels.scaled(scroll_tree.device_pixels_per_css_pixel() as f32);
-    let first_step = scroll_tree.route_first_wheel_step(
-        admission,
+    let route = scroll_tree.route_first_wheel_step(
+        routing_refusal,
         &visual_context_tree,
         &snapshot,
         position,
         delta,
         crate::scrolling::NestedContextRegions::LeaveToMainThread,
     );
-    let document_id = scroll_tree.document_id();
-    FfiFirstWheelStepRouteForTesting {
-        decision: first_step.decision,
-        has_scroller: first_step.scroller.is_some(),
-        scroller_node_id: first_step.scroller.map_or(0, |scroller| scroller.node_id.0),
-        scroller_kind: first_step
-            .scroller
-            .map_or(AsyncScrollNodeKind::Element, |scroller| scroller.kind),
-        scroller_pseudo_element_type: first_step.scroller.map_or(0, |scroller| scroller.pseudo_element_type),
-        has_document_id: document_id.is_some(),
-        document_id: document_id.map_or(0, |document_id| document_id.0),
+    FirstWheelStepRouteForTesting {
+        route,
+        document_id: scroll_tree.document_id(),
     }
 }
 

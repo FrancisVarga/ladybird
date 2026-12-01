@@ -178,9 +178,15 @@ private:
     static void count_frame_duration(TrackData&, AK::Duration);
     static void decrement_frames_with_maximum_duration(TrackData&, size_t count);
     static Optional<ReadonlyBytes> codec_configuration_at_position(TrackData const&, size_t run_index, size_t frame_index);
-    static bool is_frame_evictable(TrackData const&, Media::CodedFrame const&, AK::Duration current_time);
+    // The frames that eviction leaves in place, so that playback and any reader, including one that has yet to
+    // seek or is about to seek, keep the data they read next.
+    struct ProtectedPresentationRange {
+        AK::Duration start;
+        AK::Duration end;
+    };
+    ProtectedPresentationRange protected_presentation_range_while_locked(TrackData const&, AK::Duration current_time) const;
     template<typename Callback>
-    static void for_each_earliest_evictable_group(TrackData const&, AK::Duration current_time, Callback);
+    static void for_each_earliest_evictable_group(TrackData const&, AK::Duration protected_start, Callback);
     static bool run_ends_at_last_appended_frame(TrackData const&, size_t run_index);
     static void note_delivered_frame(TrackData&, Media::CodedFrame const&);
     static void note_cursor_jumped(Cursor&);
@@ -192,7 +198,7 @@ private:
     static bool removed_frames_overlap_group_of_pictures_being_read(FrameRun const& cursor_run, size_t cursor_frame_index, size_t first_removed_frame_index, size_t removed_frame_count);
     size_t erase_frames_and_dependants(TrackData&, size_t run_index, size_t first_frame, size_t minimum_frame_count);
     Optional<size_t> find_run_to_play_from_while_locked(TrackData const&, AK::Duration) const;
-    bool move_cursor_to_presentation_time_while_locked(TrackData const&, Cursor&, AK::Duration);
+    bool move_cursor_to_presentation_time_while_locked(TrackData const&, Cursor&, AK::Duration) const;
     bool continue_into_next_run_while_locked(TrackData const&, Cursor&) const;
     ReadProgress advance_cursor_to_next_readable_frame_while_locked(TrackData const&, Cursor&);
     static void set_read_is_blocked_while_locked(TrackData&, bool);

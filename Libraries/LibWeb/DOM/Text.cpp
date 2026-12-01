@@ -8,7 +8,6 @@
 #include <LibGC/Heap.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/Segmenter.h>
-#include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -18,7 +17,7 @@
 namespace Web::DOM {
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
-static_assert(sizeof(Text) == 136);
+static_assert(sizeof(Text) == 128);
 #endif
 
 struct Text::RareData final
@@ -53,21 +52,23 @@ SlottableMixin::RareData& Text::ensure_slottable_rare_data()
     return static_cast<RareData&>(ensure_rare_data());
 }
 
-GC_DEFINE_ALLOCATOR(Text);
+static_assert(is_shell_of_rust_object<Text, RustFFI::TextObject>);
 
-Text::Text(Document& document, Utf16String data)
-    : CharacterData(document, NodeType::TEXT_NODE, move(data))
+Text::Text(VtableProbe probe)
+    : CharacterData(probe)
 {
-}
+    // NB: libweb_rust reads a Text node as the TextPrefix it starts with.
+    static_assert(sizeof(Text) == sizeof(RustFFI::TextPrefix));
+    static_assert(offsetof(Text, m_text_core) == offsetof(RustFFI::TextPrefix, core));
 
-Text::Text(Document& document, NodeType type, Utf16String data)
-    : CharacterData(document, type, move(data))
-{
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(Text, m_text_core) >= sizeof(CharacterData));
 }
 
 GC::Ref<Text> Text::create(Document& document, Utf16String data)
 {
-    return GC::Heap::the().allocate<Text>(document, move(data));
+    return static_cast<Text&>(*RustFFI::rust_dom_create_text(&document, move(data).into_raw()));
 }
 
 GC::Ref<Text> Text::create_for_constructor(JS::Object& relevant_global_object, Utf16String data)
@@ -84,11 +85,6 @@ void Text::adopted_from(Document& old_document)
         old_document.spelling_markers().remove_all(*this);
 }
 
-void Text::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-}
-
 // https://dom.spec.whatwg.org/#dom-text-splittext
 // https://dom.spec.whatwg.org/#concept-text-split
 WebIDL::ExceptionOr<GC::Ref<Text>> Text::split_text(size_t offset)
@@ -101,93 +97,25 @@ WebIDL::ExceptionOr<GC::Ref<Text>> Text::split_text(size_t offset)
         return WebIDL::IndexSizeError::create("Split offset is greater than length"_utf16);
 
     // 3. Let count be length minus offset.
-    auto count = length - offset;
-
     // 4. Let new data be the result of substringing data with node node, offset offset, and count count.
-    auto new_data = TRY(substring_data(offset, count));
-
     // 5. Let new node be a new Text node, with the same node document as node. Set new node’s data to new data.
-    auto new_node = create(document(), new_data);
-
     // 6. Let parent be node’s parent.
-    GC::Ptr<Node> parent = this->parent();
-
     // 7. If parent is not null, then:
-    if (parent) {
-        // 1. Insert new node into parent before node’s next sibling.
-        parent->insert_before(*new_node, next_sibling());
-
-        // 2. For each live range whose start node is node and start offset is greater than offset, set its start node
-        //    to new node and decrease its start offset by offset.
-        // 3. For each live range whose end node is node and end offset is greater than offset, set its end node to new
-        //    node and decrease its end offset by offset.
-        // 4. For each live range whose start node is parent and start offset is equal to the index of node plus 1,
-        //    increase its start offset by 1.
-        // 5. For each live range whose end node is parent and end offset is equal to the index of node plus 1, increase
-        //    its end offset by 1.
-        // OPTIMIZATION: These steps are independent between ranges, so traverse the live ranges only once.
-        auto node_index = index();
-        for (auto& range : document().live_ranges()) {
-            if (range.start_container().ptr() == this && range.start_offset() > offset) {
-                range.set_start_node(*new_node);
-                range.decrease_start_offset(offset);
-            }
-            if (range.end_container().ptr() == this && range.end_offset() > offset) {
-                range.set_end_node(*new_node);
-                range.decrease_end_offset(offset);
-            }
-            if (range.start_container().ptr() == parent.ptr() && range.start_offset() == node_index + 1)
-                range.increase_start_offset(1);
-            if (range.end_container().ptr() == parent.ptr() && range.end_offset() == node_index + 1)
-                range.increase_end_offset(1);
-        }
-    }
-
     // 8. Replace data with node node, offset offset, count count, and data the empty string.
-    TRY(replace_data(offset, count, {}));
-
     // 9. Return new node.
-    return new_node;
-}
-
-// https://dom.spec.whatwg.org/#dom-text-wholetext
-Utf16String Text::whole_text()
-{
-    // https://dom.spec.whatwg.org/#contiguous-text-nodes
-    // The contiguous Text nodes of a node node are node, node’s previous sibling Text node, if any, and its contiguous
-    // Text nodes, and node’s next sibling Text node, if any, and its contiguous Text nodes, avoiding any duplicates.
-    GC::RootVector<Text*> nodes;
-
-    nodes.append(this);
-
-    auto* current_node = previous_sibling();
-    while (current_node && (current_node->is_text() || current_node->is_cdata_section())) {
-        nodes.append(static_cast<Text*>(current_node));
-        current_node = current_node->previous_sibling();
-    }
-
-    // Reverse nodes so they are in tree order
-    nodes.reverse();
-
-    current_node = next_sibling();
-    while (current_node && (current_node->is_text() || current_node->is_cdata_section())) {
-        nodes.append(static_cast<Text*>(current_node));
-        current_node = current_node->next_sibling();
-    }
-
-    Utf16StringBuilder builder;
-    for (auto const& text_node : nodes)
-        builder.append(text_node->data());
-
-    return builder.to_string();
+    // NB: libweb_rust runs these steps, see Rust/src/dom/character_data.rs.
+    GC::Ptr<Text> new_node = static_cast<Text*>(RustFFI::rust_dom_split_text(this, offset));
+    if (!new_node)
+        return WebIDL::IndexSizeError::create("Replacement offset out of range."_utf16);
+    return GC::Ref { *new_node };
 }
 
 void Text::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
-    if (m_style_node_id == style_node_id)
+    if (m_core.style_node_id == style_node_id)
         return;
-    auto old_style_node_id = m_style_node_id;
-    m_style_node_id = style_node_id;
+    auto old_style_node_id = m_core.style_node_id;
+    m_core.style_node_id = style_node_id;
     Layout::Node::dom_node_style_node_changed(*this, old_style_node_id);
 }
 

@@ -16,7 +16,9 @@
 use crate::display_list::commands::SpatialNodeIndex;
 use crate::host::FfiVisualAnimationTargetKind;
 use crate::ipc_types::Compositing_DisplayListWindow;
-use crate::visual_context::{ScrollData, SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms};
+use crate::visual_context::{
+    ScrollData, SpatialData, SpatialNodeTransforms, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms,
+};
 use libgfx_rust::{AffineTransform, FloatPoint, FloatRect, FloatSize, IntSize, multiply_affine};
 use std::sync::Arc;
 
@@ -92,8 +94,8 @@ impl RecordedWindow {
             .all(|value| value.is_finite())
             && rect.width >= 0.0
             && rect.height >= 0.0
-            && window.device_viewport_size.width > 0
-            && window.device_viewport_size.height > 0
+            && window.device_viewport_size.width >= 0
+            && window.device_viewport_size.height >= 0
             && window.device_pixels_per_css_pixel.is_finite()
             && window.device_pixels_per_css_pixel > 0.0
             && window.scroll_offsets.iter().all(is_finite);
@@ -220,7 +222,8 @@ impl<'a> PlacedSpaces<'a> {
             }
         }
         let mut moves_without_a_recording = vec![false; tree.spatial_nodes.len()];
-        for index in 0..tree.spatial_nodes.len() {
+        // A node that took a freed slot can sit below its parent's slot, so the slots are not in the order of the tree.
+        tree.visit_spatial_nodes_parents_first(|index| {
             let node = &tree.spatial_nodes[index];
             let parent_moves = index != VISUAL_VIEWPORT_NODE_INDEX.0 as usize
                 && moves_without_a_recording
@@ -235,7 +238,7 @@ impl<'a> PlacedSpaces<'a> {
                 SpatialData::Scroll(_) | SpatialData::BackfaceVisibility(_) | SpatialData::Dead => false,
             };
             moves_without_a_recording[index] = parent_moves || moves_on_its_own;
-        }
+        });
         Self {
             tree,
             world,
@@ -276,20 +279,11 @@ impl<'a> PlacedSpaces<'a> {
 mod tests {
     use super::*;
     use crate::node_slot_id::NodeSlotId;
-    use crate::visual_context::{StickyData, TransformData, TransformDataRole};
+    use crate::visual_context::{StickyData, test_nodes};
     use libgfx_rust::FloatMatrix4x4;
 
     fn transform(matrix: FloatMatrix4x4) -> SpatialData {
-        SpatialData::Transform(TransformData {
-            matrix,
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        })
+        SpatialData::Transform(test_nodes::transform(matrix))
     }
 
     fn scroller(state_slot: usize) -> SpatialData {
@@ -300,10 +294,7 @@ mod tests {
     }
 
     fn empty_tree() -> VisualContextTree {
-        let SpatialData::Transform(identity) = transform(FloatMatrix4x4::identity()) else {
-            unreachable!()
-        };
-        VisualContextTree::create(identity)
+        VisualContextTree::create(test_nodes::transform(FloatMatrix4x4::identity()))
     }
 
     const VIEWPORT: IntSize = IntSize {
@@ -524,6 +515,12 @@ mod tests {
     fn a_window_from_another_process_is_one_a_recording_could_place() {
         let window = RecordedWindow::placed_at(VIEWPORT, 2.0, offsets(&empty_tree(), &[]));
         assert_eq!(RecordedWindow::from_ipc(&window.to_ipc()), Some(window.clone()));
+        let around_the_empty_viewport_of_a_frame_without_a_box =
+            RecordedWindow::placed_at(IntSize::default(), 2.0, offsets(&empty_tree(), &[]));
+        assert_eq!(
+            RecordedWindow::from_ipc(&around_the_empty_viewport_of_a_frame_without_a_box.to_ipc()),
+            Some(around_the_empty_viewport_of_a_frame_without_a_box)
+        );
         let with = |change: fn(&mut Compositing_DisplayListWindow)| {
             let mut sent = window.to_ipc();
             change(&mut sent);
@@ -531,7 +528,7 @@ mod tests {
         };
         assert_eq!(with(|sent| sent.rect.height = f32::INFINITY), None);
         assert_eq!(with(|sent| sent.rect.width = -1.0), None);
-        assert_eq!(with(|sent| sent.device_viewport_size.width = 0), None);
+        assert_eq!(with(|sent| sent.device_viewport_size.width = -1), None);
         assert_eq!(with(|sent| sent.device_pixels_per_css_pixel = f64::NAN), None);
         assert_eq!(
             with(|sent| sent.scroll_offsets = vec![FloatPoint { x: 0.0, y: f32::NAN }]),

@@ -64,10 +64,11 @@ Messages::CompositorControlServer::CreatePresentationConnectionResponse Connecti
 {
     auto paired_transport = MUST(IPC::Transport::create_paired());
     // NB: The capabilities come with the connection, so the first backing stores of a context bound to it match them.
-    auto capabilities = CompositorState::PresentationCapabilities {
+    auto capabilities = RustFFI::FfiPresentationCapabilities {
         .synthesizes_scroll_momentum = synthesizes_scroll_momentum,
         .scrolls_elastically = scrolls_elastically,
-        .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid,
+        .has_gpu_presentation_adapter = gpu_presentation_adapter_luid.has_value(),
+        .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid.value_or(0),
     };
     auto connection = ConnectionFromPresentation::construct(move(paired_transport.local), m_compositor_state, capabilities);
     auto presentation_id = connection->presentation_id().value();
@@ -90,13 +91,13 @@ ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle_raw(IPC::RawMes
 
 void ConnectionFromClient::create_context(Web::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id)
 {
-    auto* connection = web_content_connection(web_content_connection_id);
-    if (!connection) {
+    auto connection = m_web_content_connections.get(web_content_connection_id);
+    if (!connection.has_value()) {
         dbgln("Compositor: Ignoring context {} for WebContent connection {}, which is already gone", context_id, web_content_connection_id);
         return;
     }
 
-    m_compositor_state->create_context(context_id, page_id, *connection);
+    m_compositor_state->create_context(context_id, page_id, **connection);
 }
 
 void ConnectionFromClient::set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility)
@@ -108,14 +109,6 @@ void ConnectionFromClient::crash()
 {
     warnln("Crashing Compositor process by request from Browser");
     VERIFY_NOT_REACHED();
-}
-
-ConnectionFromWebContent* ConnectionFromClient::web_content_connection(i32 web_content_connection_id)
-{
-    auto it = m_web_content_connections.find(web_content_connection_id);
-    if (it == m_web_content_connections.end())
-        return nullptr;
-    return it->value.ptr();
 }
 
 }

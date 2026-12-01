@@ -6,7 +6,7 @@
 
 use core::ops::Deref;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
@@ -41,9 +41,7 @@ define_cell!(
 
 impl ExternalMemorySize for Set {
     fn external_memory_size(&self) -> usize {
-        self.base
-            .external_memory_size()
-            .saturating_add(self.storage.borrow().external_memory_size())
+        self.storage.borrow().external_memory_size()
     }
 }
 

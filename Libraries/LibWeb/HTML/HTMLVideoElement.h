@@ -24,7 +24,6 @@ struct VideoFrame {
 
 class HTMLVideoElement final : public HTMLMediaElement {
     WEB_WRAPPABLE(HTMLVideoElement, HTMLMediaElement);
-    GC_DECLARE_ALLOCATOR(HTMLVideoElement);
 
 public:
     virtual ~HTMLVideoElement() override;
@@ -84,7 +83,7 @@ public:
     void set_onleavepictureinpicture(WebIDL::CallbackType*);
 
 private:
-    HTMLVideoElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLVideoElement(DOM::RustMadePrefix);
     virtual void finalize() override;
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
@@ -94,11 +93,8 @@ private:
     // https://html.spec.whatwg.org/multipage/media.html#the-video-element:dimension-attributes
     virtual bool supports_dimension_attributes() const override { return true; }
 
-    virtual bool is_html_video_element() const override { return true; }
     virtual bool is_shown_elsewhere() const override;
     virtual HTMLMediaElement& media_element_for_controls() override;
-
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     WebIDL::ExceptionOr<void> determine_element_poster_frame(Optional<Utf16String> const& poster);
     void run_disable_picture_in_picture_steps();
@@ -132,12 +128,5 @@ private:
     // https://wicg.github.io/video-rvfc/#last-presented-frame-identifier
     u64 m_last_presented_frame_identifier { 0 };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLVideoElement>() const { return is_html_video_element(); }
 
 }

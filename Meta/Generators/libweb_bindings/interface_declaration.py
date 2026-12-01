@@ -23,7 +23,9 @@ from Generators.libweb_bindings.named_and_indexed_properties import write_legacy
 from Generators.libweb_bindings.named_and_indexed_properties import write_named_properties_object_declaration
 from Generators.libweb_bindings.namespaces import write_namespace_declaration
 from Generators.libweb_bindings.overload_resolution import operation_callback_names
+from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
 from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
+from Generators.libweb_bindings.rust_types import is_stringifier_implemented_in_rust
 from Generators.libweb_bindings.wrappers import LOCATION_WRAPPER_HOOKS
 from Generators.libweb_bindings.wrappers import create_wrapper_function_name
 from Generators.libweb_bindings.wrappers import cross_origin_property_function_declarations
@@ -133,6 +135,8 @@ private:
     for attribute in interface.regular_attributes:
         if "FIXME" in attribute.extended_attributes or is_member_implemented_in_rust(attribute):
             continue
+        if is_reflected_in_rust(interface, attribute, context):
+            continue
         out.write(f"    JS_DECLARE_NATIVE_FUNCTION({attribute_getter_callback_name(attribute)});\n")
         if attribute_has_setter(attribute):
             out.write(f"    JS_DECLARE_NATIVE_FUNCTION({attribute_setter_callback_name(attribute)});\n")
@@ -144,7 +148,7 @@ private:
                 out.write(
                     f"    JS_DECLARE_NATIVE_FUNCTION({idl_identifier_cpp_name(overloaded_operation, suffix=overload_index)});\n"
                 )
-    if interface.stringifier is not None:
+    if interface.stringifier is not None and not is_stringifier_implemented_in_rust(interface):
         out.write("    JS_DECLARE_NATIVE_FUNCTION(to_string);\n")
     if interface.indexed_property_getter is not None and interface.indexed_property_getter.name:
         out.write(f"    JS_DECLARE_NATIVE_FUNCTION({idl_identifier_cpp_name(interface.indexed_property_getter)});\n")

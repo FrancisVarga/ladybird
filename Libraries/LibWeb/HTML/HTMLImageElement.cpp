@@ -18,8 +18,6 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -93,17 +91,15 @@ void HTMLImageElement::record_box_kind()
         set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLImageElementUpdateTheImageData);
 }
 
-GC_DEFINE_ALLOCATOR(HTMLImageElement);
-
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
     return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
 }
 
-HTMLImageElement::HTMLImageElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
-    document.register_viewport_client(*this);
+    document().register_viewport_client(*this);
 }
 
 HTMLImageElement::~HTMLImageElement() = default;
@@ -280,68 +276,20 @@ void HTMLImageElement::inserted()
         update_the_image_data();
 }
 
-bool HTMLImageElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    return first_is_one_of(name,
-        HTML::AttributeNames::align,
-        HTML::AttributeNames::hspace,
-        HTML::AttributeNames::vspace,
-        HTML::AttributeNames::border);
-}
-
-void HTMLImageElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-    for_each_attribute([&](Utf16FlyString const& name, Utf16View value) {
-        if (name == HTML::AttributeNames::align) {
-            // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-            // When an embed, iframe, img, or object element, or an input element whose type attribute is in the Image Button state,
-            // has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the string "middle",
-            // the user agent is expected to act as if the element's 'vertical-align' property was set to a value that aligns the
-            // vertical middle of the element with the parent element's baseline.
-            if (value.equals_ignoring_ascii_case(u"center"sv) || value.equals_ignoring_ascii_case(u"middle"sv))
-                properties.append({ .property_id = CSS::PropertyID::VerticalAlign, .value = CSS::KeywordStyleValue::create(CSS::Keyword::LibwebBaselineMiddle) });
-        } else if (name == HTML::AttributeNames::hspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginLeft, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginRight, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::vspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginTop, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginBottom, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::border) {
-            if (auto parsed_value = parse_non_negative_integer(value); parsed_value.has_value()) {
-                auto width_value = CSS::LengthStyleValue::create(CSS::Length::make_px(*parsed_value));
-                properties.append({ .property_id = CSS::PropertyID::BorderTopWidth, .value = width_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightWidth, .value = width_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomWidth, .value = width_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftWidth, .value = width_value });
-
-                auto solid_value = CSS::KeywordStyleValue::create(CSS::Keyword::Solid);
-                properties.append({ .property_id = CSS::PropertyID::BorderTopStyle, .value = solid_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightStyle, .value = solid_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomStyle, .value = solid_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftStyle, .value = solid_value });
-            }
-        }
-    });
-}
-
 static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<Utf16String> const& value)
 {
     return ReferrerPolicy::from_string(value.value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
 }
 
-void HTMLImageElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void HTMLImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
     // https://html.spec.whatwg.org/multipage/embedded-content.html#attr-img-loading
     // When the loading attribute's state is changed to the Eager state, the user agent must run these steps:
-    if (!namespace_.has_value() && name == HTML::AttributeNames::loading && lazy_loading_state(old_value) == LazyLoading::Lazy && lazy_loading_state(value) == LazyLoading::Eager) {
+    if (name == HTML::AttributeNames::loading && lazy_loading_state(old_value) == LazyLoading::Lazy && lazy_loading_state(value) == LazyLoading::Eager) {
         // 1. Let resumptionSteps be the img element's lazy load resumption steps.
         // 3. Set the img's lazy load resumption steps to null.
         auto resumption_steps = take_lazy_load_resumption_steps_internal();
@@ -856,6 +804,31 @@ static GC::Ptr<HTMLMapElement> parse_hash_name_reference_to_map_element(Utf16Vie
 }
 
 // https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
+GC::Ptr<HTMLImageElement> HTMLImageElement::first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate)
+{
+    VERIFY(area.is_html_area_element());
+    auto const* map_element = area.first_ancestor_of_type<HTMLMapElement>();
+    if (!map_element)
+        return {};
+
+    GC::Ptr<HTMLImageElement> first_image;
+    const_cast<DOM::Node&>(map_element->root()).for_each_in_inclusive_subtree_of_type<HTMLImageElement>([&](HTMLImageElement& image_element) {
+        if (image_element.associated_map_element().ptr() != map_element || !predicate(image_element))
+            return TraversalDecision::Continue;
+        first_image = image_element;
+        return TraversalDecision::Break;
+    });
+    return first_image;
+}
+
+void HTMLImageElement::repaint_images_associated_with_area(HTMLElement const& area)
+{
+    first_associated_with_area(area, [](HTMLImageElement& image_element) {
+        image_element.set_needs_repaint();
+        return false;
+    });
+}
+
 GC::Ptr<HTMLMapElement> HTMLImageElement::associated_map_element()
 {
     // If an img element has a usemap attribute specified, user agents must process it as follows:

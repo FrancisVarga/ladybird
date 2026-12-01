@@ -9,6 +9,7 @@
 #include <AK/Error.h>
 #include <AK/Optional.h>
 #include <AK/Time.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibMediaClient/Client.h>
@@ -51,7 +52,7 @@ WEBVIEW_API ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content
 
 WEBVIEW_API ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate);
 WEBVIEW_API ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64 owner_child_id, IsPrivate);
-WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate, Optional<Gfx::GpuDeviceIdentity> const&);
+WEBVIEW_API ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate, Optional<Gfx::GpuDeviceIdentity> const&, Optional<Gfx::DrmRenderNode>);
 WEBVIEW_API void shut_down_video_decoder_servers();
 // A server that crashed or was ended by anything but the Browser counts towards keeping new VideoDecoderServers from
 // launching for a while, as one found stuck does.
@@ -86,6 +87,12 @@ WEBVIEW_API ErrorOr<void> ensure_audio_server_is_running(RefPtr<AudioServerContr
 // Connects a new client to a running AudioServer as a member of the given tab's mix, or fails without launching
 // another, so that whoever launched the server can tell its replacement what it needs to know first.
 WEBVIEW_API ErrorOr<IPC::TransportHandle> connect_new_audio_server_client(AudioServerControlClient& controller, u64 audio_tab_id);
+// Launches the CameraServer for a renderer if it has none, keeping its controller connection in the given slot. The
+// server is listed with the renderer's process, which the owner child ID names.
+WEBVIEW_API ErrorOr<void> ensure_camera_server_is_running(RefPtr<CameraServerControlClient>& controller, u64 owner_child_id, IsPrivate);
+// Connects a new client to a running CameraServer as a member of the given tab, or fails without launching another, so
+// that whoever launched the server can tell its replacement what it needs to know first.
+WEBVIEW_API ErrorOr<IPC::TransportHandle> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id);
 // Launches the MediaServer for a renderer if it has none, keeping its controller connection in the given slot, and
 // connects a new client to it. The server gets its AudioServer connection through connect_audio_server, and its
 // VideoDecoderServer from the Browser, which launches one for it on request. Both servers it launches are listed with

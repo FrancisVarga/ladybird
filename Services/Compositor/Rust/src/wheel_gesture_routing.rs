@@ -8,14 +8,15 @@ use libcompositing_rust::scrolling::wheel_gesture_identity::{
     TouchpadGestureEnd, WHEEL_GESTURE_POSITION_SLOP_IN_CSS_PIXELS, WheelGestureIdentity,
 };
 use libcompositing_rust::scrolling::{
-    AccumulatedVisualContextTree, AsyncScrollNodeStableID, AsyncScrollTree, AsyncScrollingState, CompositorContextId,
-    InputRoutingDecision, MouseEvent, ScrollGesturePhase, SpatialNodeIndex, WheelRoutingAdmission,
-    input_routing_decision_for_wheel_step_not_admitted_by, wheel_routing_admission_for_with_generation,
+    AsyncScrollNodeStableID, AsyncScrollTree, AsyncScrollingState, CompositorContextId, InputRoutingDecision,
+    MouseEvent, ScrollGesturePhase, SpatialNodeIndex, wheel_routing_refusal_for_with_generation,
 };
 use libcompositing_rust::time::MonotonicTime;
+use libcompositing_rust::visual_context::VisualContextTree;
 use libgfx_rust::FloatPoint;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct WheelGestureIdAllocator {
@@ -40,7 +41,7 @@ impl WheelGestureIdAllocator {
 }
 
 pub struct WheelGestureRouting {
-    admission: WheelRoutingAdmission,
+    routing_refusal: Option<InputRoutingDecision>,
     wheel_event_listener_state_generation: u64,
     // The gesture of the wheel events this context sees first: the UI's, or ones the UI never sent that the main
     // thread makes. It says which gesture a step is in, whether the page lets the step through before or after this
@@ -121,7 +122,7 @@ fn position_slop_in_device_pixels(async_scroll_tree: &AsyncScrollTree) -> f32 {
 impl WheelGestureRouting {
     pub fn new(id_allocator: Rc<WheelGestureIdAllocator>) -> Self {
         Self {
-            admission: WheelRoutingAdmission::NoAsyncScrollingState,
+            routing_refusal: Some(InputRoutingDecision::NoAsyncScrollingState),
             wheel_event_listener_state_generation: 0,
             gesture: None,
             newest_step_numbers: NewestStepNumbers::default(),
@@ -134,7 +135,7 @@ impl WheelGestureRouting {
     }
 
     pub fn did_install_scrolling_state(&mut self, async_scrolling_state: &AsyncScrollingState) {
-        self.admission = wheel_routing_admission_for_with_generation(
+        self.routing_refusal = wheel_routing_refusal_for_with_generation(
             async_scrolling_state,
             self.wheel_event_listener_state_generation,
         );
@@ -145,22 +146,15 @@ impl WheelGestureRouting {
 
     pub fn invalidate_wheel_event_listener_state(&mut self, generation: u64) {
         self.wheel_event_listener_state_generation = self.wheel_event_listener_state_generation.max(generation);
-        self.admission = WheelRoutingAdmission::StaleWheelEventListeners;
+        self.routing_refusal = Some(InputRoutingDecision::StaleWheelEventListeners);
     }
 
-    pub fn admission(&self) -> WheelRoutingAdmission {
-        self.admission
+    pub fn routing_refusal(&self) -> Option<InputRoutingDecision> {
+        self.routing_refusal
     }
-    pub fn admits_async_wheel(&self) -> bool {
-        self.admission == WheelRoutingAdmission::Accepted
-    }
-
     pub fn admits_async_pinch(&self) -> bool {
         // Pinch zoom scales the visual viewport, which a page whose viewport cannot be scrolled has too.
-        matches!(
-            self.admission,
-            WheelRoutingAdmission::Accepted | WheelRoutingAdmission::NoScrollNode
-        )
+        matches!(self.routing_refusal, None | Some(InputRoutingDecision::NoScrollNode))
     }
 
     // Every wheel event is noted as this context first sees it: from the UI, or from the main thread for one the UI did
@@ -308,7 +302,7 @@ impl WheelGestureRouting {
     pub fn resolve_latch(
         &mut self,
         async_scroll_tree: &AsyncScrollTree,
-        current_visual_context_tree: Option<&AccumulatedVisualContextTree>,
+        current_visual_context_tree: Option<&Arc<VisualContextTree>>,
         scroll_gesture_phase: ScrollGesturePhase,
         gesture_id: Option<u64>,
     ) -> ResolvedLatch {
@@ -469,13 +463,8 @@ impl WheelGestureRouting {
         }
         // Blocking listeners over all of the viewport hold every step back, and so do listeners that a context without a
         // current display list cannot place.
-        if matches!(
-            self.admission,
-            WheelRoutingAdmission::Accepted | WheelRoutingAdmission::NoScrollNode
-        ) {
-            return None;
-        }
-        Some(input_routing_decision_for_wheel_step_not_admitted_by(self.admission))
+        self.routing_refusal
+            .filter(|refusal| *refusal != InputRoutingDecision::NoScrollNode)
     }
 
     pub fn momentum_of_latched_gesture_can_spring_scroller_back(&self) -> bool {

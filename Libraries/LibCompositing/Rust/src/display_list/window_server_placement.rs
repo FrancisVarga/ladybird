@@ -19,7 +19,10 @@ use crate::display_list::commands::{
 };
 use crate::display_list::replay::backdrop_is_drawn_by_masks;
 use crate::display_list::tape::{DisplayListCommandHeader, DisplayListCommandRun, InlineClipKind};
-use crate::visual_context::{ClipNodeData, ClipPathData, EffectNodeData, VisualContextTree, WorldTransforms};
+use crate::visual_context::{
+    ClipNodeData, ClipPathData, EffectNodeData, SpatialNodeTransforms, VisualContextTree,
+    WorldTransformsWorkedOutAsRead,
+};
 use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
@@ -172,6 +175,27 @@ pub(crate) struct RoundedRect {
 }
 
 impl RoundedRect {
+    fn of(rect: FloatRect, corner_radii: CornerRadii, scale_x: f32, scale_y: f32) -> Self {
+        let radii = |corner: CornerRadius| {
+            if !corner.is_present() {
+                return (0.0, 0.0);
+            }
+            (
+                corner.horizontal_radius as f32 * scale_x,
+                corner.vertical_radius as f32 * scale_y,
+            )
+        };
+        Self {
+            rect,
+            horizontal_and_vertical_radii_clockwise_from_top_left: [
+                radii(corner_radii.top_left),
+                radii(corner_radii.top_right),
+                radii(corner_radii.bottom_right),
+                radii(corner_radii.bottom_left),
+            ],
+        }
+    }
+
     /// The boxes that the rounded corners curve within, empty for a corner that is not rounded.
     fn corner_boxes(&self) -> [FloatRect; 4] {
         let rect = self.rect;
@@ -237,28 +261,13 @@ fn clip_leaves_content_whole(
     if mode != ClipMode::Intersect || !rect.contains_rect(content_rect) {
         return false;
     }
-    let radii = |corner: CornerRadius| {
-        if !corner.is_present() {
-            return (0.0, 0.0);
-        }
-        (corner.horizontal_radius as f32, corner.vertical_radius as f32)
-    };
-    let rounded_rect = RoundedRect {
-        rect,
-        horizontal_and_vertical_radii_clockwise_from_top_left: [
-            radii(corner_radii.top_left),
-            radii(corner_radii.top_right),
-            radii(corner_radii.bottom_right),
-            radii(corner_radii.bottom_left),
-        ],
-    };
-    !rounded_rect.rounded_corner_reaches_into(content_rect)
+    !RoundedRect::of(rect, corner_radii, 1.0, 1.0).rounded_corner_reaches_into(content_rect)
 }
 
 /// The matrix from a space that a clip is in to the viewport, where the window server can clip in that space: one
 /// that is 2D affine, without rotation or skew.
 fn clip_space_to_viewport(
-    world: &WorldTransforms,
+    world: &WorldTransformsWorkedOutAsRead<'_>,
     space: SpatialNodeIndex,
 ) -> Result<FloatMatrix4x4, WhyWindowServerCannotShowMedia> {
     let matrix = world
@@ -281,7 +290,7 @@ struct ClipsInViewport {
 impl ClipsInViewport {
     fn add(
         &mut self,
-        world: &WorldTransforms,
+        world: &WorldTransformsWorkedOutAsRead<'_>,
         space: SpatialNodeIndex,
         rect: FloatRect,
         corner_radii: CornerRadii,
@@ -298,40 +307,24 @@ impl ClipsInViewport {
             return Ok(());
         }
         let (scale_x, scale_y) = (elements[0][0], elements[1][1]);
-        let radii_scaled_into_viewport = |corner: CornerRadius| {
-            if !corner.is_present() {
-                return (0.0, 0.0);
-            }
-            (
-                corner.horizontal_radius as f32 * scale_x.abs(),
-                corner.vertical_radius as f32 * scale_y.abs(),
-            )
-        };
-        let mut radii = [
-            radii_scaled_into_viewport(corner_radii.top_left),
-            radii_scaled_into_viewport(corner_radii.top_right),
-            radii_scaled_into_viewport(corner_radii.bottom_right),
-            radii_scaled_into_viewport(corner_radii.bottom_left),
-        ];
+        let mut rounded_clip = RoundedRect::of(rect_in_viewport, corner_radii, scale_x.abs(), scale_y.abs());
+        let radii = &mut rounded_clip.horizontal_and_vertical_radii_clockwise_from_top_left;
         let mirrors_left_and_right = scale_x < 0.0;
         if mirrors_left_and_right {
-            radii = [radii[1], radii[0], radii[3], radii[2]];
+            *radii = [radii[1], radii[0], radii[3], radii[2]];
         }
         let mirrors_top_and_bottom = scale_y < 0.0;
         if mirrors_top_and_bottom {
-            radii = [radii[3], radii[2], radii[1], radii[0]];
+            *radii = [radii[3], radii[2], radii[1], radii[0]];
         }
-        self.rounded_clips.push(RoundedRect {
-            rect: rect_in_viewport,
-            horizontal_and_vertical_radii_clockwise_from_top_left: radii,
-        });
+        self.rounded_clips.push(rounded_clip);
         Ok(())
     }
 
     /// Adds a clip by a path in `space`, whose bounds join the rect clips.
     fn add_path(
         &mut self,
-        world: &WorldTransforms,
+        world: &WorldTransformsWorkedOutAsRead<'_>,
         space: SpatialNodeIndex,
         clip_path: &ClipPathData,
     ) -> Result<(), WhyWindowServerCannotShowMedia> {
@@ -591,7 +584,7 @@ fn corner_radii_scaled_to_whole_device_pixels(corner_radii: CornerRadii, scale: 
 /// cannot apply the filter.
 fn window_server_backdrop_of_effect(
     tree: &VisualContextTree,
-    world: &WorldTransforms,
+    world: &WorldTransformsWorkedOutAsRead<'_>,
     effect: EffectNodeIndex,
 ) -> Result<WindowServerBackdrop, WhyWindowServerCannotCompositeEffect> {
     let node = &tree.effect_nodes[effect.0 as usize];
@@ -641,7 +634,7 @@ fn window_server_backdrop_of_effect(
 /// `window_server_filters_what_is_below_layers`.
 pub fn window_server_placement_of_effect(
     tree: &VisualContextTree,
-    world: &WorldTransforms,
+    world: &WorldTransformsWorkedOutAsRead<'_>,
     effect: EffectNodeIndex,
     output_clip: ClipNodeIndex,
     clip_entered_outside_effect: ClipNodeIndex,
@@ -717,7 +710,7 @@ pub fn window_server_placement_of_effect(
 /// `viewport_rect`, or why it cannot.
 pub fn window_server_placement(
     tree: &VisualContextTree,
-    world: &WorldTransforms,
+    world: &WorldTransformsWorkedOutAsRead<'_>,
     viewport_rect: IntRect,
     run: &DisplayListCommandRun,
     header: &DisplayListCommandHeader,
@@ -846,7 +839,13 @@ mod tests {
         let canvas_position = list.whole_span().begin;
         let run = &list.chunk(canvas_position.chunk_index).runs()[0];
         let (header, payload) = list.record_at(canvas_position);
-        let world = WorldTransforms::new(&tree, &[], Some(FloatMatrix4x4::identity()));
+        let world = WorldTransformsWorkedOutAsRead::new(
+            &tree,
+            &[][..],
+            Some(FloatMatrix4x4::identity()),
+            None,
+            Default::default(),
+        );
         assert_eq!(
             window_server_placement(&tree, &world, VIEWPORT, run, &header, payload),
             Err(WhyWindowServerCannotShowMedia::ClippedInSpaceTreeDoesNotHave)

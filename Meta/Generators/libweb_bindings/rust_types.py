@@ -8,6 +8,8 @@
 import re
 
 from collections.abc import Iterable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import FrozenSet
@@ -47,6 +49,7 @@ SUPPORTED_TYPE_EXTENDED_ATTRIBUTES = {
     "AllowResizable",
     "Clamp",
     "EnforceRange",
+    "FlyString",
     "LegacyNullToEmptyString",
 }
 
@@ -81,7 +84,15 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 
 # The unions that no typedef names and more than one interface's IDL uses, whose enums the bindings runtime defines,
 # by their type name.
-SHARED_UNNAMED_UNIONS = {"DOMStringOrDOMStringSequence": "crate::bindings::conversions"}
+SHARED_UNNAMED_UNIONS = {
+    "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
+    "NodeOrDOMString": "crate::bindings::dom_node",
+}
+
+# The shared unions whose node members the bindings always hold as DomNode handles (see dom_node_handles()). The IDL
+# uses each only for parameters, whose nodes the arguments of the call keep alive, so a Vec of them hides no cell from
+# the collector that it would otherwise reach only through the Vec.
+DOM_NODE_HANDLE_UNIONS = {"NodeOrDOMString"}
 
 DECIMAL_LITERAL = re.compile(r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?")
 
@@ -133,10 +144,24 @@ def is_member_implemented_in_rust(member) -> bool:
     return member.extended_attributes.get("ImplementedIn") == "Rust"
 
 
+def is_stringifier_implemented_in_rust(interface: Interface) -> bool:
+    """Whether the stringifier of an interface implemented in C++ is implemented in Rust: one that is no attribute where
+    it is [ImplementedIn=Rust], and one that is an attribute where the attribute is. The Rust bindings define its
+    toString()."""
+    stringifier = interface.stringifier
+    if stringifier is None:
+        return False
+    if stringifier.attribute is not None:
+        return is_member_implemented_in_rust(stringifier.attribute)
+    return is_member_implemented_in_rust(stringifier)
+
+
 def rust_member_definition_entry_point(interface: Interface, member) -> str:
     """The entry point of the Rust bindings that defines an [ImplementedIn=Rust] member of an interface implemented in
     C++ on its interface prototype object."""
-    return f"web_rust_{title_case_to_snake_case(interface.name)}_define_{title_case_to_snake_case(member.name)}"
+    # NB: A stringifier that is no attribute defines toString().
+    name = getattr(member, "name", "toString")
+    return f"web_rust_{title_case_to_snake_case(interface.name)}_define_{title_case_to_snake_case(name)}"
 
 
 def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interface]:
@@ -146,12 +171,15 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
         return None
     attributes = [attribute for attribute in interface.regular_attributes if is_member_implemented_in_rust(attribute)]
     operations = [operation for operation in interface.regular_operations if is_member_implemented_in_rust(operation)]
-    if not attributes and not operations:
+    stringifier = interface.stringifier if is_stringifier_implemented_in_rust(interface) else None
+    if not attributes and not operations and stringifier is None:
         return None
 
     def without_implemented_in(member):
         extended_attributes = dict(member.extended_attributes)
-        del extended_attributes["ImplementedIn"]
+        # NB: A stringifier that is an attribute is implemented where the attribute is, which carries the extended
+        #     attribute.
+        extended_attributes.pop("ImplementedIn", None)
         return replace(member, extended_attributes=extended_attributes)
 
     return replace(
@@ -164,7 +192,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
         regular_operations=[without_implemented_in(operation) for operation in operations],
         static_operations=[],
         constructors=[],
-        stringifier=None,
+        stringifier=without_implemented_in(stringifier) if stringifier is not None else None,
         iterable=None,
         async_iterable=None,
         named_property_getter=None,
@@ -179,7 +207,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
 
 # The interfaces implemented in C++ that an interface implemented in Rust can inherit from
 # (Libraries/LibWeb/Bindings/RustEventTarget.h).
-CPP_PARENT_INTERFACES = ("EventTarget", "Event")
+CPP_PARENT_INTERFACES = ("EventTarget", "Event", "MouseEvent")
 
 
 def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[Interface]:
@@ -189,6 +217,85 @@ def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[I
     while ancestor is not None and is_implemented_in_rust(ancestor):
         ancestor = context.interfaces.get(ancestor.parent_name)
     return ancestor
+
+
+def node_class_name(interface: Optional[Interface], context: GenerationContext) -> Optional[str]:
+    """The name of the DOM::NodeClassId of the nodes of the interface, if it is Node or inherits from it: the C++
+    class of an interface's nodes has the interface's name (DOM/NodeClasses.json)."""
+    ancestor = interface
+    while ancestor is not None:
+        if ancestor.name == "Node":
+            assert interface is not None
+            return interface.name
+        ancestor = context.interfaces.get(ancestor.parent_name)
+    return None
+
+
+def range_interface_name(interface: Optional[Interface], context: GenerationContext) -> Optional[str]:
+    """The name of the libweb_rust RangeInterface that the ranges of the interface implement, if it is AbstractRange or
+    inherits from it."""
+    ancestor = interface
+    while ancestor is not None:
+        if ancestor.name == "AbstractRange":
+            assert interface is not None
+            return interface.name
+        ancestor = context.interfaces.get(ancestor.parent_name)
+    return None
+
+
+# Whether the bindings being written hold the nodes of the node interfaces as DomNode handles, and the ranges of the
+# range interfaces as DomRange handles, which they do in the bindings of the members of a node, range or event target
+# interface that are implemented in Rust (see dom_node_handles()).
+_holds_dom_node_handles = False
+
+
+@contextmanager
+def dom_node_handles() -> Iterator[None]:
+    """While the bindings of the members of a node, range or event target interface are written, the values of a
+    node interface are DomNode handles, the nodes themselves, and those of a range interface DomRange handles, the
+    ranges themselves, rather than wrappers that only C++ can look behind. The values of a callback interface are
+    CallbackInterfaceObjects, which make a WebIDL::CallbackType only where the implementation keeps one."""
+    global _holds_dom_node_handles
+    previous = _holds_dom_node_handles
+    _holds_dom_node_handles = True
+    try:
+        yield
+    finally:
+        _holds_dom_node_handles = previous
+
+
+def callback_interface_rust_type() -> str:
+    """The Rust type of the values of a callback interface that an implementation receives."""
+    return "CallbackInterfaceObject" if _holds_dom_node_handles else "CallbackInterface"
+
+
+def dom_node_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
+    """The node interface that the type names, if the bindings being written hold its nodes as DomNode handles."""
+    if not _holds_dom_node_handles:
+        return None
+    interface = cpp_interface(idl_type, context)
+    if interface is None or node_class_name(interface, context) is None:
+        return None
+    return interface
+
+
+def dom_range_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
+    """The range interface that the type names, if the bindings being written hold its ranges as DomRange handles."""
+    if not _holds_dom_node_handles:
+        return None
+    interface = cpp_interface(idl_type, context)
+    if interface is None or range_interface_name(interface, context) is None:
+        return None
+    return interface
+
+
+def is_dom_node_handle_union(idl_type: IDLType, context: GenerationContext) -> bool:
+    """Whether the type is one of DOM_NODE_HANDLE_UNIONS."""
+    return (
+        isinstance(idl_type, IDLUnionType)
+        and not union_typedef_names(idl_type, context)
+        and idl_type_name(idl_type.without_nullable(), str(idl_type), context) in DOM_NODE_HANDLE_UNIONS
+    )
 
 
 def resolved_dictionary(idl_type: IDLType, context: GenerationContext) -> Optional[Dictionary]:
@@ -491,6 +598,12 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
                 raise UnsupportedByRustBindings(f"{what} has a record with keys of the type {key_type}")
             return f"Vec<({rust_type(key_type, context, what)}, {rust_type(value_type, context, what)})>"
         raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the Rust bindings do not convert yet")
+    if "FlyString" in idl_type.extended_attributes:
+        # NB: A [FlyString] string that the implementation returns converts through the VM's cache of JS strings for
+        #     interned strings, as in the C++ bindings.
+        if name != "DOMString" or not is_result:
+            raise UnsupportedByRustBindings(f"{what} is [FlyString], which only a DOMString result may be")
+        return "Utf16FlyString"
     if name in PLAIN_DATA_TYPES:
         return PLAIN_DATA_TYPES[name]
     if name == "any":
@@ -509,7 +622,7 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
             return "Gc<FunctionObject>"
         return "PromiseCallbackFunction" if is_promise_type(callback_function.return_type) else "CallbackFunction"
     if is_callback_interface(idl_type, context) and not is_result:
-        return "CallbackInterface"
+        return callback_interface_rust_type()
     interface = rust_interface(idl_type, context)
     if interface is not None:
         if inheriting_interfaces(interface, context) and not is_result:
@@ -517,6 +630,12 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
             #     that an implementation returns is one of exactly the interface, whose cell it created.
             return rust_any_interface_path(interface)
         return f"Ref<{rust_interface_path(interface)}>"
+    if dom_node_interface(idl_type, context) is not None:
+        return "DomNode"
+    if dom_range_interface(idl_type, context) is not None:
+        if is_result:
+            raise UnsupportedByRustBindings(f"{idl_type} is a range, which the Rust bindings do not return")
+        return "DomRange"
     if (
         is_window_proxy(idl_type)
         or cpp_interface(idl_type, context) is not None
@@ -561,6 +680,9 @@ def holds_cells(
             # NB: The bindings runtime defines the types of its unions by hand, so nothing checks them against the
             #     members of the unions.
             return True
+        if is_dom_node_handle_union(idl_type, context):
+            # NB: See DOM_NODE_HANDLE_UNIONS.
+            return False
         return any_holds_cells(idl_type.flattened_member_types())
     if isinstance(idl_type, IDLParameterizedType):
         if idl_type.name in ("sequence", "FrozenArray", "record"):
@@ -613,12 +735,27 @@ def union_holds_sequence_of_cells(idl_type: IDLType, context: GenerationContext)
     )
 
 
-def dictionary_holds_sequence_of_cells(dictionary: Dictionary, context: GenerationContext) -> bool:
-    """Whether a member of the dictionary is a sequence of values that are or can hold cells, or a union with such a
-    member, which the struct of the dictionary keeps alive in a MarkedVec, for as long as the reference to the VM that
-    it was converted with lives."""
+def dictionary_holds_sequence_of_cells(
+    dictionary: Dictionary, context: GenerationContext, enclosing_dictionary_names: FrozenSet[str] = frozenset()
+) -> bool:
+    """Whether a member of the dictionary is a sequence of values that are or can hold cells, a union with such a
+    member, or a dictionary with such a member, which the struct of the dictionary keeps alive in a MarkedVec, for as
+    long as the reference to the VM that it was converted with lives."""
+
+    def member_dictionary_holds_sequence_of_cells(idl_type: IDLType) -> bool:
+        if isinstance(idl_type, (IDLUnionType, IDLParameterizedType)) or idl_type.nullable:
+            return False
+        member_dictionary = resolved_dictionary(idl_type, context)
+        if member_dictionary is None or member_dictionary.name in enclosing_dictionary_names | {dictionary.name}:
+            return False
+        return dictionary_holds_sequence_of_cells(
+            member_dictionary, context, enclosing_dictionary_names | {dictionary.name}
+        )
+
     return any(
-        is_sequence_of_cells(member.type, context) or union_holds_sequence_of_cells(member.type, context)
+        is_sequence_of_cells(member.type, context)
+        or union_holds_sequence_of_cells(member.type, context)
+        or member_dictionary_holds_sequence_of_cells(member.type)
         for member in dictionary.members
     )
 

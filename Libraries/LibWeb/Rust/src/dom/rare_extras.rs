@@ -1,0 +1,180 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The state of a node that Rust keeps in its node rare data: one allocation, which Rust makes as the node first keeps
+//! something in it, and which Node::RareData points at from its RareExtrasField. It holds the collections the node
+//! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), and behind one
+//! more pointer, the state that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs),
+//! the explicitly set attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover
+//! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top
+//! layers of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and
+//! the constraint validation state of submittable elements (see html/constraint_validation.rs). Most nodes have none of
+//! these, so a node spends no more than the one pointer of its rare data on them.
+//!
+//! Only Rust reads and writes the extras, and frees them as C++ destroys the rare data, which happens as the node is
+//! destroyed, never in a finalizer.
+
+use core::cell::Cell;
+use core::cell::OnceCell;
+use core::ffi::c_void;
+
+use libgc_api::Trace;
+
+use super::collection::CachedCollections;
+use super::fullscreen::PendingFullscreenEventsField;
+use super::hooks;
+use super::node_ref::NodeRef;
+use super::top_layer::TopLayerField;
+use crate::html::attr_associated::ExplicitlySetAttrElements;
+use crate::html::constraint_validation::ConstraintValidationState;
+use crate::html::dialog::DialogListsField;
+use crate::html::form_owner::FormAssociation;
+use crate::html::form_owner::FormListsField;
+use crate::html::hyperlink::HyperlinkUrlField;
+use crate::html::popover::PopoverField;
+use crate::html::popover::PopoverListsField;
+use crate::html::radio_button_group::RadioButtonGroupsField;
+use crate::stage::MainThread;
+
+/// Where Node::RareData keeps its RareExtrasField, in bytes from its start, right after the registered observer list,
+/// which Node.cpp asserts.
+pub const RARE_DATA_EXTRAS_OFFSET: usize = 24;
+
+/// A field of Node::RareData that points at the extras of its node, or is null while the node keeps nothing in them.
+#[repr(C)]
+pub struct RareExtrasField {
+    extras: Cell<*mut c_void>,
+}
+
+const _: () = assert!(size_of::<RareExtrasField>() == 8 && align_of::<RareExtrasField>() == 8);
+
+/// The extras of a node.
+#[derive(Default)]
+pub(crate) struct RareExtras {
+    /// The collections the node keeps.
+    pub(super) collections: CachedCollections,
+    /// The form owner of a form-associated element, and its flags.
+    pub(crate) form_association: FormAssociation,
+    /// The lists of a form element, or of a document.
+    pub(crate) form_lists: FormListsField,
+    /// The state that even fewer nodes keep, from the first time the node keeps some.
+    rarer: OnceCell<Box<RarerExtras>>,
+}
+
+/// The extras of a node that even fewer nodes keep than the others, which the extras hold behind one more pointer.
+#[derive(Default)]
+pub(crate) struct RarerExtras {
+    /// The url of an SVG or MathML a element.
+    pub(crate) hyperlink_url: HyperlinkUrlField,
+    /// The explicitly set attr-elements of an element.
+    pub(crate) explicitly_set_attr_elements: ExplicitlySetAttrElements,
+    /// The state of an HTML element that was shown as a popover.
+    pub(crate) popover: PopoverField,
+    /// The showing popover lists of a document.
+    pub(crate) popover_lists: PopoverListsField,
+    /// The open dialogs list and the dialog pointerdown target of a document.
+    pub(crate) dialog_lists: DialogListsField,
+    /// The top layer and the pending top layer removals of a document.
+    pub(crate) top_layer: TopLayerField,
+    /// The list of pending fullscreen events of a document.
+    pub(crate) pending_fullscreen_events: PendingFullscreenEventsField,
+    /// The custom validity error message of a submittable element, and the validity flags and the validation message
+    /// of a form-associated custom element.
+    pub(crate) constraint_validation: ConstraintValidationState,
+    /// The radio button groups of a form, document or shadow root.
+    pub(crate) radio_button_groups: RadioButtonGroupsField,
+}
+
+impl RareExtras {
+    /// The state that even fewer nodes keep, if the node keeps any.
+    #[inline(always)]
+    pub(crate) fn rarer(&self) -> Option<&RarerExtras> {
+        self.rarer.get().map(|rarer| &**rarer)
+    }
+
+    /// The state that even fewer nodes keep, which is allocated if the node keeps none yet.
+    #[inline(always)]
+    pub(crate) fn ensure_rarer(&self) -> &RarerExtras {
+        self.rarer.get_or_init(Box::default)
+    }
+}
+
+// SAFETY: Visits the collections and the lists in place, in the allocation the node owns, which nothing frees or moves
+//         but the destruction of its rare data.
+unsafe impl Trace for RareExtrasField {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        if let Some(extras) = self.get() {
+            extras.collections.trace(visitor);
+            extras.form_lists.trace(visitor);
+            if let Some(rarer) = extras.rarer() {
+                rarer.popover.trace(visitor);
+                rarer.popover_lists.trace(visitor);
+                rarer.dialog_lists.trace(visitor);
+                rarer.top_layer.trace(visitor);
+                rarer.pending_fullscreen_events.trace(visitor);
+                rarer.radio_button_groups.trace(visitor);
+            }
+        }
+    }
+}
+
+impl RareExtrasField {
+    /// The extras, if the node keeps any.
+    #[inline(always)]
+    pub(crate) fn get<'a>(&self) -> Option<&'a RareExtras> {
+        // SAFETY: The field points at extras that only this module allocates and frees, and that live as long as the
+        //         rare data.
+        unsafe { self.extras.get().cast::<RareExtras>().as_ref() }
+    }
+
+    /// The extras, which are allocated if the node keeps none yet.
+    #[inline(always)]
+    pub(crate) fn ensure<'a>(&self) -> &'a RareExtras {
+        if self.extras.get().is_null() {
+            self.allocate();
+        }
+        self.get().expect("the extras were allocated")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allocate(&self) {
+        self.extras.set(Box::into_raw(Box::new(RareExtras::default())).cast());
+    }
+}
+
+/// The extras of `node`, if it keeps any.
+#[inline(always)]
+pub(crate) fn rare_extras<'a>(node: NodeRef) -> Option<&'a RareExtras> {
+    node.rare_data().extras_field().and_then(RareExtrasField::get)
+}
+
+/// The extras of `node`, which it is given rare data and extras for if it has none yet.
+#[inline(always)]
+pub(crate) fn ensure_rare_extras<'a>(main_thread: &mut MainThread<'_>, node: NodeRef) -> &'a RareExtras {
+    if node.rare_data().is_null() {
+        hooks::ensure_rare_data(main_thread, node);
+    }
+    node.rare_data()
+        .extras_field()
+        .expect("a node has rare data once it was ensured")
+        .ensure()
+}
+
+/// Frees the extras of `field`, for Node::RareData's destructor.
+///
+/// # Safety
+///
+/// Nothing may read the extras after this.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_rare_extras_destroy(field: &RareExtrasField) {
+    let extras = field.extras.replace(core::ptr::null_mut());
+    if !extras.is_null() {
+        // SAFETY: The extras were allocated as a Box, and nothing reads them anymore.
+        drop(unsafe { Box::from_raw(extras.cast::<RareExtras>()) });
+    }
+}

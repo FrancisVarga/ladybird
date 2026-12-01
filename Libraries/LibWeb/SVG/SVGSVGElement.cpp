@@ -6,7 +6,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -27,10 +26,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGSVGElement);
-
-SVGSVGElement::SVGSVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, qualified_name)
+SVGSVGElement::SVGSVGElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -77,11 +74,6 @@ void SVGSVGElement::create_time_container_if_outermost()
         return;
     m_time_container = SMILTimeContainer::create(document());
     document().begin_smil_time_container_once_loaded(*m_time_container);
-}
-
-CSS::ElementBoxKind SVGSVGElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgSvg;
 }
 
 Optional<CSS::Length> SVGSVGElement::width_attribute_length() const

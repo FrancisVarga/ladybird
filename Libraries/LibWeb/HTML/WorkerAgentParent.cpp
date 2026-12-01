@@ -11,7 +11,6 @@
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
@@ -19,7 +18,6 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/MessagePort.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Window.h>
@@ -28,6 +26,8 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
 
@@ -322,11 +322,11 @@ void WorkerAgentParent::rtc_transform_teardown(u64 transform_id)
     m_dedicated_worker_thread_link->rtc_transform_teardown(transform_id);
 }
 
-void WorkerAgentParent::rtc_transform_encoded_audio_frame(u64 transform_id, ByteBuffer payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number)
+void WorkerAgentParent::rtc_transform_encoded_frame(u64 transform_id, WebRTC::EncodedFrame frame)
 {
     if (!m_dedicated_worker_thread_link)
         return;
-    m_dedicated_worker_thread_link->rtc_transform_encoded_audio_frame(transform_id, move(payload), ssrc, payload_type, rtp_timestamp, sequence_number);
+    m_dedicated_worker_thread_link->rtc_transform_encoded_frame(transform_id, move(frame));
 }
 
 void WorkerAgentParent::register_transform_frame_callback(u64 transform_id, TransformFrameWrittenCallback callback)
@@ -334,13 +334,13 @@ void WorkerAgentParent::register_transform_frame_callback(u64 transform_id, Tran
     m_transform_frame_callbacks.set(transform_id, move(callback));
 }
 
-void WorkerAgentParent::did_write_rtc_transform_encoded_audio_frame(WorkerAgentOwnerToken owner_token, u64 transform_id, ByteBuffer payload, u32 ssrc, u8 payload_type, u32 rtp_timestamp, u16 sequence_number)
+void WorkerAgentParent::did_write_rtc_transform_encoded_frame(WorkerAgentOwnerToken owner_token, u64 transform_id, WebRTC::EncodedFrame frame)
 {
     auto parent = worker_agent_parents().find(owner_token);
     if (parent == worker_agent_parents().end())
         return;
     if (auto it = parent->value->m_transform_frame_callbacks.find(transform_id); it != parent->value->m_transform_frame_callbacks.end())
-        it->value(move(payload), ssrc, payload_type, rtp_timestamp, sequence_number);
+        it->value(move(frame));
 }
 
 }

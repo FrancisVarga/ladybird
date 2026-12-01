@@ -23,6 +23,12 @@
 
 namespace IPC {
 
+namespace FFI {
+
+struct RustBlockingChannel;
+
+}
+
 using HandleBrokerToken = u64;
 using HandleBrokerChannel = u64;
 
@@ -44,6 +50,7 @@ public:
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) = 0;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) = 0;
     virtual void forget_channel(HandleBrokerChannel) = 0;
+    virtual void discard(HandleBrokerToken) = 0;
 };
 
 class LocalHandleBroker final : public HandleBroker {
@@ -55,9 +62,11 @@ public:
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) override;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
+    virtual void discard(HandleBrokerToken) override;
 
     ErrorOr<HandleBrokerToken> park_on_behalf_of(pid_t owner, HandleBrokerChannel, Vector<Attachment>);
     void forget_channel_of(pid_t owner, HandleBrokerChannel);
+    void discard_of(pid_t owner, HandleBrokerToken);
 
 private:
     struct ParkedAttachments {
@@ -75,18 +84,20 @@ class HandleBrokerClient final : public HandleBroker {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit HandleBrokerClient(NonnullOwnPtr<Transport>);
+    static ErrorOr<NonnullOwnPtr<HandleBrokerClient>> create(int channel_handle);
     virtual ~HandleBrokerClient() override;
 
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) override;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
+    virtual void discard(HandleBrokerToken) override;
 
 private:
+    explicit HandleBrokerClient(FFI::RustBlockingChannel*);
+
     ErrorOr<HandleBrokerResponse> exchange(HandleBrokerRequest const&);
 
-    Mutex m_mutex;
-    NonnullOwnPtr<Transport> m_transport;
+    FFI::RustBlockingChannel* m_channel { nullptr };
 };
 
 }

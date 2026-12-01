@@ -96,7 +96,6 @@ struct SpecifierResolution {
 class WEB_API Window final
     : public DOM::EventTarget
     , public GlobalEventHandlers
-    , public WindowEventHandlers
     , public WindowOrWorkerGlobalScopeMixin {
     WEB_WRAPPABLE(Window, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(Window);
@@ -210,7 +209,8 @@ public:
 
     [[nodiscard]] GC::Ref<Navigator> navigator();
     GC::Ptr<Navigator> navigator_if_created() const { return m_navigator; }
-    [[nodiscard]] GC::Ref<CloseWatcherManager> close_watcher_manager();
+    // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
+    DOM::RustFFI::CloseWatcherManagerField& close_watcher_manager() { return m_close_watcher_manager; }
     [[nodiscard]] GC::Ref<CookieStore::CookieStore> cookie_store();
     [[nodiscard]] GC::Ref<Speech::SpeechSynthesis> speech_synthesis();
 
@@ -325,9 +325,6 @@ private:
     // ^HTML::GlobalEventHandlers
     virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
 
-    // ^HTML::WindowEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> window_event_handlers_to_event_target() override { return *this; }
-
     void invoke_idle_callbacks();
     void invoke_idle_callback_timeout(u32 handle);
 
@@ -357,7 +354,7 @@ private:
     GC::Ptr<CSS::Screen> m_screen;
     GC::Ptr<Navigator> m_navigator;
     GC::Ptr<Location> m_location;
-    GC::Ptr<CloseWatcherManager> m_close_watcher_manager;
+    DOM::RustFFI::CloseWatcherManagerField m_close_watcher_manager {};
     GC::Ptr<CookieStore::CookieStore> m_cookie_store;
     GC::Ptr<Speech::SpeechSynthesis> m_speech_synthesis;
 

@@ -4,15 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use libcompositing_rust::animation_timing::time_value::{max, min};
 use libcompositing_rust::display_list::replay::{ScrollbarShownByFrame, thumb_rect_kept_inside_track};
 use libcompositing_rust::scrolling::overlay_fade::OverlayFade;
 use libcompositing_rust::scrolling::{
-    AccumulatedVisualContextTree, AsyncScrollNodeStableID, AsyncScrollTree, AsyncScrollbar, ClipBehavior,
-    CompositorContextId, OverlayScrollbarVisibility, ScrollStateSnapshot, ScrollbarDraggedByCompositor,
-    SpatialNodeIndex,
+    AsyncScrollNodeStableID, AsyncScrollTree, AsyncScrollbar, ClipBehavior, CompositorContextId,
+    OverlayScrollbarVisibility, ScrollStateSnapshot, ScrollbarDraggedByCompositor, SpatialNodeIndex,
 };
 use libcompositing_rust::time::{Duration, MonotonicTime};
+use libcompositing_rust::visual_context::VisualContextTree;
 use libgfx_rust::{FloatPoint, FloatRect, IntRect, Orientation};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct ScrollbarController {
@@ -41,7 +43,7 @@ pub struct ScrollOffset {
     pub scroll_offset: FloatPoint,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Visibility {
     fade: OverlayFade,
     // The scroll offset of the scroller as of the last update, which a scroll changes.
@@ -52,19 +54,6 @@ struct Visibility {
     expansion: OverlayFade,
     // Whether the main thread was last told that the scrollbar has faded out.
     reported_hidden: bool,
-}
-
-impl Clone for Visibility {
-    fn clone(&self) -> Self {
-        Self {
-            fade: self.fade,
-            scroll_offset: self.scroll_offset,
-            is_held_shown: self.is_held_shown,
-            fade_out_time: self.fade_out_time,
-            expansion: self.expansion,
-            reported_hidden: self.reported_hidden,
-        }
-    }
 }
 
 fn orientation_for_scrollbar(scrollbar: &AsyncScrollbar) -> Orientation {
@@ -114,7 +103,7 @@ fn find_scrollbar_index(scrollbars: &[AsyncScrollbar], identity: &ScrollbarIdent
 // The rects of a scrollbar are in the space of the context it is painted in.
 fn position_in_space_of_scrollbar(
     scrollbar: &AsyncScrollbar,
-    visual_context_tree: &AccumulatedVisualContextTree,
+    visual_context_tree: &Arc<VisualContextTree>,
     scroll_state_snapshot: &ScrollStateSnapshot,
     position: FloatPoint,
     clip_behavior: ClipBehavior,
@@ -122,7 +111,7 @@ fn position_in_space_of_scrollbar(
     if !visual_context_tree.context_is_valid(scrollbar.context) {
         return None;
     }
-    visual_context_tree.transform_point_for_hit_test(scrollbar.context, position, scroll_state_snapshot, clip_behavior)
+    scroll_state_snapshot.transform_point_for_hit_test(visual_context_tree, scrollbar.context, position, clip_behavior)
 }
 
 fn scrollbar_scroll_size(scrollbar: &AsyncScrollbar, expanded: bool) -> f64 {
@@ -145,26 +134,6 @@ fn translated_thumb_rect(scrollbar: &AsyncScrollbar, scroll_offset: FloatPoint, 
         (scroll_offset.primary_offset_for_orientation(orientation) as f64 * scrollbar_scroll_size(scrollbar, expanded))
             as i32,
     );
-    thumb_rect
-}
-
-fn translated_thumb_rect_with_snapshot(
-    scrollbar: &AsyncScrollbar,
-    scroll_state_snapshot: &ScrollStateSnapshot,
-    expanded: bool,
-) -> IntRect {
-    let mut thumb_rect = if expanded {
-        scrollbar.expanded_thumb_rect
-    } else {
-        scrollbar.thumb_rect
-    };
-    let scroll_size = scrollbar_scroll_size(scrollbar, expanded);
-    let device_offset = scroll_state_snapshot.device_offset_for_index(scrollbar.scroll_node_index);
-    if scrollbar.vertical {
-        thumb_rect.y += ((-device_offset.y) as f64 * scroll_size) as i32;
-    } else {
-        thumb_rect.x += ((-device_offset.x) as f64 * scroll_size) as i32;
-    }
     thumb_rect
 }
 
@@ -270,7 +239,7 @@ impl ScrollbarController {
     pub fn hit_test_scrollbar(
         &self,
         async_scroll_tree: &AsyncScrollTree,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<usize> {
@@ -322,7 +291,7 @@ impl ScrollbarController {
     pub fn begin_drag(
         &mut self,
         async_scroll_tree: &AsyncScrollTree,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<Drag> {
@@ -390,7 +359,7 @@ impl ScrollbarController {
     // position is mapped anew for every event without regard to clips. A position that cannot be mapped moves nothing.
     fn primary_position_of_captured_drag(
         &mut self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> f32 {
@@ -413,7 +382,7 @@ impl ScrollbarController {
 
     pub fn captured_drag(
         &mut self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<Drag> {
@@ -430,7 +399,7 @@ impl ScrollbarController {
 
     pub fn release_captured_drag(
         &mut self,
-        visual_context_tree: &AccumulatedVisualContextTree,
+        visual_context_tree: &Arc<VisualContextTree>,
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<Drag> {
@@ -483,11 +452,8 @@ impl ScrollbarController {
         if min_thumb_position.is_nan() || max_thumb_position.is_nan() || max_thumb_position < min_thumb_position {
             return None;
         }
-        let target_thumb_position = clamp(
-            drag.primary_position - drag.thumb_grab_position,
-            min_thumb_position,
-            max_thumb_position,
-        );
+        let target_thumb_position =
+            (drag.primary_position - drag.thumb_grab_position).clamp(min_thumb_position, max_thumb_position);
         let mut target_scroll_offset = (target_thumb_position - zero_offset_thumb_position) / scroll_size as f32;
         // A thumb at either end of its track scrolls exactly to that end, whatever rounding the division above suffers.
         if target_thumb_position == min_thumb_position {
@@ -564,15 +530,10 @@ impl ScrollbarController {
 
     // When the next scrollbar starts to fade out.
     pub fn next_fade_out_time(&self) -> Option<MonotonicTime> {
-        let mut next_fade_out_time = None;
-        for visibility in &self.visibilities {
-            if let Some(time) = visibility.fade_out_time
-                && next_fade_out_time.is_none_or(|next| time < next)
-            {
-                next_fade_out_time = Some(time);
-            }
-        }
-        next_fade_out_time
+        self.visibilities
+            .iter()
+            .filter_map(|visibility| visibility.fade_out_time)
+            .min()
     }
 
     // The scrollbars that faded out or were shown again since the last call. The main thread hit tests the scrollbars
@@ -600,15 +561,11 @@ impl ScrollbarController {
     }
 
     pub fn fades_need_frame(&self, now: MonotonicTime) -> bool {
-        for visibility in &self.visibilities {
-            if visibility.fade.is_fading()
+        self.visibilities.iter().any(|visibility| {
+            visibility.fade.is_fading()
                 || visibility.expansion.is_fading()
                 || visibility.fade_out_time.is_some_and(|time| time <= now)
-            {
-                return true;
-            }
-        }
-        false
+        })
     }
 
     // Advances the fades to a frame, and answers whether any scrollbar changed. The frame finds what changed in the
@@ -647,13 +604,18 @@ impl ScrollbarController {
         let mut scrollbars_of_frame = Vec::with_capacity(self.scrollbars.len());
         for (i, scrollbar) in self.scrollbars.iter().enumerate() {
             let progress = self.expansion(i);
+            let device_offset = scroll_state_snapshot.device_offset_for_index(scrollbar.scroll_node_index);
+            let scroll_offset = FloatPoint {
+                x: -device_offset.x,
+                y: -device_offset.y,
+            };
             let mut thin_thumb_rect = thumb_rect_kept_inside_track(
-                translated_thumb_rect_with_snapshot(scrollbar, scroll_state_snapshot, false),
+                translated_thumb_rect(scrollbar, scroll_offset, false),
                 scrollbar.track_rect,
                 scrollbar.vertical,
             );
             let mut expanded_thumb_rect = thumb_rect_kept_inside_track(
-                translated_thumb_rect_with_snapshot(scrollbar, scroll_state_snapshot, true),
+                translated_thumb_rect(scrollbar, scroll_offset, true),
                 scrollbar.expanded_gutter_rect,
                 scrollbar.vertical,
             );
@@ -697,23 +659,6 @@ impl ScrollbarController {
         self.visibilities
             .get(scrollbar_index)
             .map_or(0.0, |visibility| visibility.expansion.opacity())
-    }
-}
-
-fn min(a: f32, b: f32) -> f32 {
-    if b < a { b } else { a }
-}
-fn max(a: f32, b: f32) -> f32 {
-    if a < b { b } else { a }
-}
-fn clamp(value: f32, min: f32, max: f32) -> f32 {
-    assert!(max >= min);
-    if value > max {
-        max
-    } else if value < min {
-        min
-    } else {
-        value
     }
 }
 

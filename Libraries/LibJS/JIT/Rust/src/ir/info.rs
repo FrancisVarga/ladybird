@@ -11,6 +11,7 @@
 
 use super::BranchCondition;
 use super::ElementsKind;
+use super::Float64Function;
 use super::Locations;
 use super::Op;
 use crate::code::ExitKind;
@@ -243,6 +244,12 @@ impl OpInfo {
 
 impl Op<'_> {
     /// What the compiler knows about the op.
+    ///
+    /// OPTIMIZATION: Marked `#[inline(always)]` so each narrow accessor (`properties`, `exit_kind`,
+    /// `refined_input`, `is_control`, `never_empty`) lets LLVM discard unused fields (especially the
+    /// large `Inputs` enum, which only the IR verifier reads) and lower each query to a compact
+    /// lookup table or small branch.
+    #[inline(always)]
     pub fn info(&self) -> OpInfo {
         use Inputs as I;
         use NodeProperties as P;
@@ -351,6 +358,7 @@ impl Op<'_> {
             Op::CheckArray => OpInfo::check(ExitKind::BadType, I::TAGGED),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
+            Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
             Op::LoadTypedArrayLength | Op::LoadTypedArrayDataOffset => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
@@ -516,11 +524,20 @@ impl Op<'_> {
                 OpInfo::pure(I::FLOAT64_2)
             }
             Op::CallFloat64Function { function } => {
-                let inputs = match function.argument_count() {
-                    1 => I::FLOAT64,
-                    _ => I::FLOAT64_2,
+                let inputs = match function {
+                    Float64Function::Random => I::POINTER,
+                    Float64Function::Pow => I::FLOAT64_2,
+                    _ => I::FLOAT64,
                 };
-                OpInfo::pure(inputs).with_properties(P::CALL)
+                let properties = match function {
+                    Float64Function::Random => P {
+                        reads: Locations::RANDOM_GENERATOR,
+                        writes: Locations::RANDOM_GENERATOR,
+                        ..P::CALL
+                    },
+                    _ => P::CALL,
+                };
+                OpInfo::pure(inputs).with_properties(properties)
             }
             Op::CheckFloat64Int32 => OpInfo::pure(I::FLOAT64).exiting(ExitKind::NotInt32),
             Op::Uint32ToFloat64 => OpInfo::pure(I::INT32),
@@ -619,6 +636,7 @@ impl Op<'_> {
 
     /// Whether the node may exit to the interpreter before its side effects,
     /// resuming at the current bytecode: whether it has an exit kind.
+    #[inline]
     pub fn can_eager_exit(&self) -> bool {
         self.exit_kind().is_some()
     }
@@ -631,6 +649,10 @@ impl Op<'_> {
 
     pub fn is_control(&self) -> bool {
         self.info().is_control
+    }
+
+    pub fn never_empty(&self) -> bool {
+        self.info().never_empty
     }
 }
 

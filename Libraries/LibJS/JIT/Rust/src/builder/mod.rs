@@ -1335,7 +1335,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: Only checks that always exit see constants that hold no cell.
                 let pattern = self.runtime.shifted_is_cell_pattern;
                 if bits & pattern == pattern {
-                    self.embed(CellId(address));
+                    self.embed(CellId::from_address(address));
                 }
                 self.typed_constant(address, Repr::Pointer)
             }
@@ -1900,10 +1900,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 }
             }
             Instruction::GetById { dst, base, cache, .. } => {
+                if self.try_build_primitive_method(dst, base, cache)? {
+                    return Ok(Some(Flow::Continue));
+                }
                 if self.try_build_cached_getter(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
                 if let Some(flow) = self.try_inline_getter(dst, base, cache)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_inline_polymorphic_getter(instruction, dst, base, cache)? {
                     return Ok(Some(flow));
                 }
                 if self.try_build_native_getter(dst, base, cache)? {

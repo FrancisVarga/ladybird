@@ -99,14 +99,6 @@ Optional<Web::Permissions::PermissionSnapshot> PageHost::page_did_request_permis
     return response->take_snapshot();
 }
 
-bool PageHost::page_did_is_known_hsts_host(String const& domain)
-{
-    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidIsKnownHstsHost>(domain);
-    if (!response)
-        return true;
-    return response->result();
-}
-
 // NB: The sync requests below fail once the worker is terminated or loses its connection, and the empty answers they
 //     fall back to grant nothing.
 HTTP::Cookie::VersionedCookie PageHost::page_did_request_cookie(Optional<Web::HTML::EnvironmentId> const&, URL::URL const& url, HTTP::Cookie::Source source)
@@ -146,6 +138,14 @@ void PageHost::page_did_close_shared_worker()
 void PageHost::request_file(Web::FileRequest request)
 {
     m_client.request_file(move(request));
+}
+
+Web::FileSystem::Response PageHost::page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileSystem::Request const& request)
+{
+    auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRequestFileSystemOperation>(environment.id, request);
+    if (!response)
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    return response->take_response();
 }
 
 URL::BlobURLEntry::Token PageHost::page_did_add_blob_url_entry(Web::HTML::EnvironmentSettingsObject const& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)

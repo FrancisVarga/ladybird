@@ -28,6 +28,7 @@
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
@@ -49,6 +50,7 @@
 #    include <LibWebView/NotificationBackendFreedesktop.h>
 #endif
 #include <LibWebView/NoOpNotificationBackend.h>
+#include <LibWebView/SystemDescription.h>
 #include <LibWebView/Translator.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
@@ -126,6 +128,7 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QStandardPaths>
+#include <QStringDecoder>
 #include <QTimer>
 
 #if defined(AK_OS_MACOS)
@@ -557,8 +560,21 @@ public:
         m_inspect_menu = create_application_menu(*m_application_widget, application.inspect_menu());
         m_debug_menu = create_application_menu(*m_application_widget, application.debug_menu());
 
-        m_help_menu = new QMenu("Help", m_application_widget);
-        m_help_menu->addAction(create_application_action(*m_application_widget, application.report_website_issue_action(), IncludeActionIcon::No));
+        m_help_menu = new QMenu("&Help", m_application_widget);
+        // The ways to send feedback are those of the toolbar's feedback panel.
+        auto* send_feedback_menu = m_help_menu->addMenu("Send Feedback");
+        send_feedback_menu->addAction(create_application_action(*m_application_widget, application.report_website_issue_action(), IncludeActionIcon::No));
+        auto* report_bug_action = make_action("Report a Bug…");
+        QObject::connect(report_bug_action, &QAction::triggered, this, [] {
+            open_feedback_page(Application::the().new_bug_report_url());
+        });
+        send_feedback_menu->addAction(report_bug_action);
+        m_review_crash_reports_action = make_action({});
+        QObject::connect(m_review_crash_reports_action, &QAction::triggered, this, [] {
+            open_feedback_page(URL::URL::about("crashes"sv));
+        });
+        send_feedback_menu->addAction(m_review_crash_reports_action);
+        update_review_crash_reports_action();
         m_help_menu->addSeparator();
         m_help_menu->addAction(create_application_action(*m_application_widget, application.open_about_page_action(), IncludeActionIcon::No));
 
@@ -636,6 +652,29 @@ public:
             repopulate_application_menu(*m_bookmarks_menu, Application::bookmarks().menu());
     }
 
+    // A page of the Send Feedback menu opens next to the current tab, or in a new window while there is none.
+    static void open_feedback_page(URL::URL const& url)
+    {
+        auto& application = Application::the();
+        if (auto* window = application.active_window_if_any()) {
+            window->new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+            window->bring_to_front();
+        } else {
+            application.new_window({ url }, application.configuration_for_new_window());
+        }
+    }
+
+    // Like the feedback panel, the menu offers the crash reports only while some are waiting.
+    void update_review_crash_reports_action()
+    {
+        // NB: The reports can change before the menus exist, which then start out with the count.
+        if (!m_review_crash_reports_action)
+            return;
+        auto count = WebView::CrashReportOutbox::the().waiting_report_count();
+        m_review_crash_reports_action->setText(QString("Crash Reports (%1 to Review)").arg(count));
+        m_review_crash_reports_action->setVisible(count > 0);
+    }
+
 private:
     friend Application;
 
@@ -655,6 +694,7 @@ private:
     QMenu* m_inspect_menu { nullptr };
     QMenu* m_debug_menu { nullptr };
     QMenu* m_help_menu { nullptr };
+    QAction* m_review_crash_reports_action { nullptr };
 
     QAction* m_new_tab_action { nullptr };
     QAction* m_new_window_action { nullptr };
@@ -723,6 +763,7 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     application->m_command_line = MUST(String::join(' ', arguments.strings));
     if (auto executable = Core::System::current_executable_path(); !executable.is_error()) {
         application->m_restart_command.executable = executable.release_value();
+        // FIXME: Should we omit --new-window --private and its URLs so restarting doesn't reopen private windows?
         for (auto argument : arguments.strings.slice(1))
             application->m_restart_command.arguments.append(argument);
     }
@@ -768,7 +809,7 @@ struct HubBootstrap : public AtomicRefCounted<HubBootstrap> {
 
 ErrorOr<ByteString> Application::hub_executable_path()
 {
-    for (auto const& path : TRY(WebView::get_paths_for_helper_process("Hub"sv))) {
+    for (auto const& path : TRY(WebView::get_paths_for_helper_process("ladybird-hub"sv))) {
         if (!Core::System::access(path, X_OK).is_error())
             return path;
     }
@@ -866,6 +907,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     //     hands it to the browser already running for the profile, if there is one.
     hub_arguments.extend(take_urls_from_launch_apple_events());
 #    endif
+    // FIXME: Pass the Hub's options before any "--" in the browser arguments so the Hub doesn't treat them as URLs.
     hub_arguments.append(ByteString::formatted("--ui-info={}", encode_hex(ui_info_buffer.data().span())));
     hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
 
@@ -898,7 +940,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
         [[maybe_unused]] auto time_before_round = UnixDateTime::now();
 
         Core::ProcessSpawnOptions spawn_options {
-            .name = "Hub"sv,
+            .name = "ladybird-hub"sv,
             .executable = hub_path,
             .arguments = round_arguments,
         };
@@ -978,6 +1020,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
     m_browser_options.urls = move(state.urls);
     m_browser_options.raw_urls = move(state.raw_urls);
+    m_browser_options.new_window = state.new_window;
     m_browser_options.devtools_port = state.devtools_port;
     if (state.devtools_enabled)
         m_devtools_port = state.devtools_port;
@@ -1053,6 +1096,9 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_appearance_changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::reduced_motion_changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::contrast_changed, send_ui_info);
+    // Pages take the font of system-ui from the application font, which can arrive from the desktop's settings portal
+    // after startup.
+    QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_font_changed, send_ui_info);
     // The Hub may have started with what we told it before a change that came in the meantime.
     send_ui_info();
     s_browser_has_started = true;
@@ -1365,6 +1411,12 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     qputenv("NO_AT_BRIDGE", "1");
 #endif
     m_application = make<LadybirdQApplication>(arguments);
+    // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
+    //     it by this name.
+    QCoreApplication::setApplicationName(QStringLiteral("Ladybird"));
+    auto qt_version = WebView::version_number_from(StringView { qVersion(), strlen(qVersion()) });
+    auto ui_toolkit = qt_version.is_empty() ? "Qt"_string : MUST(String::formatted("Qt {}", qt_version));
+    WebView::set_ui_toolkit_for_reports(move(ui_toolkit), ak_string_from_qstring(QGuiApplication::platformName()));
 #if defined(AK_OS_MACOS)
     // NB: Qt owns its converters, and deletes them along with the QApplication.
     new PNGMimeConverter;
@@ -1448,7 +1500,7 @@ bool Application::platform_scrollbars_always_shown() const
 #if defined(AK_OS_MACOS)
     return scrollbars_always_shown();
 #else
-    return true;
+    return false;
 #endif
 }
 
@@ -1760,7 +1812,7 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
 }
 
 // After Ladybird quit unexpectedly, a card over the top of the page offers to restore the tabs that were open.
-void Application::offer_to_restore_unexpectedly_closed_tabs(BrowserWindow& window)
+void Application::offer_to_restore_unexpectedly_closed_tabs()
 {
     auto& store = session_store(WebView::IsPrivate::No);
     if (store.consecutive_unclean_exits() == 0)
@@ -1774,7 +1826,18 @@ void Application::offer_to_restore_unexpectedly_closed_tabs(BrowserWindow& windo
         unit_ids.append(unit.id);
         tab_count += unit.tab_count;
     }
-    if (unit_ids.is_empty() || !window.current_tab())
+    if (unit_ids.is_empty())
+        return;
+
+    // NB: The recovery card belongs to the regular session, if we only have a private window create a regular window
+    //     to show it in.
+    auto* regular_window = non_private_window_if_any();
+
+    auto& window = regular_window
+        ? *regular_window
+        : new_window({ settings().new_tab_page_url() }, configuration_for_new_window());
+
+    if (!window.current_tab())
         return;
 
     auto restore_tabs = [window = QPointer<BrowserWindow>(&window), unit_ids = AK::move(unit_ids)] {
@@ -2042,6 +2105,8 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 void Application::crash_reports_changed()
 {
     update_feedback_buttons();
+    if (m_application)
+        static_cast<LadybirdQApplication&>(*m_application).update_review_crash_reports_action();
 }
 
 void Application::update_feedback_buttons()
@@ -2795,17 +2860,51 @@ void Application::set_clipboard_text(String text, ClipboardType type)
 
 Web::Clipboard::SystemClipboardItem Application::clipboard_item() const
 {
-    Vector<Web::Clipboard::SystemClipboardRepresentation> representations;
-    auto const* clipboard = QGuiApplication::clipboard();
-
-    auto const* mime_data = clipboard->mimeData();
+    auto const* mime_data = QGuiApplication::clipboard()->mimeData();
     if (!mime_data)
         return {};
+    return clipboard_item_from_mime_data(*mime_data);
+}
 
-    if (mime_data->hasUrls()) {
+// QStringDecoder holds on to a character its input ends partway through, as if more input were to come, rather than
+// taking it as an error, and it has no call that finishes the input. So this reads whether a character was left over.
+class FinishingStringDecoder final : public QStringDecoder {
+public:
+    using QStringDecoder::QStringDecoder;
+
+    bool ends_partway_through_a_character() const { return state.remainingChars != 0; }
+};
+
+static bool is_utf8_plain_text(Web::MimeSniff::MimeType const& mime_type)
+{
+    auto charset = mime_type.parameters().get("charset"sv);
+    return !charset.has_value() || charset->equals_ignoring_ascii_case("utf-8"sv);
+}
+
+// The page reads plain text as UTF-8, so text in another charset is decoded from that charset first. Text in a charset
+// Qt doesn't know reads as empty, so that another type the text is offered under is read instead.
+static ByteString plain_text_as_utf8(QByteArray const& data, Web::MimeSniff::MimeType const& mime_type)
+{
+    if (is_utf8_plain_text(mime_type))
+        return ak_byte_string_from_qbytearray(data);
+
+    FinishingStringDecoder decoder(mime_type.parameters().get("charset"sv)->to_byte_string().characters());
+    if (!decoder.isValid())
+        return {};
+    QString text = decoder.decode(data);
+    if (decoder.hasError() || decoder.ends_partway_through_a_character())
+        return {};
+    return ak_byte_string_from_qstring(text);
+}
+
+Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData const& mime_data)
+{
+    Vector<Web::Clipboard::SystemClipboardRepresentation> representations;
+
+    if (mime_data.hasUrls()) {
         QMimeDatabase mime_database;
 
-        for (auto const& url : mime_data->urls()) {
+        for (auto const& url : mime_data.urls()) {
             if (!url.isLocalFile())
                 continue;
 
@@ -2821,17 +2920,44 @@ Web::Clipboard::SystemClipboardItem Application::clipboard_item() const
     }
 
     if (representations.is_empty()) {
-        for (auto const& format : mime_data->formats()) {
+        bool read_plain_text = false;
+
+        for (auto const& format : mime_data.formats()) {
             auto mime_type = ak_string_from_qstring(format);
             if (mime_type == "text/uri-list"sv)
                 continue;
 
             // Qt can expose X11 selection targets such as SAVE_TARGETS alongside MIME types. These are clipboard
             // protocol requests, not pasteable data, and reading them can block until Qt's Wayland pipe times out.
-            if (!Web::MimeSniff::MimeType::parse(mime_type).has_value())
+            auto parsed_mime_type = Web::MimeSniff::MimeType::parse(mime_type);
+            if (!parsed_mime_type.has_value())
                 continue;
 
-            auto data = ak_byte_string_from_qbytearray(mime_data->data(format));
+            // An app can offer its text under several types and answer only some of them, as with a password manager
+            // that offers text/plain;charset=utf-8 but answers only UTF8_STRING on X11. So the plain-text types are
+            // read in the order they're offered, and the first text one answers goes over as the one text/plain
+            // representation, rather than one for each type, where a type the app doesn't answer reads as empty text.
+            if (parsed_mime_type->essence() == "text/plain"sv) {
+                if (!exchange(read_plain_text, true)) {
+                    // The UTF-8 types are read first, so that text goes over as it's offered wherever it can.
+                    ByteString text;
+                    for (auto utf8 : { true, false }) {
+                        for (auto const& text_format : mime_data.formats()) {
+                            if (!text.is_empty())
+                                break;
+                            auto text_mime_type = Web::MimeSniff::MimeType::parse(ak_string_from_qstring(text_format));
+                            if (!text_mime_type.has_value() || text_mime_type->essence() != "text/plain"sv)
+                                continue;
+                            if (is_utf8_plain_text(*text_mime_type) == utf8)
+                                text = plain_text_as_utf8(mime_data.data(text_format), *text_mime_type);
+                        }
+                    }
+                    representations.empend("text/plain"_string, move(text));
+                }
+                continue;
+            }
+
+            auto data = ak_byte_string_from_qbytearray(mime_data.data(format));
             representations.empend(move(mime_type), move(data));
         }
     }

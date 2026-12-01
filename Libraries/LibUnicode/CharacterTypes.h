@@ -19,7 +19,6 @@ namespace Unicode {
 Optional<GeneralCategory> general_category_from_string(StringView);
 bool code_point_has_general_category(u32 code_point, GeneralCategory general_category, CaseSensitivity case_sensitivity = CaseSensitivity::CaseSensitive);
 
-bool code_point_is_printable(u32 code_point);
 bool code_point_has_control_general_category(u32 code_point);
 bool code_point_has_letter_general_category(u32 code_point);
 bool code_point_has_mark_general_category(u32 code_point);
@@ -28,6 +27,7 @@ bool code_point_has_punctuation_general_category(u32 code_point);
 bool code_point_has_separator_general_category(u32 code_point);
 bool code_point_has_space_separator_general_category(u32 code_point);
 bool code_point_has_symbol_general_category(u32 code_point);
+bool code_point_extends_grapheme_cluster(u32 code_point);
 
 Optional<Property> property_from_string(StringView);
 bool code_point_has_property(u32 code_point, Property property, CaseSensitivity case_sensitivity = CaseSensitivity::CaseSensitive);
@@ -103,6 +103,9 @@ enum class LineBreakClass {
 };
 
 LineBreakClass line_break_class(u32 code_point);
+
+// Returns the UTF-16 offset of the first forced line break, or the length if there is none.
+size_t find_forced_line_break(Utf16View const&, bool preserve_line_feeds);
 
 enum class JoiningType {
     NonJoining,   // U

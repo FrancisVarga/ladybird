@@ -33,20 +33,22 @@ GC::Ref<HTMLFormControlsCollection> HTMLFormControlsCollection::create(DOM::Pare
 }
 
 HTMLFormControlsCollection::HTMLFormControlsCollection(DOM::ParentNode& root, Scope scope, HTMLFormElement& form, Filter filter)
-    : DOM::HTMLCollection(root, scope, filter, AttributeInvalidationType::FormControls, nullptr, Kind::FormControls)
+    : DOM::HTMLCollection(root, scope, filter, AttributeInvalidationType::FormControls, Kind::FormControls)
     , m_form(form)
 {
+    keep_elements_in_own_order();
 }
 
 HTMLFormControlsCollection::~HTMLFormControlsCollection() = default;
 
-void HTMLFormControlsCollection::collect_elements_into(GC::RootVector<GC::Ref<DOM::Element>>& elements) const
+void HTMLFormControlsCollection::collect_elements_into(GC::RootVector<GC::Ref<DOM::Node>>& elements) const
 {
     // OPTIMIZATION: A form keeps its associated elements in tree order, so the collection is filtered from those
     //               rather than from a walk of the whole tree the form is in.
-    for (auto const& element : m_form->associated_elements_in_tree_order({})) {
-        if (element_matches_filter(*element))
-            elements.append(*element);
+    for (auto const& node : form_associated_elements_in_tree_order(*m_form)) {
+        auto& element = as<DOM::Element>(*node);
+        if (element_matches_filter(element))
+            elements.append(element);
     }
 }
 

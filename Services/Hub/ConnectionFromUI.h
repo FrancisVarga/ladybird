@@ -101,6 +101,7 @@ private:
     virtual Messages::HubServer::ViewPageDescriptionResponse view_page_description(u64 view_id) override;
     virtual void view_set_site_permission(u64 view_id, URL::Origin origin, Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) override;
     virtual void view_did_show_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
+    virtual void view_did_choose_permission_prompt_device(u64 view_id, WebView::PermissionPromptRequest request, ByteString device_id) override;
     virtual void view_load_navigation(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation) override;
     virtual void view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) override;
     virtual void view_open_navigation_in_new_window(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) override;
@@ -145,6 +146,7 @@ private:
     virtual void spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) override;
     virtual void spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) override;
     virtual void spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) override;
+    virtual void spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement) override;
     virtual void external_url_handler_resolved(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird) override;
     virtual void external_url_launched(u64 request_id, bool launched) override;
     virtual void cancel_download(u64 id) override;
@@ -160,6 +162,8 @@ private:
     virtual void update_settings(u64 change_id, ByteString changes_json) override;
     virtual void view_answer(u64 view_id, u64 answer_id, bool answer) override;
     virtual void view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) override;
+    virtual void view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) override;
+    virtual void view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) override;
     virtual void destroy_view(u64 view_id) override;
     virtual void view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) override;
     virtual void view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) override;
@@ -172,7 +176,7 @@ private:
     virtual void view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) override;
     virtual void view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) override;
     virtual void view_load_html(u64 view_id, ByteString html) override;
-    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches) override;
+    virtual void view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) override;
     virtual void view_set_window_position(u64 view_id, Gfx::IntPoint position) override;
     virtual void view_set_window_size(u64 view_id, Gfx::IntSize size) override;
     virtual void view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) override;

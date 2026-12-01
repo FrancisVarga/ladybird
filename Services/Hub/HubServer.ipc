@@ -21,6 +21,7 @@
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/SpellingError.h>
+#include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebView/DefaultBrowser.h>
@@ -174,6 +175,7 @@ endpoint HubServer
 
     view_set_site_permission(u64 view_id, URL::Origin origin, Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) =|
     view_did_show_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) =|
+    view_did_choose_permission_prompt_device(u64 view_id, WebView::PermissionPromptRequest request, ByteString device_id) =|
     view_load_navigation(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation) =|
     view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab) =|
     view_open_navigation_in_new_window(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private) =|
@@ -229,6 +231,7 @@ endpoint HubServer
     spell_checker_checked(u64 request_id, Vector<Web::SpellingError> errors) =|
     spell_checker_guessed(u64 request_id, Vector<Utf16String> guesses) =|
     spell_checker_suggested(u64 request_id, Optional<Web::WritingSuggestion> suggestion) =|
+    spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement) =|
     external_url_handler_resolved(u64 request_id, Optional<u64> handler_id, String application_name, bool is_ladybird) =|
     external_url_launched(u64 request_id, bool launched) =|
     cancel_download(u64 id) =|
@@ -244,6 +247,8 @@ endpoint HubServer
     update_settings(u64 change_id, ByteString changes_json) =|
     view_answer(u64 view_id, u64 answer_id, bool answer) =|
     view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) =|
+    view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) =|
+    view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) =|
     destroy_view(u64 view_id) =|
     view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) =|
     view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) =|
@@ -256,7 +261,7 @@ endpoint HubServer
     view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) =|
     view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
     view_load_html(u64 view_id, ByteString html) =|
-    view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches) =|
+    view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     view_set_window_position(u64 view_id, Gfx::IntPoint position) =|
     view_set_window_size(u64 view_id, Gfx::IntSize size) =|
     view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) =|

@@ -302,10 +302,18 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
             return result_or_error.release_error();
         }
         auto result = result_or_error.release_value();
-        // NB: A socket that is missing, or that nothing listens on, does not tell whether the process in the PID file
+        // NB: A dropped handover connection does not tell us whether the process in the PID file
         //     is gone. That process has to be gone before its files are taken to be left over, unless we know that it
         //     is some other process that got the PID of a browser that is gone.
 #    if !defined(AK_OS_WINDOWS)
+        bool can_wait_for_recorded_pid = true;
+#        if defined(AK_OS_LINUX)
+        // NB: A crash can leave Ladybird.pid behind. If the next Hub gets that PID and finds no handover listener,
+        //     waiting for the recorded process to exit would make the Hub wait for itself.
+        can_wait_for_recorded_pid = *pid != Core::System::getpid();
+#        endif
+        if (result.handover == Handover::NoServer && can_wait_for_recorded_pid)
+            result.handover = Handover::BrowserIsGone;
         if (result.handover == Handover::BrowserIsGone && !result.browser_pid.has_value() && process_may_be_a_browser(*pid))
             result.browser_pid = *pid;
 #    endif
@@ -318,7 +326,7 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
         //     that is in the PID file without a server may be that browser, and it gets a moment to end. One that is
         //     still there after that has the profile and cannot be reached, like an unresponsive browser. A process
         //     that started after the file was written is some other process that got the PID of a browser that is gone.
-        if (result.handover == Handover::BrowserIsGone && !result.browser_pid.has_value() && process_may_have_written_file(*pid, pid_path)) {
+        if (result.handover == Handover::NoServer && process_may_have_written_file(*pid, pid_path)) {
             auto deadline = MonotonicTime::now() + browser_exit_timeout;
             while (read_pid_file(pid_path) == pid && !process_is_gone(*pid) && MonotonicTime::now() < deadline)
                 usleep(10'000);
@@ -393,7 +401,8 @@ static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteSt
     bool done = false;
     switch (new_window) {
     case NewWindow::Yes:
-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls);
+    case NewWindow::Private:
+        done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls, new_window == NewWindow::Private ? IsPrivate::Yes : IsPrivate::No);
         break;
     case NewWindow::No:
         done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls);
@@ -416,7 +425,7 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(pid_t 
     auto process_name = ByteString::formatted("Ladybird-{}", profile_identity);
     auto server_port = Core::MachPort::look_up_from_bootstrap_server(mach_server_name_for_process(process_name, pid));
     if (server_port.is_error())
-        return HandoverResult { Handover::BrowserIsGone };
+        return HandoverResult { Handover::NoServer };
 
     auto transport_ports = IPC::bootstrap_transport_from_server_port(server_port.value(), min(handover_timeout, AK::Duration::from_seconds(5)));
     if (transport_ports.is_error())
@@ -433,7 +442,7 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteSt
         // Nothing listens on a socket that a browser left behind. A browser makes its socket before its PID file and
         // removes it after, so a PID file without a socket is left behind as well.
         if (socket.error().is_errno() && (socket.error().code() == ECONNREFUSED || socket.error().code() == ENOENT))
-            return HandoverResult { Handover::BrowserIsGone };
+            return HandoverResult { Handover::NoServer };
         return socket.release_error();
     }
 
@@ -495,9 +504,9 @@ void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
             this->on_new_tab(raw_urls);
     };
 
-    client->on_new_window = [this](auto raw_urls) {
+    client->on_new_window = [this](auto raw_urls, IsPrivate is_private) {
         if (this->on_new_window)
-            this->on_new_window(raw_urls);
+            this->on_new_window(raw_urls, is_private);
     };
 }
 
@@ -574,10 +583,10 @@ void UIProcessConnectionFromClient::create_new_tab(Vector<ByteString> urls)
         on_new_tab(sanitize_urls(urls));
 }
 
-void UIProcessConnectionFromClient::create_new_window(Vector<ByteString> urls)
+void UIProcessConnectionFromClient::create_new_window(Vector<ByteString> urls, IsPrivate is_private)
 {
     if (on_new_window)
-        on_new_window(sanitize_urls(urls));
+        on_new_window(sanitize_urls(urls), is_private);
 }
 
 }

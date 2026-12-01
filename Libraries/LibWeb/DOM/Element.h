@@ -20,8 +20,10 @@
 #include <LibWeb/Animations/Animatable.h>
 #include <LibWeb/Bindings/Element.h>
 #include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
+#include <LibWeb/DOM/AttributeList.h>
 #include <LibWeb/DOM/ChildNode.h>
 #include <LibWeb/DOM/NonDocumentTypeChildNode.h>
 #include <LibWeb/DOM/ParentNode.h>
@@ -98,8 +100,6 @@ WEB_API WebIDL::ExceptionOr<void> set_html_unsafe(DOM::Element&, Variant<GC::Ref
 WEB_API WebIDL::ExceptionOr<void> append_html_unsafe(DOM::Element&, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const&, Variant<SetHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const&);
 WEB_API WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::Element&, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const&, Variant<SetHTMLUnsafeOptions, GC::Ref<TrustedTypes::TrustedHTMLParserOptions>> const&);
 WEB_API WebIDL::ExceptionOr<void> insert_adjacent_html(DOM::Element&, Utf16String const& position, Variant<GC::Ref<TrustedTypes::TrustedHTML>, Utf16String> const&);
-WEB_API WebIDL::ExceptionOr<void> set_attribute(DOM::Element&, Utf16String const&, Variant<GC::Ref<TrustedTypes::TrustedHTML>, GC::Ref<TrustedTypes::TrustedScript>, GC::Ref<TrustedTypes::TrustedScriptURL>, Utf16String> const&);
-WEB_API WebIDL::ExceptionOr<void> set_attribute_ns(DOM::Element&, Optional<Utf16FlyString> const&, Utf16FlyString const&, Variant<GC::Ref<TrustedTypes::TrustedHTML>, GC::Ref<TrustedTypes::TrustedScript>, GC::Ref<TrustedTypes::TrustedScriptURL>, Utf16String> const&);
 
 }
 
@@ -182,7 +182,9 @@ WEB_API GC::Ptr<Element> get_the_attribute_associated_element(Element const& ele
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements
 WEB_API Optional<GC::RootVector<GC::Ref<Element>>> get_the_attribute_associated_elements(Element const& element, Function<Optional<Utf16String>()> const& get_the_content_attribute, Optional<Vector<GC::Weak<Element>> const&> explicitly_set_attribute_elements);
 
-class WEB_API Element
+// NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
+//     Rust/src/dom/element_objects.rs.
+class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
     , public ChildNode<Element>
     , public NonDocumentTypeChildNode<Element>
@@ -190,33 +192,28 @@ class WEB_API Element
     , public ARIA::ARIAMixin
     , public Animations::Animatable {
     WEB_WRAPPABLE(Element, ParentNode);
-    GC_DECLARE_ALLOCATOR(Element);
 
 public:
-    virtual ~Element() override;
-
     virtual Node& slottable_as_node() override { return *this; }
 
-    Utf16FlyString const& qualified_name() const { return m_qualified_name.as_string(); }
-    QualifiedName::Impl const* qualified_name_identity() const { return m_qualified_name.identity(); }
+    Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
+    QualifiedName::Impl const* qualified_name_identity() const { return m_element_core.qualified_name.identity(); }
     Utf16FlyString const& html_uppercased_qualified_name() const;
 
     virtual Utf16FlyString node_name() const final { return html_uppercased_qualified_name(); }
-    Utf16FlyString const& local_name() const { return m_qualified_name.local_name(); }
+    Utf16FlyString const& local_name() const { return m_element_core.qualified_name.local_name(); }
 
-    Utf16FlyString const& lowercased_local_name() const { return m_qualified_name.lowercased_local_name(); }
+    Utf16FlyString const& lowercased_local_name() const { return m_element_core.qualified_name.lowercased_local_name(); }
 
     // NOTE: This is for the JS bindings
     Utf16FlyString const& tag_name() const { return html_uppercased_qualified_name(); }
 
-    Optional<Utf16FlyString> const& prefix() const { return m_qualified_name.prefix(); }
+    Optional<Utf16FlyString> const& prefix() const { return m_element_core.qualified_name.prefix(); }
 
     void set_prefix(Optional<Utf16FlyString> value);
 
-    Optional<Utf16String> locate_a_namespace_prefix(Optional<Utf16View> namespace_) const;
-
     // NOTE: This is for the JS bindings
-    Optional<Utf16FlyString> const& namespace_uri() const { return m_qualified_name.namespace_(); }
+    Optional<Utf16FlyString> const& namespace_uri() const { return m_element_core.qualified_name.namespace_(); }
 
     bool has_attribute(Utf16FlyString const& name) const;
     bool has_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const;
@@ -234,12 +231,11 @@ public:
 
     bool cannot_navigate() const;
 
-    HTML::HTMLHyperlinkElementUtils const* created_hyperlink() const;
     bool creates_a_hyperlink() const;
+    Utf16String hyperlink_href() const;
     void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
     void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
-    void activate_the_hyperlink(Event const&);
 
     Utf16String advisory_information() const;
 
@@ -248,46 +244,31 @@ public:
     void invalidate_lang_value();
     void invalidate_lang_value_of_inclusive_ancestors();
 
-    void set_attribute(FlyString qualified_name, Utf16String const& verified_value);
-    void set_attribute_ns(QualifiedName const&, Utf16String const& verified_value);
     void set_attribute_value(FlyString const& local_name, String const& value, Optional<FlyString> const& prefix = {}, Optional<FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
-    WebIDL::ExceptionOr<GC::Ptr<Attr>> set_attribute_node(Attr&);
-    WebIDL::ExceptionOr<GC::Ptr<Attr>> set_attribute_node_ns(Attr&);
 
-    void append_attribute(Attr&);
     void append_attribute(QualifiedName, Utf16String value);
     void ensure_attribute_capacity(size_t);
     void remove_attribute(Utf16FlyString const& name);
     void remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name);
-    WebIDL::ExceptionOr<GC::Ref<Attr>> remove_attribute_node(GC::Ref<Attr>);
 
-    WebIDL::ExceptionOr<bool> toggle_attribute(Utf16FlyString const& name, Optional<bool> force);
     size_t attribute_list_size() const;
 
-    struct Attribute {
-        QualifiedName name;
-        Utf16String value;
-    };
+    using Attribute = AttributeList::Attribute;
 
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
-    void const* attribute_list_memory() const { return m_attributes.ptr(); }
+    void const* attribute_list_memory() const { return m_element_core.attributes.memory(); }
 
     // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
     // bit is clear is on none of them. Bits are only ever added, so a name may keep its bit after it is last removed.
     static u64 name_filter_bit(Utf16FlyString const& name) { return 1ull << (name.hash() % 64); }
-    u64 subtree_name_filter() const { return m_subtree_name_filter; }
+    u64 subtree_name_filter() const { return m_element_core.subtree_name_filter; }
     void add_to_subtree_name_filter(u64 bits);
 
     GC::Ptr<NamedNodeMap const> attributes() const;
     GC::Ptr<NamedNodeMap> attributes();
-
-    Vector<Utf16FlyString> get_attribute_names() const;
-
-    GC::Ptr<Attr> get_attribute_node(Utf16FlyString const& name) const;
-    GC::Ptr<Attr> get_attribute_node_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const;
 
     GC::Ptr<DOM::Element> get_the_attribute_associated_element(Utf16FlyString const& content_attribute, GC::Ptr<DOM::Element> explicitly_set_attribute_element) const;
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> get_the_attribute_associated_elements(Utf16FlyString const& content_attribute, Optional<Vector<GC::Weak<DOM::Element>> const&> explicitly_set_attribute_elements) const;
@@ -329,7 +310,6 @@ public:
 
     WebIDL::ExceptionOr<GC::Ref<ShadowRoot>> attach_shadow(ShadowRootOptions const&);
     WebIDL::ExceptionOr<void> attach_a_shadow_root(ShadowRootMode mode, bool clonable, bool serializable, bool delegates_focus, SlotAssignmentMode slot_assignment, GC::Ptr<HTML::CustomElementRegistry> registry);
-    GC::Ptr<ShadowRoot> open_shadow_root() const;
 
     WebIDL::ExceptionOr<bool> matches(Utf16String const& selectors) const;
     WebIDL::ExceptionOr<DOM::Element const*> closest(Utf16String const& selectors) const;
@@ -349,23 +329,10 @@ public:
 
     bool has_class(Utf16View, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
-    ReadonlySpan<Utf16FlyString> class_names() const { return m_classes; }
-
-    // https://drafts.csswg.org/selectors/#child-index
-    // The element's 1-based index among its inclusive element siblings, or among those with its type, counted from
-    // the first or from the last. An element remembers its indices until its parent's element children next move, so
-    // asking every child of a parent for its index walks them about once.
-    enum class ChildIndexAmong : u8 {
-        Siblings,
-        SiblingsOfType,
-    };
-    u32 child_index(ChildIndexAmong) const;
-    u32 child_index_from_end(ChildIndexAmong) const;
-    void forget_child_indices() { m_parent_child_index_generation = 0; }
+    ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.classes.span(); }
 
     // The element's StyleEngine identity, or 0 while it has none. Disconnected and never-styled
     // elements keep 0, which is what makes them free.
-    [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_style_node_id; }
     void set_style_node_id(CSS::StyleNodeID);
 
     GC::Ptr<Element> implicit_anchor_element() const;
@@ -377,13 +344,22 @@ public:
     // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
     virtual bool supports_dimension_attributes() const { return false; }
 
-    virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const;
+    // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
+    // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
+    bool attribute_is_presentational_hint(Utf16FlyString const& name) const;
+    bool has_presentational_hint_attribute() const;
+    // Appends the hints the element's attributes map to, as its class maps them, in order.
+    void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
     virtual bool publishes_presentational_hints_on_arrival() const { return false; }
-    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::StyleProperty>) const;
-    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::StyleProperty>);
+    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint>) const;
+    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint>);
 
-    void run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
+    enum class AttributeValueChanged : bool {
+        No,
+        Yes,
+    };
+    void run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged);
+    void tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
 
     // Whether an element's display is none, with its animations and ignoring them.
     struct DisplayNoneState {
@@ -562,7 +538,6 @@ public:
     GC::Ref<CSS::StylePropertyMap> attribute_style_map();
 
     CSS::StyleScope& document_or_shadow_root_style_scope();
-    ElementByIdMap& document_or_shadow_root_element_by_id_map();
 
     static WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> parse_fragment(Variant<GC::Ref<Element>, GC::Ref<DocumentFragment>> target, Utf16View markup, HTML::ParserScriptingMode = HTML::ParserScriptingMode::Inert, HTML::FragmentFastPath = HTML::FragmentFastPath::Allow, GC::Ptr<TrustedTypes::TrustedHTMLParserOptions> = nullptr);
 
@@ -589,10 +564,9 @@ public:
     RequestFullscreenError is_element_allowed_to_enter_fullscreen(FullscreenRequester) const;
     bool is_element_ready_for_fullscreen() const;
 
-    void set_fullscreen_flag(bool is_fullscreen);
-    bool is_fullscreen_element() const { return m_fullscreen_flag; }
-    void set_fullscreen_request_type(Fullscreen::RequestType);
-    Fullscreen::RequestType fullscreen_request_type() const;
+    // https://fullscreen.spec.whatwg.org/#fullscreen-flag
+    bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
+    Fullscreen::RequestType fullscreen_request_type() const { return (m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST) ? Fullscreen::RequestType::WebKit : Fullscreen::RequestType::Standard; }
 
     GC::Ptr<WebIDL::CallbackType> onfullscreenchange();
     void set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType>);
@@ -621,8 +595,15 @@ public:
     bool is_document_element() const;
 
     bool is_shadow_host() const;
-    GC::Ptr<ShadowRoot> shadow_root() { return m_shadow_root; }
-    GC::Ptr<ShadowRoot const> shadow_root() const { return m_shadow_root; }
+    GC::Ptr<ShadowRoot> shadow_root() { return m_element_core.shadow_root; }
+    GC::Ptr<ShadowRoot const> shadow_root() const { return m_element_core.shadow_root; }
+
+    // https://dom.spec.whatwg.org/#slotable-assigned-slot, which the element keeps in its core.
+    // NB: This hides SlottableMixin::assigned_slot_internal(), which has to find the core first. It is defined in
+    //     HTML/HTMLSlotElement.h.
+    inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
+    Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
+    void set_assigned_slot_in_core(Badge<SlottableMixin>, Element* slot) { m_element_core.assigned_slot = slot; }
     void set_shadow_root(GC::Ptr<ShadowRoot>);
 
     void set_custom_property_data(Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>);
@@ -631,7 +612,7 @@ public:
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
     [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const { return m_published_presentational_hint_properties.capacity() * sizeof(CSS::StyleProperty); }
+    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const { return m_published_presentational_hint_properties.capacity() * sizeof(CSS::PresentationalHint); }
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
@@ -692,8 +673,8 @@ public:
     void publish_size_container_query_facts();
     void invalidate_descendant_styles_depending_on_style_container_query();
 
-    bool child_style_uses_tree_counting_function() const { return m_child_style_uses_tree_counting_function; }
-    void set_child_style_uses_tree_counting_function() { m_child_style_uses_tree_counting_function = true; }
+    bool child_style_uses_tree_counting_function() const { return has_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION); }
+    void set_child_style_uses_tree_counting_function() { set_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION, true); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
 
@@ -708,13 +689,13 @@ public:
     // The same, with the compositor's animations sampled at the time, as the screen shows them then.
     [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean(Layout::BegunRead const& read, MonotonicTime visual_animation_sample_time) const;
 
-    // Which principal box this element asks for, before its computed style has a say.
-    virtual CSS::ElementBoxKind box_kind() const;
-
     virtual void did_receive_focus() { }
     virtual void did_lose_focus() { }
     bool should_indicate_focus() const;
     virtual bool is_focusable() const override;
+
+    // https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
+    virtual Optional<URL::Origin> extract_an_origin() const override;
 
     Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
     Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
@@ -822,6 +803,8 @@ public:
 
     void register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
     void unregister_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
+    // Whether an intersection observer of any document observes the element.
+    bool is_intersection_observation_target() const;
 
     void register_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
     void unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
@@ -831,10 +814,9 @@ public:
     u8 last_relative_scroll_direction() const;
     void set_last_relative_scroll_direction(u8);
 
-    enum class TranslationMode {
-        TranslateEnabled,
-        NoTranslate
-    };
+    // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
+    // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
+    using TranslationMode = RustFFI::TranslationMode;
     TranslationMode translation_mode() const;
 
     enum class Dir {
@@ -853,7 +835,7 @@ public:
     Optional<Directionality> directionality_unless_from_parent() const;
     bool is_auto_directionality_form_associated_element() const;
 
-    Optional<Utf16FlyString> const& id() const { return m_id; }
+    Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
     Optional<Utf16FlyString> name() const;
 
     virtual GC::Ptr<GC::Function<void()>> take_lazy_load_resumption_steps(Badge<DOM::Document>)
@@ -861,15 +843,17 @@ public:
         return nullptr;
     }
 
+    // https://drafts.csswg.org/css-position-4/#in-the-top-layer
     // An element el is in the top layer if el is contained in its node document’s top layer
     // but not contained in its node document’s pending top layer removals.
-    void set_in_top_layer(bool in_top_layer) { m_in_top_layer = in_top_layer; }
-    bool in_top_layer() const { return m_in_top_layer; }
+    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
+    bool in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_IN_TOP_LAYER; }
 
+    // https://drafts.csswg.org/css-position-4/#render-in-the-top-layer
     // An element el is rendered in the top layer if el is contained in its node document’s top layer,
     // FIXME: and el has overlay: auto.
-    void set_rendered_in_top_layer(bool rendered_in_top_layer);
-    bool rendered_in_top_layer() const { return m_rendered_in_top_layer; }
+    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
+    bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
 
     ProximityToTheViewport proximity_to_the_viewport() const;
     void determine_proximity_to_the_viewport(Layout::BegunRead const& read);
@@ -948,14 +932,33 @@ public:
     virtual bool needs_preparation_for_style_computation() const { return false; }
 
     // Whether the element holds a style node whose initial features the style engine has not been told yet.
-    bool initial_style_features_pending() const { return m_initial_style_features_pending; }
-    void set_initial_style_features_pending(bool value) { m_initial_style_features_pending = value; }
+    bool initial_style_features_pending() const { return has_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING); }
+    void set_initial_style_features_pending(bool value) { set_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING, value); }
 
     // Unregisters the anchor names this element registered in the tree scope `tree_root` is the root of.
     void unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root);
 
+    // The state the element's class keeps in its core, which libweb_rust reads and writes, see
+    // Rust/src/dom/element_core.rs.
+    u8 class_state() const { return m_element_core.class_state; }
+
 protected:
-    Element(Document&, DOM::QualifiedName);
+    // The presentational hints of the classes whose steps are in C++, see Rust/src/dom/element_steps.rs, which
+    // attribute_is_presentational_hint() and append_presentational_hints() run.
+    virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
+    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const { }
+    // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
+    // say, see Rust/src/dom/element_steps.rs, which CSS::box_kind_for_layout() asks.
+    virtual CSS::ElementBoxKind box_kind() const;
+
+    explicit Element(VtableProbe);
+    explicit Element(RustMadePrefix);
+    GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
+
+    void set_class_state(u8 state) { m_element_core.class_state = state; }
+
+    bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
+    void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
 
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
@@ -988,72 +991,17 @@ protected:
 
     struct RareData;
 
+public:
+    void bump_dom_tree_version_for_attribute_change();
+
 private:
     void publish_implicit_anchor_element();
-    void bump_dom_tree_version_for_attribute_change();
     void clear_custom_highlight_styles();
-    // The attributes of an element, in order, in the same allocation as their count and capacity.
-    class AttributeList {
-        AK_MAKE_NONCOPYABLE(AttributeList);
-        AK_MAKE_NONMOVABLE(AttributeList);
-        AK_ALLOC_WITH_KMALLOC;
-
-    public:
-        static NonnullOwnPtr<AttributeList> create(size_t capacity);
-        ~AttributeList();
-
-        // Returns a list with room for one more attribute: this one, or a new one these attributes were moved into.
-        static NonnullOwnPtr<AttributeList> ensure_room_for_one_more(NonnullOwnPtr<AttributeList>);
-        NonnullOwnPtr<AttributeList> moved_into_new_list(size_t capacity);
-
-        void unchecked_append(QualifiedName, Utf16String value);
-        void remove(size_t index);
-
-        size_t size() const { return m_size; }
-        size_t capacity() const { return m_capacity; }
-        bool is_empty() const { return m_size == 0; }
-
-        Attribute& at(size_t index)
-        {
-            VERIFY(index < m_size);
-            return attributes()[index];
-        }
-        Attribute const& at(size_t index) const
-        {
-            VERIFY(index < m_size);
-            return attributes()[index];
-        }
-        Attribute& last() { return at(m_size - 1); }
-
-        Span<Attribute> span() { return { attributes(), m_size }; }
-        ReadonlySpan<Attribute> span() const { return { attributes(), m_size }; }
-
-    private:
-        explicit AttributeList(u32 capacity)
-            : m_capacity(capacity)
-        {
-        }
-
-        // The attributes follow the list in its allocation.
-        Attribute* attributes() { return reinterpret_cast<Attribute*>(this + 1); }
-        Attribute const* attributes() const { return reinterpret_cast<Attribute const*>(this + 1); }
-
-        u32 m_size { 0 };
-        u32 m_capacity { 0 };
-    };
-    static_assert(sizeof(AttributeList) % alignof(Attribute) == 0);
-
-    void append_to_attribute_list(QualifiedName, Utf16String value);
 
     void install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
-    void synchronize_attribute(Utf16FlyString const& qualified_name) const;
-    void synchronize_attribute_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
     void synchronize_style_attribute() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
-    void change_attribute_value(GC::Ref<Attr>, Utf16String value);
-    void handle_attribute_changes(QualifiedName, Optional<Utf16String> old_value, Optional<Utf16String> new_value);
-    void remove_attribute_at(size_t index);
 
     using PseudoElementData = HashMap<CSS::PseudoElement, GC::Ref<PseudoElement>>;
 
@@ -1070,13 +1018,10 @@ private:
     PseudoElementData* pseudo_element_data();
     PseudoElementData const* pseudo_element_data() const;
 
-    void exit_fullscreen_on_element_removal();
     void apply_computed_style_to_layout_node_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
     void apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
     void update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values);
     void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
-
-    WebIDL::ExceptionOr<GC::Ptr<Node>> insert_adjacent(Utf16View where, GC::Ref<Node> node);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
 
@@ -1084,14 +1029,13 @@ private:
     Optional<Directionality> contained_text_auto_directionality(bool can_exclude_root) const;
     Directionality parent_directionality() const;
 
-    // Selector matching reads the name, the ID and the classes of one element after another, so they sit together,
-    // and the class of an element with one is stored in place.
-    QualifiedName m_qualified_name;
-    Optional<Utf16FlyString> m_id;
-    Vector<Utf16FlyString, 1> m_classes;
+    // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
+    // it in place.
+    // NB: In a union, so that Element(RustMadePrefix) can leave it as libweb_rust made it. ~Element() destroys it.
+    union {
+        RustFFI::ElementCore m_element_core;
+    };
 
-    OwnPtr<AttributeList> m_attributes;
-    u64 m_subtree_name_filter { 0 };
     // NB: The declarations of a style attribute, until something asks for their CSSOM object (m_inline_style), which
     //     takes them over. At most one of the two is set.
     CSS::Parser::ValueParserFFI::DeclarationBlock* m_inline_declarations { nullptr };
@@ -1102,21 +1046,19 @@ private:
     CSS::InstalledStyle m_installed_style;
     u64 m_animation_style_generation { 0 };
     u64 m_animation_subtree_style_generation { 0 };
-    Vector<CSS::StyleProperty> m_published_presentational_hint_properties;
+    Vector<CSS::PresentationalHint> m_published_presentational_hint_properties;
 
     void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
     SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
 
-    CSS::StyleNodeID m_style_node_id;
-
     friend class Attr;
     friend class NamedNodeMap;
+    friend struct RustAttributeHooks;
+    friend struct RustElementObjectHooks;
+    friend class RustDOMHooks;
 
-    bool m_initial_style_features_pending : 1 { false };
     bool m_is_being_activated : 1 { false };
     bool m_is_marked_on_focus_within_chain : 1 { false };
-    bool m_in_top_layer : 1 { false };
-    bool m_rendered_in_top_layer : 1 { false };
     // Authoritative dependency marks left by this element's latest style computation.
     bool m_style_uses_attr_css_function : 1 { false };
     bool m_style_uses_if_css_function : 1 { false };
@@ -1126,12 +1068,8 @@ private:
     bool m_style_depends_on_style_container_query : 1 { false };
     bool m_is_style_query_container : 1 { false };
     bool m_is_size_query_container : 1 { false };
-    bool m_child_style_uses_tree_counting_function : 1 { false };
     bool m_style_uses_tree_counting_function : 1 { false };
-    bool m_fullscreen_flag : 1 { false };
-    bool m_uses_document_global_custom_element_registry : 1 { false };
     bool m_has_name : 1 { false };
-    mutable bool m_style_attribute_is_dirty : 1 { false };
     bool m_is_in_set_of_elements_with_rendered_text : 1 { false };
     // Whether the style attribute was set while the element was not connected, so that whether Content Security
     // Policy blocks it is decided when the element is inserted.
@@ -1140,21 +1078,11 @@ private:
     // https://dom.spec.whatwg.org/#concept-element-custom-element-state
     CustomElementState m_custom_element_state { CustomElementState::Undefined };
 
-    // The child indices the element remembers, or zero for those not counted yet, and the generation of its parent's
-    // child list they were counted in; zero for none.
-    mutable u32 m_parent_child_index_generation { 0 };
-    mutable u32 m_child_index { 0 };
-    mutable u32 m_child_index_of_type { 0 };
-
-    // NB: These are declared next to the u32s above, so that they pack without padding.
+    // NB: This is declared next to the flags above, so that they pack without padding.
     GC::Member<CSS::CSSStyleProperties> m_inline_style;
-    GC::Member<ShadowRoot> m_shadow_root;
 
     mutable Optional<Utf16String> m_lang_value;
 };
-
-template<>
-inline bool Node::fast_is<Element>() const { return is_element(); }
 
 inline GC::Ptr<Element> Node::parent_element()
 {
@@ -1169,11 +1097,11 @@ inline GC::Ptr<Element const> Node::parent_element() const
 inline bool Element::has_class(Utf16View class_name, CaseSensitivity case_sensitivity) const
 {
     if (case_sensitivity == CaseSensitivity::CaseSensitive) {
-        return any_of(m_classes, [&](auto& it) {
+        return any_of(m_element_core.classes.span(), [&](auto& it) {
             return it == class_name;
         });
     }
-    return any_of(m_classes, [&](auto& it) {
+    return any_of(m_element_core.classes.span(), [&](auto& it) {
         return it.equals_ignoring_ascii_case(class_name);
     });
 }
@@ -1182,32 +1110,50 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 {
     if (case_sensitivity == CaseSensitivity::CaseSensitive) {
         // NB: Comparing two interned strings is a pointer comparison.
-        return any_of(m_classes, [&](auto& it) {
+        return any_of(m_element_core.classes.span(), [&](auto& it) {
             return it == class_name;
         });
     }
-    return any_of(m_classes, [&](auto& it) {
+    return any_of(m_element_core.classes.span(), [&](auto& it) {
         return it.equals_ignoring_ascii_case(class_name);
     });
 }
 
-bool is_valid_namespace_prefix(Utf16View);
-bool is_valid_attribute_local_name(Utf16View);
-bool is_valid_element_local_name(Utf16View const&);
-
-enum class ValidationContext {
-    Attribute,
-    Element,
+// The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
+// with the other DOM hooks.
+struct RustAttributeHooks {
+    static void attribute_changed(Node*, QualifiedName::Impl*, size_t old_value, size_t new_value, u8 steps);
+    static void synchronize_style_attribute(Node*);
+    static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 
+// Calls the libweb_rust predicate `predicate` with the code units of `string`.
+template<bool (*predicate)(u8 const*, u16 const*, size_t)>
+bool call_with_code_units(Utf16View const& string)
+{
+    if (string.has_latin1_storage())
+        return predicate(string.latin1_span().data(), nullptr, string.length_in_code_units());
+    return predicate(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
+}
+
+// https://dom.spec.whatwg.org/#valid-element-local-name
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
+inline bool is_valid_element_local_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_element_local_name>(name); }
+
+// https://www.w3.org/TR/xml/#NT-Name
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
+inline bool is_valid_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_name>(name); }
+
+using ValidationContext = RustFFI::ValidationContext;
+
 enum class ValidateAndExtractError : u8 {
-    InvalidNamespacePrefix,
-    InvalidAttributeLocalName,
-    InvalidElementLocalName,
-    PrefixWithNullNamespace,
-    XMLPrefixWithNonXMLNamespace,
-    XMLNSPrefixWithNonXMLNSNamespace,
-    XMLNSNamespaceWithoutXMLNSPrefix,
+    InvalidNamespacePrefix = RustFFI::VALIDATE_AND_EXTRACT_INVALID_NAMESPACE_PREFIX,
+    InvalidAttributeLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ATTRIBUTE_LOCAL_NAME,
+    InvalidElementLocalName = RustFFI::VALIDATE_AND_EXTRACT_INVALID_ELEMENT_LOCAL_NAME,
+    PrefixWithNullNamespace = RustFFI::VALIDATE_AND_EXTRACT_PREFIX_WITH_NULL_NAMESPACE,
+    XMLPrefixWithNonXMLNamespace = RustFFI::VALIDATE_AND_EXTRACT_XML_PREFIX_WITH_NON_XML_NAMESPACE,
+    XMLNSPrefixWithNonXMLNSNamespace = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_PREFIX_WITH_NON_XMLNS_NAMESPACE,
+    XMLNSNamespaceWithoutXMLNSPrefix = RustFFI::VALIDATE_AND_EXTRACT_XMLNS_NAMESPACE_WITHOUT_XMLNS_PREFIX,
 };
 
 ErrorOr<QualifiedName, ValidateAndExtractError> validate_and_extract(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name, ValidationContext context);

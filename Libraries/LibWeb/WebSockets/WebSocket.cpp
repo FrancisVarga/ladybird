@@ -7,6 +7,14 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/QuickSort.h>
+#include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
+#include <LibFetch/Fetch/Fetching/RequestHeaders.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Fetch/Infrastructure/PortBlocking.h>
+#include <LibFetch/Loader/LoaderConfig.h>
+#include <LibFetch/MixedContent/AbstractOperations.h>
+#include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/ArrayBuffer.h>
 #include <LibJS/Runtime/FunctionObject.h>
@@ -17,7 +25,6 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/FetchIntegration.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
@@ -25,29 +32,23 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
-#include <LibWeb/Fetch/Infrastructure/PortBlocking.h>
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/HTML/CloseEvent.h>
 #include <LibWeb/HTML/EventHandler.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/MessageEvent.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
-#include <LibWeb/MixedContent/AbstractOperations.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Buffers.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebSockets/WebSocket.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::WebSockets {
 
@@ -122,10 +123,8 @@ WebIDL::ExceptionOr<GC::Ref<WebSocket>> WebSocket::create(HTML::WindowOrWorkerGl
         // 1. Establish a WebSocket connection given urlRecord, protocols, and client. [FETCH]
         // AD-HOC: We don't yet implement this method to spec, so it's possible for the connection to fail before we
         //         make a Requests::WebSocket. If so, we need to manually error and close it.
-        if (web_socket->establish_web_socket_connection(*url_record, protocols_sequence, *client).is_error()) {
-            web_socket->on_error();
-            web_socket->on_close(to_underlying(::WebSocket::CloseStatusCode::AbnormalClosure), Utf16String {}, false);
-        }
+        if (web_socket->establish_web_socket_connection(*url_record, protocols_sequence, *client).is_error())
+            web_socket->fail_to_connect();
     }));
 
     return web_socket;
@@ -141,6 +140,7 @@ WebSocket::WebSocket(GC::Ref<DOM::EventTarget> relevant_global_object)
     : EventTarget()
     , m_global_object(relevant_global_object)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_HAS_EVENT_LISTENER_LIST_CHANGED_STEPS);
 }
 
 WebSocket::~WebSocket() = default;
@@ -214,8 +214,26 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
         return Error::from_string_literal("WebSocket connection was blocked");
     }
 
-    Fetch::Fetching::upgrade_request_to_https_for_known_hsts_host_if_appropriate(Bindings::principal_host_defined_page(client.realm()), *request);
+    auto host = Fetch::Fetching::host_to_match_against_known_hsts_hosts(*request);
+    if (!host.has_value())
+        return connect(request, protocols, client, loader_config);
+    if (ResourceLoader::is_preloaded_hsts_host(*host)) {
+        Fetch::Fetching::upgrade_request_to_https(*request);
+        return connect(request, protocols, client, loader_config);
+    }
 
+    auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
+    ResourceLoader::the().look_up_known_hsts_host(network_isolation_key, *host, [web_socket = GC::make_root(*this), request, protocols, client = GC::make_root(client), loader_config](bool is_known_hsts_host) {
+        if (is_known_hsts_host)
+            Fetch::Fetching::upgrade_request_to_https(*request);
+        if (web_socket->connect(request, protocols, *client, loader_config).is_error())
+            web_socket->fail_to_connect();
+    });
+    return {};
+}
+
+ErrorOr<void> WebSocket::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const& loader_config)
+{
     if (m_ready_state != Requests::WebSocket::ReadyState::Connecting)
         return Error::from_string_literal("The WebSocket was closed before it connected");
 
@@ -239,11 +257,11 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
     request->header_list()->append({ "User-Agent"sv, user_agent.to_byte_string() });
 
     if (ResourceLoader::proxy_autoconfig_url().has_value()) {
-        dbgln("FIXME: Evaluate the PAC file to find the proxy for {}; failing the WebSocket connection", url_record);
+        dbgln("FIXME: Evaluate the PAC file to find the proxy for {}; failing the WebSocket connection", m_url);
         return Error::from_string_literal("PAC proxy configurations are not supported");
     }
 
-    auto network_isolation_key = Fetch::Infrastructure::determine_the_network_partition_key(client);
+    auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
     auto request_client = ResourceLoader::the().request_client_for(network_isolation_key);
 
     // FIXME: We could put this request in a queue until the client connection is re-established.
@@ -277,6 +295,12 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
     });
 
     return {};
+}
+
+void WebSocket::fail_to_connect()
+{
+    on_error();
+    on_close(to_underlying(::WebSocket::CloseStatusCode::AbnormalClosure), Utf16String {}, false);
 }
 
 bool WebSocket::should_be_kept_alive() const

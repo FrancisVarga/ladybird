@@ -14,13 +14,13 @@
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/IDLEventListener.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
@@ -28,7 +28,6 @@
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLSelectedContentElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Numbers.h>
@@ -45,11 +44,20 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLSelectElement);
-
-HTMLSelectElement::HTMLSelectElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
+void option_set_selected(HTMLOptionElement& option, bool selected)
 {
+    DOM::RustFFI::rust_html_option_set_selected(&option, selected);
+}
+
+HTMLSelectElement::HTMLSelectElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
+{
+    // NB: libweb_rust finds the SelectCore of a select element right after its bases, see Rust/src/html/select.rs.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+    static_assert(offsetof(HTMLSelectElement, m_select_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + DOM::RustFFI::SELECT_AUTOCOMPLETE_ELEMENT_SIZE);
+#pragma GCC diagnostic pop
 }
 
 HTMLSelectElement::~HTMLSelectElement() = default;
@@ -59,296 +67,42 @@ HTMLSelectElement::~HTMLSelectElement() = default;
 // holds rather than asking.
 void HTMLSelectElement::set_user_validity(bool flag)
 {
-    if (m_user_validity == flag)
+    if (m_select_core.user_validity == flag)
         return;
-    m_user_validity = flag;
+    m_select_core.user_validity = flag;
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
 void HTMLSelectElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_options);
-    visitor.visit(m_selected_options);
     visitor.visit(m_inner_text_element);
     visitor.visit(m_selected_label_element);
     visitor.visit(m_label_sizer_element);
     visitor.visit(m_chevron_icon_element);
-    visitor.visit(m_cached_list_of_options);
     visitor.visit(m_select_item_option_elements);
     visitor.visit(m_list_box_element);
     visitor.visit(m_list_box_slot);
     visitor.visit(m_list_box_options);
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
-u32 HTMLSelectElement::display_size() const
-{
-    // The size IDL attribute must reflect the respective content attributes of the same name. The size IDL attribute has a default value of 0.
-    if (auto size_string = get_attribute(HTML::AttributeNames::size); size_string.has_value()) {
-        // The display size of a select element is the result of applying the rules for parsing non-negative integers
-        // to the value of element's size attribute, if it has one and parsing it is successful.
-        if (auto size = parse_non_negative_integer(*size_string); size.has_value())
-            return *size;
-    }
-
-    // If applying those rules to the attribute's value is not successful or if the size attribute is absent,
-    // then the element's display size is 4 if the element's multiple content attribute is present, and 1 otherwise.
-    if (has_attribute(AttributeNames::multiple))
-        return 4;
-    return 1;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-size
-WebIDL::UnsignedLong HTMLSelectElement::size() const
-{
-    // The multiple, required, and size IDL attributes must reflect the respective content attributes of the same name. The size IDL attribute has a default value of 0.
-    if (auto size_string = get_attribute(HTML::AttributeNames::size); size_string.has_value()) {
-        if (auto size = parse_non_negative_integer(*size_string); size.has_value() && *size <= 2147483647)
-            return *size;
-    }
-
-    return 0;
-}
-
-void HTMLSelectElement::set_size(WebIDL::UnsignedLong size)
-{
-    if (size > 2147483647)
-        size = 0;
-    set_attribute_value(HTML::AttributeNames::size, Utf16String::number(size));
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-options
-GC::Ptr<HTMLOptionsCollection> const& HTMLSelectElement::options() const
-{
-    // The options IDL attribute must return an HTMLOptionsCollection rooted at the select node,
-    // whose filter matches the elements in the list of options.
-    if (!m_options) {
-        m_options = HTMLOptionsCollection::create(const_cast<HTMLSelectElement&>(*this), GC::create_function(heap(), GC::captures(*this), [](HTMLSelectElement const& select, DOM::Element const& element) {
-            auto const* maybe_option = as_if<HTML::HTMLOptionElement>(element);
-            return maybe_option && maybe_option->nearest_select_element().ptr() == &select;
-        }));
-    }
-    return m_options;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-length
-WebIDL::UnsignedLong HTMLSelectElement::length()
-{
-    // The length IDL attribute must return the number of nodes represented by the options collection. On setting, it must act like the attribute of the same name on the options collection.
-    return const_cast<HTMLOptionsCollection&>(*options()).length();
-}
-
-WebIDL::ExceptionOr<void> HTMLSelectElement::set_length(WebIDL::UnsignedLong length)
-{
-    // On setting, it must act like the attribute of the same name on the options collection.
-    return const_cast<HTMLOptionsCollection&>(*options()).set_length(length);
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
-HTMLOptionElement* HTMLSelectElement::item(WebIDL::UnsignedLong index)
+HTMLOptionElement* select_item(HTMLSelectElement const& select, WebIDL::UnsignedLong index)
 {
-    // The item(index) method must return the value returned by the method of the same name on the options collection, when invoked with the same argument.
-    return as<HTMLOptionElement>(const_cast<HTMLOptionsCollection&>(*options()).item(index));
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-nameditem
-HTMLOptionElement* HTMLSelectElement::named_item(Utf16String const& name)
-{
-    // The namedItem(name) method must return the value returned by the method of the same name on the options collection, when invoked with the same argument.
-    return as<HTMLOptionElement>(const_cast<HTMLOptionsCollection&>(*options()).named_item(name.utf16_view()));
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-add
-WebIDL::ExceptionOr<void> HTMLSelectElement::add(HTMLOptionOrOptGroupElement element, NullableHTMLElementOrElementIndex before)
-{
-    // Similarly, the add(element, before) method must act like its namesake method on that same options collection.
-    TRY(const_cast<HTMLOptionsCollection&>(*options()).add(move(element), move(before)));
-
-    update_selectedness(); // Not in spec
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:set-the-value-of-a-new-indexed-property
-WebIDL::ExceptionOr<void> HTMLSelectElement::set_value_of_indexed_property(u32 n, Optional<GC::Ref<DOM::Element>> new_value)
-{
-    // When the user agent is to set the value of a new indexed property or set the value of an existing indexed property
-    // for a select element, it must instead run the corresponding algorithm on the select element's options collection.
-    TRY(const_cast<HTMLOptionsCollection&>(*options()).set_value_of_indexed_property(n, move(new_value)));
-
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-remove
-void HTMLSelectElement::remove()
-{
-    // The remove() method must act like its namesake method on that same options collection when it has arguments,
-    // and like its namesake method on the ChildNode interface implemented by the HTMLSelectElement ancestor interface Element when it has no arguments.
-    ChildNode::remove_from_parent();
-}
-
-void HTMLSelectElement::remove(WebIDL::Long index)
-{
-    const_cast<HTMLOptionsCollection&>(*options()).remove(index);
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedoptions
-GC::Ref<DOM::HTMLCollection> HTMLSelectElement::selected_options()
-{
-    // The selectedOptions IDL attribute must return an HTMLCollection rooted at the select node,
-    // whose filter matches the elements in the list of options that have their selectedness set to true.
-    if (!m_selected_options) {
-        auto filter = GC::create_function(heap(), GC::captures(*this), [](HTMLSelectElement const& select, Element const& element) {
-            auto const* maybe_option = as_if<HTML::HTMLOptionElement>(element);
-            if (maybe_option && maybe_option->nearest_select_element().ptr() == &select) {
-                return maybe_option->selected();
-            }
-            return false;
-        });
-        m_selected_options = DOM::HTMLCollection::create(*this, DOM::HTMLCollection::Scope::Descendants, filter, DOM::HTMLCollection::AttributeInvalidationType::None, nullptr, DOM::HTMLCollection::Kind::SelectedOptions);
-    }
-    return *m_selected_options;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-option-list
-void HTMLSelectElement::update_cached_list_of_options() const
-{
-    // 1. Let options be « ».
-    m_cached_list_of_options.clear();
-
-    // Check if node is an optgroup element and node has an ancestor optgroup in between itself and this select
-    auto is_nested_optgroup = [this](DOM::Node const& node) {
-        if (!is<HTMLOptGroupElement>(node))
-            return false;
-
-        for (auto const* ancestor = node.parent(); ancestor; ancestor = ancestor->parent()) {
-            if (ancestor == this)
-                return false; // reached the select without another optgroup
-            if (is<HTMLOptGroupElement>(*ancestor))
-                return true; // found an optgroup above us
-        }
-        return false;
-    };
-
-    // 2. Let node be the first child of select in tree order.
-    // 3. While node is not null:
-    for_each_in_subtree([&](auto& node) {
-        // 1. If node is an option element, then append node to options.
-        if (auto maybe_option = as_if<HTMLOptionElement>(node))
-            m_cached_list_of_options.append(const_cast<HTMLOptionElement&>(*maybe_option));
-
-        // 2. If any of the following conditions are true:
-        //    - node is a select element;
-        //    - node is an hr element;
-        //    - node is an option element;
-        //    - node is a datalist element;
-        //    - node is an optgroup element and node has an ancestor optgroup in between itself and select,
-        if (is<HTMLSelectElement>(node)
-            || is<HTMLHRElement>(node)
-            || is<HTMLOptionElement>(node)
-            || is<HTMLDataListElement>(node)
-            || is_nested_optgroup(node)) {
-            // then set node to the next descendant of select in tree order, excluding node's descendants, if any such
-            // node exists; otherwise null.
-            return TraversalDecision::SkipChildrenAndContinue;
-        }
-        // Otherwise, set node to the next descendant of select in tree order, if any such node exists; otherwise null.
-        return TraversalDecision::Continue;
-    });
-
-    // 4. Return options.
-    // (Implicit by updating m_cached_list_of_options)
+    return static_cast<HTMLOptionElement*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_select_item(&select, index)));
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-option-list
 Vector<GC::Root<HTMLOptionElement>> HTMLSelectElement::list_of_options() const
 {
-    update_cached_list_of_options();
+    // NB: libweb_rust walks the tree for the list, see Rust/src/html/select.rs.
+    DOM::RootedNodeList options;
+    DOM::RustFFI::rust_html_select_list_of_options(this, &options.core());
     Vector<GC::Root<HTMLOptionElement>> list;
-    list.ensure_capacity(m_cached_list_of_options.size());
-    for (auto& item : m_cached_list_of_options)
-        list.unchecked_append(GC::make_root(item));
-
+    list.ensure_capacity(options.nodes().size());
+    for (auto option : options.nodes())
+        list.unchecked_append(GC::make_root(as<HTMLOptionElement>(*option)));
     return list;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:concept-form-reset-control
-void HTMLSelectElement::reset_algorithm()
-{
-    update_cached_list_of_options();
-    // The reset algorithm for a select element selectElement is:
-
-    // 1. Set selectElement's user validity to false.
-    m_user_validity = false;
-
-    // 2. For each optionElement of selectElement's list of options:
-    for (auto const& option_element : m_cached_list_of_options) {
-        // 1. If optionElement has a selected attribute, then set optionElement's selectedness to true; otherwise set it to false.
-        option_element->set_selected_internal(option_element->has_attribute(AttributeNames::selected));
-        // 2. Set optionElement's dirtiness to false.
-        option_element->m_dirty = false;
-    }
-
-    // 3. Run the selectedness setting algorithm given selectElement.
-    update_selectedness();
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
-WebIDL::Long HTMLSelectElement::selected_index() const
-{
-    // The selectedIndex getter steps are to return the index of the first option element in this's list of options
-    // in tree order that has its selectedness set to true, if any. If there isn't one, then return −1.
-    update_cached_list_of_options();
-
-    WebIDL::Long index = 0;
-    for (auto const& option_element : m_cached_list_of_options) {
-        if (option_element->selected())
-            return index;
-        ++index;
-    }
-    return -1;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
-WebIDL::ExceptionOr<void> HTMLSelectElement::set_selected_index(WebIDL::Long index)
-{
-    // The selectedIndex setter steps are:
-    ScopeGuard guard { [&]() {
-        clone_selected_option_into_select_button();
-        // AD-HOC: Changing the selected option can change whether a required select satisfies its constraints.
-        CSS::Invalidation::invalidate_style_after_validity_change(*this);
-    } };
-
-    // 1. Let firstMatchingOption be null.
-    GC::Ptr<HTMLOptionElement> first_matching_option;
-
-    // 2. For each option of this's list of options:
-    update_cached_list_of_options();
-    WebIDL::Long current_index = 0;
-    for (auto const& option : m_cached_list_of_options) {
-        // 1. Set option's selectedness to false.
-        option->set_selected_internal(false);
-
-        // 2. If firstMatchingOption is null and option's index is equal to the given value, then
-        //    set firstMatchingOption to option.
-        if (!first_matching_option && current_index == index)
-            first_matching_option = option;
-
-        current_index++;
-    }
-
-    // 3. If firstMatchingOption is not null, then set firstMatchingOption's selectedness to true
-    //    and set firstMatchingOption's dirtiness to true.
-    if (first_matching_option) {
-        first_matching_option->set_selected_internal(true);
-        first_matching_option->m_dirty = true;
-    }
-
-    // 4. Run update a select's selectedcontent given this.
-    TRY(update_selectedcontent());
-
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -356,20 +110,6 @@ i32 HTMLSelectElement::default_tab_index_value() const
 {
     // See the base function for the spec comments.
     return 0;
-}
-
-bool HTMLSelectElement::can_skip_selectedness_update_for_inserted_option(HTMLOptionElement const& option) const
-{
-    if (option.selected())
-        return false;
-
-    if (m_number_of_selected_options >= 2)
-        return false;
-
-    if (display_size() == 1 && m_number_of_selected_options == 0)
-        return false;
-
-    return true;
 }
 
 void HTMLSelectElement::children_changed(ChildrenChangedMetadata const& metadata)
@@ -381,16 +121,6 @@ void HTMLSelectElement::children_changed(ChildrenChangedMetadata const& metadata
     //     each optgroup child too, even one with no options.
     if (metadata.type != ChildrenChangedMetadata::Type::Mutation)
         list_box_options_did_change();
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-type
-Utf16FlyString HTMLSelectElement::type() const
-{
-    // The type IDL attribute, on getting, must return the string "select-one" if the multiple attribute is absent, and the string "select-multiple" if the multiple attribute is present.
-    if (!has_attribute(AttributeNames::multiple))
-        return "select-one"_utf16_fly_string;
-
-    return "select-multiple"_utf16_fly_string;
 }
 
 Optional<ARIA::Role> HTMLSelectElement::default_role() const
@@ -406,57 +136,6 @@ Optional<ARIA::Role> HTMLSelectElement::default_role() const
     return ARIA::Role::combobox;
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value
-Utf16String HTMLSelectElement::value() const
-{
-    // The value getter steps are to return the value of the first option element in this's
-    // list of options in tree order that has its selectedness set to true, if any. If there
-    // isn't one, then return the empty string.
-    update_cached_list_of_options();
-    for (auto const& option_element : m_cached_list_of_options)
-        if (option_element->selected())
-            return option_element->value();
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-value
-WebIDL::ExceptionOr<void> HTMLSelectElement::set_value(Utf16View value)
-{
-    // The value setter steps are:
-    ScopeGuard guard { [&]() {
-        clone_selected_option_into_select_button();
-        // AD-HOC: Changing the selected option can change whether a required select satisfies its constraints.
-        CSS::Invalidation::invalidate_style_after_validity_change(*this);
-    } };
-    update_cached_list_of_options();
-
-    // 1. Let firstMatchingOption be null.
-    GC::Ptr<HTMLOptionElement> first_matching_option;
-
-    // 2. For each option of this's list of options:
-    for (auto const& option_element : m_cached_list_of_options) {
-        // 1. Set option's selectedness to false.
-        option_element->set_selected_internal(false);
-
-        // 2. If firstMatchingOption is null and option's value is equal to the given value, then set
-        //    firstMatchingOption to option.
-        if (!first_matching_option && option_element->value() == value)
-            first_matching_option = option_element;
-    }
-
-    // 3. If firstMatchingOption is not null, then set firstMatchingOption's selectedness to true and set
-    //    firstMatchingOption's dirtiness to true.
-    if (first_matching_option) {
-        first_matching_option->set_selected_internal(true);
-        first_matching_option->m_dirty = true;
-    }
-
-    // 4. Run update a select's selectedcontent given this.
-    TRY(update_selectedcontent());
-
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#send-select-update-notifications
 void HTMLSelectElement::send_select_update_notifications()
 {
@@ -466,13 +145,13 @@ void HTMLSelectElement::send_select_update_notifications()
     // INTEROP: Other engines perform these steps synchronously after changing the selection.
 
     // 1. Set the select element's user validity to true.
-    m_user_validity = true;
+    m_select_core.user_validity = true;
 
     // AD-HOC: Setting the user validity changes which of the :user-valid and :user-invalid pseudo-classes match.
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
 
     // 2. Run update a select's selectedcontent given element.
-    MUST(update_selectedcontent());
+    DOM::RustFFI::rust_html_select_update_selectedcontent(this);
 
     // 4. Fire an event named input at element, with the bubbles and composed attributes initialized to true.
     auto input_event = DOM::Event::create(HTML::relevant_global_object(*this), HTML::EventNames::input);
@@ -540,7 +219,7 @@ void HTMLSelectElement::show_the_picker_if_applicable()
     m_select_item_option_elements.clear();
     auto create_select_item_option = [&](HTMLOptionElement& option_element) {
         m_select_item_option_elements.append(option_element);
-        return SelectItemOption { static_cast<u32>(m_select_item_option_elements.size()), option_element.selected(), option_element.disabled(), Infra::strip_and_collapse_whitespace(option_element.display_label()), option_element.value() };
+        return SelectItemOption { static_cast<u32>(m_select_item_option_elements.size()), option_selectedness(option_element), option_is_disabled(option_element), Infra::strip_and_collapse_whitespace(option_label(option_element)), option_value(option_element) };
     };
     for (auto const& child : children_as_vector()) {
         if (auto const* opt_group_element = as_if<HTMLOptGroupElement>(*child)) {
@@ -627,55 +306,40 @@ void HTMLSelectElement::did_select_item(Optional<u32> const& id)
     if (!id.has_value())
         return;
 
-    update_cached_list_of_options();
-    for (auto const& option_element : m_cached_list_of_options)
-        option_element->set_selected(false);
+    for (auto const& option_element : list_of_options())
+        option_set_selected(*option_element, false);
 
     if (*id >= 1 && *id <= m_select_item_option_elements.size())
-        m_select_item_option_elements[*id - 1]->set_selected(true);
+        option_set_selected(*m_select_item_option_elements[*id - 1], true);
 
     clone_selected_option_into_select_button();
     send_select_update_notifications();
 }
 
-void HTMLSelectElement::form_associated_element_was_inserted()
+void HTMLSelectElement::inserted()
 {
+    Base::inserted();
     create_shadow_tree_if_needed();
 }
 
-void HTMLSelectElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
+void HTMLSelectElement::select_step(DOM::RustFFI::SelectStep step)
 {
-    if (namespace_.has_value())
+    switch (step) {
+    case DOM::RustFFI::SelectStep::SelectionChanged:
+        clone_selected_option_into_select_button();
+        CSS::Invalidation::invalidate_style_after_validity_change(*this);
         return;
-
-    // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
-    if (name == HTML::AttributeNames::size) {
-        // Whenever a select element's size attribute is set, changed, or removed, reset a select's selectedness given the select element and false.
-        reset_selectedness(HasChanged::No);
-    } else if (name == HTML::AttributeNames::multiple && old_value.has_value() != value.has_value()) {
-        // Whenever a select element select's multiple attribute is added or removed, run these steps:
-        // 1. If the multiple attribute was removed, then set the selectedness of all but the first option element
-        //    with its selectedness set to true in select's list of options to false.
-        if (!value.has_value()) {
-            update_cached_list_of_options();
-            bool found_selected_option = false;
-            for (auto const& option : m_cached_list_of_options) {
-                if (!option->selected())
-                    continue;
-                if (found_selected_option)
-                    option->set_selected_internal(false);
-                found_selected_option = true;
-            }
-        }
-
-        // 2. Reset a select's selectedness given select and true.
-        reset_selectedness(HasChanged::Yes);
+    case DOM::RustFFI::SelectStep::SizeAttributeChanged:
+    case DOM::RustFFI::SelectStep::MultipleAttributeChanged:
+        break;
     }
 
     // NB: The size and multiple attributes decide whether the select renders as a drop-down box or a list box.
-    if ((name == HTML::AttributeNames::size || name == HTML::AttributeNames::multiple) && shadow_root()
-        && renders_as_list_box() != !!m_list_box_element) {
-        set_shadow_root(nullptr);
+    if (shadow_root() && renders_as_list_box() != !!m_list_box_element) {
+        // The removed slot and the options manually assigned to it would otherwise keep each other alive.
+        if (m_list_box_slot)
+            DOM::RustFFI::rust_html_slot_assign(m_list_box_slot.ptr(), {});
+        shadow_root()->remove_all_children();
         m_inner_text_element = nullptr;
         m_selected_label_element = nullptr;
         m_label_sizer_element = nullptr;
@@ -686,18 +350,111 @@ void HTMLSelectElement::form_associated_element_attribute_changed(Utf16FlyString
         for (auto& option : list_of_options()) {
             if (option->shadow_root())
                 option->set_shadow_root(nullptr);
+            option_core(*option).label_sizer_text = nullptr;
         }
         m_list_box_options.clear();
         m_list_box_anchor_index = {};
         m_list_box_focus_index = {};
-        create_shadow_tree_if_needed();
-    } else if (name == HTML::AttributeNames::size && m_list_box_element) {
+        populate_shadow_tree();
+    } else if (step == DOM::RustFFI::SelectStep::SizeAttributeChanged && m_list_box_element) {
         update_list_box();
     }
+}
 
-    // AD-HOC: Changing the required or multiple attribute can change whether the select satisfies its constraints.
-    if (name == HTML::AttributeNames::required || name == HTML::AttributeNames::multiple)
-        CSS::Invalidation::invalidate_style_after_validity_change(*this);
+void HTMLSelectElement::option_step(HTMLOptionElement& option, DOM::RustFFI::OptionStep step)
+{
+    switch (step) {
+    case DOM::RustFFI::OptionStep::SelectednessChangedToFalse:
+    case DOM::RustFFI::OptionStep::SelectednessChangedToTrue: {
+        auto selected = step == DOM::RustFFI::OptionStep::SelectednessChangedToTrue;
+        CSS::Invalidation::invalidate_style_after_option_selected_state_change(option, selected);
+        // The accessibility tree reports this state, with nothing else about the element changing.
+        auto& document = option.document();
+        if (document.page().accessibility_interested())
+            document.invalidate_cached_accessibility_data(option);
+        document.bump_option_selectedness_version();
+        return;
+    }
+    case DOM::RustFFI::OptionStep::LabelChanged:
+        update_option_selection_label(option);
+        return;
+    case DOM::RustFFI::OptionStep::SelectChanged: {
+        auto* new_select = as_if<HTMLSelectElement>(option_cached_nearest_ancestor_select(option));
+        if (option.shadow_root() && (!new_select || !new_select->renders_as_list_box()))
+            option.set_shadow_root(nullptr);
+        update_option_label_sizer_text(option);
+        return;
+    }
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void HTMLSelectElement::update_option_selection_label(HTMLOptionElement& option)
+{
+    auto* select = as_if<HTMLSelectElement>(option_cached_nearest_ancestor_select(option));
+    if (select)
+        select->list_box_options_did_change();
+    if (option_selectedness(option)) {
+        if (auto* select_element = option.first_ancestor_of_type<HTMLSelectElement>())
+            select_element->clone_selected_option_into_select_button();
+    }
+    update_option_label_sizer_text(option);
+}
+
+void HTMLSelectElement::update_option_list_box_label(HTMLOptionElement& option)
+{
+    auto text = Infra::strip_and_collapse_whitespace(option_label(option));
+    if (auto root = option.shadow_root()) {
+        auto& label_text = as<DOM::Text>(*root->first_child());
+        if (label_text.data() != text)
+            label_text.set_data(text);
+        return;
+    }
+
+    auto root = DOM::ShadowRoot::create(option.document(), option, DOM::ShadowRootMode::Closed);
+    root->set_user_agent_internal(true);
+    option.set_shadow_root(root);
+    MUST(root->append_child(option.document().create_text_node(move(text))));
+}
+
+void HTMLSelectElement::update_option_label_sizer_text(HTMLOptionElement& option)
+{
+    GC::Ptr<DOM::Element> label_sizer;
+    if (auto* select = as_if<HTMLSelectElement>(option_cached_nearest_ancestor_select(option)))
+        label_sizer = select->m_label_sizer_element;
+
+    auto& label_sizer_text_member = option_core(option).label_sizer_text;
+    auto label_sizer_text = as_if<DOM::Text>(label_sizer_text_member.ptr());
+    if (label_sizer_text && (!label_sizer || !label_sizer_text->parent() || label_sizer_text->parent()->parent() != label_sizer.ptr())) {
+        if (auto* row = label_sizer_text->parent())
+            row->remove();
+        label_sizer_text_member = nullptr;
+        label_sizer_text = nullptr;
+    }
+    if (!label_sizer)
+        return;
+
+    auto text = option_label(option);
+    if (text.is_empty()) {
+        if (label_sizer_text) {
+            if (auto* row = label_sizer_text->parent())
+                row->remove();
+            label_sizer_text_member = nullptr;
+        }
+        return;
+    }
+
+    // NB: Nonempty labels have a block row, with the same inherited white-space as the selected label.
+    if (label_sizer_text) {
+        if (label_sizer_text->data() != text)
+            label_sizer_text->set_data(text);
+        return;
+    }
+    auto row = DOM::create_element(option.document(), HTML::TagNames::div, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
+    auto new_text = option.document().create_text_node(move(text));
+    label_sizer_text_member = new_text.ptr();
+    MUST(row->append_child(new_text));
+    MUST(label_sizer->append_child(*row));
 }
 
 void HTMLSelectElement::computed_properties_changed()
@@ -730,10 +487,21 @@ void HTMLSelectElement::create_shadow_tree_if_needed()
 
     auto shadow_root = DOM::ShadowRoot::create(document(), *this, Web::DOM::ShadowRootMode::Closed);
     shadow_root->set_user_agent_internal(true);
+    // The slot of a list box is assigned manually. A drop-down box has no slot.
+    shadow_root->set_slot_assignment(DOM::SlotAssignmentMode::Manual);
     set_shadow_root(shadow_root);
 
+    populate_shadow_tree();
+}
+
+void HTMLSelectElement::populate_shadow_tree()
+{
+    auto shadow_root = this->shadow_root();
+    VERIFY(shadow_root);
+    VERIFY(!shadow_root->has_children());
+
     if (renders_as_list_box()) {
-        create_list_box_shadow_tree(shadow_root);
+        create_list_box_shadow_tree(*shadow_root);
         return;
     }
 
@@ -774,9 +542,8 @@ void HTMLSelectElement::create_shadow_tree_if_needed()
         visibility: hidden;
     )~~~"_utf16);
     MUST(m_inner_text_element->append_child(*m_label_sizer_element));
-    update_cached_list_of_options();
-    for (auto const& option : m_cached_list_of_options)
-        option->update_label_sizer_text();
+    for (auto const& option : list_of_options())
+        update_option_label_sizer_text(*option);
 
     // NB: The chevron icon is positioned out of flow so that the label is the wrapper's only flex item, keeping the
     //     baseline of the select derived from the label text. The label's margin-inline-end reserves its space.
@@ -813,219 +580,24 @@ void HTMLSelectElement::clone_selected_option_into_select_button()
     if (!m_selected_label_element)
         return;
 
-    update_cached_list_of_options();
-
     // 1. Let option be the first element of select's option list whose selectedness is set to true,
     //    if such an element exists; otherwise null.
-    auto option = find_value(m_cached_list_of_options, [](auto option) { return option->selected(); });
+    auto const* option = static_cast<HTMLOptionElement const*>(DOM::RustFFI::rust_html_select_first_selected_option(this));
 
     // 2. Let text be the empty string.
     Utf16String text;
 
     // 3. If option is not null, then set text to option's label.
-    if (option.has_value())
-        text = (*option)->display_label();
+    if (option)
+        text = option_label(*option);
 
     // 4. Set select's select fallback button text to text.
     m_selected_label_element->string_replace_all(move(text));
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#selectedness-setting-algorithm
-// https://whatpr.org/html/11890/form-elements.html#selectedness-setting-algorithm
-bool HTMLSelectElement::update_selectedness()
-{
-    // The selectedness setting algorithm, given a select element element, is to run the following steps:
-    update_cached_list_of_options();
-
-    // 1. Let updateSelectedcontent be false.
-    auto should_update_selectedcontent = false;
-
-    // 2. If element 's multiple attribute is absent, and element's display size is 1,
-    //    and no option elements in the element's list of options have their selectedness set to true, then
-    if (!has_attribute(AttributeNames::multiple) && display_size() == 1 && m_number_of_selected_options == 0) {
-        // 1. Set the selectedness of the first option element in the list of options in tree order
-        //    that is not disabled, if any, to true.
-        for (auto const& option_element : m_cached_list_of_options) {
-            if (!option_element->disabled()) {
-                option_element->set_selected_internal(true);
-                break;
-            }
-        }
-
-        // 2. Set updateSelectedcontent to true.
-        should_update_selectedcontent = true;
-    }
-    // Otherwise, if element's multiple attribute is absent,
-    // and two or more option elements in element's list of options have their selectedness set to true, then:
-    else if (!has_attribute(AttributeNames::multiple) && m_number_of_selected_options >= 2) {
-        // 1. Set the selectedness of all but the last option element with its selectedness set to true
-        //    in the list of options in tree order to false.
-        GC::Ptr<HTML::HTMLOptionElement> last_selected_option;
-        u64 last_selected_option_update_index = 0;
-
-        for (auto const& option_element : m_cached_list_of_options) {
-            if (!option_element->selected())
-                continue;
-            if (!last_selected_option
-                || option_element->selectedness_update_index() > last_selected_option_update_index) {
-                last_selected_option = option_element;
-                last_selected_option_update_index = option_element->selectedness_update_index();
-            }
-        }
-
-        for (auto const& option_element : m_cached_list_of_options) {
-            if (option_element != last_selected_option)
-                option_element->set_selected_internal(false);
-        }
-
-        // 2. Set updateSelectedcontent to true.
-        should_update_selectedcontent = true;
-    }
-
-    // 4. If updateSelectedcontent is true, then run update a select's selectedcontent given element.
-    if (should_update_selectedcontent)
-        MUST(update_selectedcontent());
-
-    // AD-HOC: The selectedness setting algorithm does not itself refresh the select's fallback button text, but the
-    //         set of selected options may have changed. Run the spec's "clone selected option into select button"
-    //         algorithm so the button stays in sync.
-    clone_selected_option_into_select_button();
-
-    // AD-HOC: A change to the selected option can change whether a required select satisfies its constraints.
-    CSS::Invalidation::invalidate_style_after_validity_change(*this);
-
-    return should_update_selectedcontent;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#reset-a-select%27s-selectedness
-void HTMLSelectElement::reset_selectedness(HasChanged has_changed)
-{
-    // 1. If the result of running the selectedness setting algorithm given select is true, then set hasChanged to true.
-    // NB: Our selectedness setting algorithm already updated the selectedcontent elements if it changed anything.
-    if (update_selectedness())
-        return;
-
-    // 2. If hasChanged is false, then return.
-    if (has_changed == HasChanged::No)
-        return;
-
-    // 3. Update a select's descendant selectedcontent elements given select.
-    MUST(update_selectedcontent());
-}
-
 bool HTMLSelectElement::is_focusable() const
 {
     return enabled() && meets_focusable_area_rendering_requirements();
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#placeholder-label-option
-HTMLOptionElement* HTMLSelectElement::placeholder_label_option() const
-{
-    // If a select element has a required attribute specified, and has a display size of 1;
-    if (has_attribute(HTML::AttributeNames::required) && display_size() == 1) {
-        // and if the value of the first option element in the select element's list of options (if any) is the empty
-        // string, and that option element's parent node is the select element (and not an optgroup element), then that
-        // option is the select element's placeholder label option.
-        auto options = list_of_options();
-        if (!options.is_empty()) {
-            auto first_option_element = options[0];
-            if (first_option_element->value().is_empty() && first_option_element->parent() == this)
-                return first_option_element;
-        }
-    }
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#select-enabled-selectedcontent
-GC::Ptr<HTMLSelectedContentElement> HTMLSelectElement::enabled_selectedcontent() const
-{
-    // To get a select's enabled selectedcontent given a select element select:
-
-    // 1. If select has the multiple attribute, then return null.
-    if (has_attribute(AttributeNames::multiple))
-        return nullptr;
-
-    // 2. Let selectedcontent be the first selectedcontent element descendant of select in tree order if any such
-    //    element exists; otherwise return null.
-    GC::Ptr<HTMLSelectedContentElement> selectedcontent;
-    for_each_in_subtree_of_type<HTMLSelectedContentElement>([&](auto& element) {
-        selectedcontent = const_cast<HTMLSelectedContentElement*>(&element);
-        return TraversalDecision::Break;
-    });
-    if (!selectedcontent)
-        return nullptr;
-
-    // 3. If selectedcontent is disabled, then return null.
-    if (selectedcontent->disabled())
-        return nullptr;
-
-    // 4. Return selectedcontent.
-    return selectedcontent;
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#clear-a-select%27s-non-primary-selectedcontent-elements
-void HTMLSelectElement::clear_non_primary_selectedcontent()
-{
-    // To clear a select's non-primary selectedcontent elements, given a select element select:
-
-    // 1. Let passedFirstSelectedcontent be false.
-    bool passed_first_selectedcontent = false;
-
-    // 2. For each descendant of select's descendants in tree order that is a selectedcontent element:
-    for_each_in_subtree_of_type<HTMLSelectedContentElement>([&](auto& element) {
-        // 1. If passedFirstSelectedcontent is false, then set passedFirstSelectedcontent to true.
-        if (!passed_first_selectedcontent)
-            passed_first_selectedcontent = true;
-        // 2. Otherwise, run clear a selectedcontent given descendant.
-        else
-            element.clear_selectedcontent();
-
-        return TraversalDecision::Continue;
-    });
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#update-a-select%27s-selectedcontent
-WebIDL::ExceptionOr<void> HTMLSelectElement::update_selectedcontent()
-{
-    // To update a select's selectedcontent given a select element select:
-
-    // 1. Let selectedcontent be the result of get a select's enabled selectedcontent given select.
-    auto selectedcontent = enabled_selectedcontent();
-
-    // 2. If selectedcontent is null, then return.
-    if (!selectedcontent)
-        return {};
-
-    // 3. Let option be the first option in select's list of options whose selectedness is true,
-    //    if any such option exists, otherwise null.
-    update_cached_list_of_options();
-    GC::Ptr<HTML::HTMLOptionElement> option;
-    for (auto const& candidate : m_cached_list_of_options) {
-        if (candidate->selected()) {
-            option = candidate;
-            break;
-        }
-    }
-
-    // 4. If option is null, then run clear a selectedcontent given selectedcontent.
-    if (!option) {
-        selectedcontent->clear_selectedcontent();
-        return {};
-    }
-
-    // 5. Otherwise, run clone an option into a selectedcontent given option and selectedcontent.
-    TRY(option->clone_into_selectedcontent(*selectedcontent));
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element%3Asuffering-from-being-missing
-bool HTMLSelectElement::suffering_from_being_missing() const
-{
-    // If the element has its required attribute specified, and either none of the option elements in the select element's list of options have their selectedness
-    // set to true, or the only option element in the select element's list of options with its selectedness set to true is the placeholder label option, then the element is suffering from being
-    // missing.
-    auto selected_options = this->selected_options();
-    return has_attribute(HTML::AttributeNames::required) && (selected_options->length() == 0 || (selected_options->length() == 1 && selected_options->item(0) == placeholder_label_option()));
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:concept-fe-mutable
@@ -1083,30 +655,10 @@ bool HTMLSelectElement::renders_as_list_box() const
     return has_attribute(AttributeNames::multiple) || display_size() > 1;
 }
 
-bool HTMLSelectElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-    return first_is_one_of(name, HTML::AttributeNames::size, HTML::AttributeNames::multiple);
-}
-
-void HTMLSelectElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-
-    // AD-HOC: A list box is as tall as the number of rows its display size asks for, whatever options it holds. Its
-    //         rows are its contents, so size containment keeps that height through its contain-intrinsic-block-size.
-    if (!renders_as_list_box())
-        return;
-    auto rows = max(display_size(), 1u);
-    properties.append({ .property_id = CSS::PropertyID::ContainIntrinsicBlockSize, .value = CSS::LengthStyleValue::create(CSS::Length(rows * list_box_row_height_in_em, CSS::LengthUnit::Em)) });
-}
-
 void HTMLSelectElement::create_list_box_shadow_tree(DOM::ShadowRoot& shadow_root)
 {
     m_list_box_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
     MUST(shadow_root.append_child(*m_list_box_element));
-    shadow_root.set_slot_assignment(DOM::SlotAssignmentMode::Manual);
     m_list_box_slot = as<HTMLSlotElement>(*MUST(DOM::create_element(document(), TagNames::slot, Namespace::HTML)));
     MUST(m_list_box_element->append_child(*m_list_box_slot));
 
@@ -1121,7 +673,7 @@ void HTMLSelectElement::create_list_box_shadow_tree(DOM::ShadowRoot& shadow_root
         }),
         1, Utf16FlyString {}, &HTML::relevant_realm(*this));
     auto mousedown_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*mousedown_function, HTML::relevant_realm(*this));
-    m_list_box_element->add_event_listener_without_options(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(mousedown_callback));
+    m_list_box_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(mousedown_callback), {});
 
     update_list_box();
 }
@@ -1160,27 +712,27 @@ void HTMLSelectElement::update_list_box()
     m_list_box_options.clear();
     m_list_box_anchor_index = {};
     m_list_box_focus_index = {};
-    GC::RootVector<HTMLSlotElement::SlottableHandle> assigned;
+    GC::RootVector<GC::Ref<DOM::Node>> assigned;
     auto append_option = [&](HTMLOptionElement& option) {
-        option.update_list_box_label();
+        update_option_list_box_label(option);
         m_list_box_options.append(option);
     };
     for (auto& child : children_as_vector()) {
         if (auto* option = as_if<HTMLOptionElement>(*child)) {
-            assigned.append(GC::Ref { static_cast<DOM::Element&>(*option) });
+            assigned.append(*option);
             append_option(*option);
         } else if (auto* separator = as_if<HTMLHRElement>(*child)) {
-            assigned.append(GC::Ref { static_cast<DOM::Element&>(*separator) });
+            assigned.append(*separator);
         } else if (auto* group = as_if<HTMLOptGroupElement>(*child)) {
-            assigned.append(GC::Ref { static_cast<DOM::Element&>(*group) });
+            assigned.append(*group);
             group->for_each_in_subtree_of_type<HTMLOptionElement>([&](auto& option) {
-                if (option.nearest_select_element().ptr() == this)
+                if (option_cached_nearest_ancestor_select(option) == this)
                     append_option(option);
                 return TraversalDecision::SkipChildrenAndContinue;
             });
         }
     }
-    m_list_box_slot->assign(move(assigned));
+    DOM::RustFFI::rust_html_slot_assign(m_list_box_slot.ptr(), assigned.span());
 
     auto index_of = [&](GC::Ptr<HTMLOptionElement> option) -> Optional<size_t> {
         if (!option)
@@ -1205,7 +757,7 @@ void HTMLSelectElement::handle_list_box_mousedown(UIEvents::MouseEvent& event)
         update_list_box();
 
     auto index = m_list_box_options.find_first_index_if([&](auto const& option) { return option.ptr() == node; });
-    if (!index.has_value() || m_list_box_options[*index]->disabled())
+    if (!index.has_value() || option_is_disabled(*m_list_box_options[*index]))
         return;
 
     // NB: Pressing an option chooses it. In a multiple select, a press with Ctrl or Cmd held toggles the option, and a
@@ -1218,7 +770,7 @@ void HTMLSelectElement::handle_list_box_mousedown(UIEvents::MouseEvent& event)
     }
 
     auto& option = m_list_box_options[*index];
-    option->set_selected(!option->selected());
+    option_set_selected(*option, !option_selectedness(*option));
     m_list_box_anchor_index = *index;
     m_list_box_focus_index = *index;
     send_select_update_notifications();
@@ -1226,24 +778,23 @@ void HTMLSelectElement::handle_list_box_mousedown(UIEvents::MouseEvent& event)
 
 void HTMLSelectElement::choose_list_box_row(size_t index, bool extend)
 {
-    update_cached_list_of_options();
+    auto options = list_of_options();
     Vector<bool> was_selected;
-    for (auto const& option : m_cached_list_of_options)
-        was_selected.append(option->selected());
+    for (auto const& option : options)
+        was_selected.append(option_selectedness(*option));
 
     // NB: Set the selectedness and dirtiness of each option directly, then run the selectedness setting algorithm
     //     once, instead of letting every option ask for a reset.
     auto set_selectedness = [](HTMLOptionElement& option, bool selected) {
-        option.set_selected_internal(selected);
-        option.m_dirty = true;
+        DOM::RustFFI::rust_html_option_choose(&option, selected);
     };
-    for (auto const& option : m_cached_list_of_options)
+    for (auto const& option : options)
         set_selectedness(*option, false);
     if (extend && m_list_box_anchor_index.has_value()) {
         auto first = min(*m_list_box_anchor_index, index);
         auto last = max(*m_list_box_anchor_index, index);
         for (size_t i = first; i <= last; ++i) {
-            if (!m_list_box_options[i]->disabled())
+            if (!option_is_disabled(*m_list_box_options[i]))
                 set_selectedness(*m_list_box_options[i], true);
         }
     } else {
@@ -1258,8 +809,8 @@ void HTMLSelectElement::choose_list_box_row(size_t index, bool extend)
     m_list_box_options[index]->scroll_into_view(scroll_options, nullptr);
 
     bool changed = false;
-    for (size_t i = 0; i < m_cached_list_of_options.size(); ++i) {
-        if (m_cached_list_of_options[i]->selected() != was_selected[i])
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (option_selectedness(*options[i]) != was_selected[i])
             changed = true;
     }
     if (changed)
@@ -1277,7 +828,7 @@ bool HTMLSelectElement::handle_list_box_key(UIEvents::KeyCode key, u32 modifiers
     Optional<size_t> current = m_list_box_focus_index;
     if (!current.has_value()) {
         for (size_t i = 0; i < m_list_box_options.size(); ++i) {
-            if (m_list_box_options[i]->selected()) {
+            if (option_selectedness(*m_list_box_options[i])) {
                 current = i;
                 break;
             }
@@ -1286,7 +837,7 @@ bool HTMLSelectElement::handle_list_box_key(UIEvents::KeyCode key, u32 modifiers
 
     auto is_choosable = [&](size_t i) {
         auto const& option = *m_list_box_options[i];
-        return !option.disabled() && !option.get_client_rects().is_empty();
+        return !option_is_disabled(option) && !option.get_client_rects().is_empty();
     };
     Optional<size_t> target;
     switch (key) {

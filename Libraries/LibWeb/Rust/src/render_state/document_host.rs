@@ -81,6 +81,8 @@ pub struct DocumentHost {
     /// The compositor animations the document's effects published in the current update pass, which the host hands
     /// the render state as the pass ends.
     compositor_animations: RefCell<Vec<VisualAnimation>>,
+    /// Whether the visual context tree currently holds any published compositor animations.
+    has_published_compositor_animations: Cell<bool>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -211,6 +213,7 @@ impl DocumentHost {
             fresh_transition_sample: Cell::default(),
             absolute_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
+            has_published_compositor_animations: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_images: RefCell::default(),
@@ -607,7 +610,7 @@ impl DocumentHost {
     /// waiting for that one's.
     pub(crate) fn seal_clock_plan(&self, plan: Option<ClockPlan>, update: u64) {
         if super::clock::hover::logs_hover() {
-            eprintln!(
+            ak::warnln!(
                 "{} hover lane: host frame of the update hovers {:?}",
                 super::clock::hover::log_time(),
                 self.hover_target.get().map(StyleNodeID::raw)
@@ -948,7 +951,7 @@ impl DocumentHost {
             self.lane_move.set(None);
         }
         if super::clock::hover::logs_hover() {
-            eprintln!(
+            ak::warnln!(
                 "{} hover lane: host takes in what the lanes did: moved {}, presented {presented}, {} steps to adopt, newest pointer {:?}",
                 super::clock::hover::log_time(),
                 self.lane_move.get().is_some(),
@@ -1549,6 +1552,14 @@ impl DocumentHost {
     /// Ends the current update pass of the document's compositor animations, answering what its effects published.
     pub(crate) fn take_compositor_animations(&self) -> Vec<VisualAnimation> {
         self.compositor_animations.take()
+    }
+
+    pub(crate) fn has_published_compositor_animations(&self) -> bool {
+        self.has_published_compositor_animations.get()
+    }
+
+    pub(crate) fn set_has_published_compositor_animations(&self, value: bool) {
+        self.has_published_compositor_animations.set(value);
     }
 
     /// What the document keeps of its recordings.

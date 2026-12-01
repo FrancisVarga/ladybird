@@ -7,13 +7,13 @@
  */
 
 #include <AK/ScopeGuard.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
@@ -22,7 +22,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/AudioTrackList.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -48,10 +47,8 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLVideoElement);
-
-HTMLVideoElement::HTMLVideoElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLMediaElement(document, move(qualified_name))
+HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
+    : HTMLMediaElement(prefix)
 {
 }
 
@@ -148,11 +145,6 @@ void HTMLVideoElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
         if (!old_value.has_value() && value.has_value())
             run_disable_picture_in_picture_steps();
     }
-}
-
-CSS::ElementBoxKind HTMLVideoElement::box_kind() const
-{
-    return CSS::ElementBoxKind::Video;
 }
 
 void HTMLVideoElement::set_intrinsic_video_dimensions(Optional<Gfx::Size<u32>> dimensions)

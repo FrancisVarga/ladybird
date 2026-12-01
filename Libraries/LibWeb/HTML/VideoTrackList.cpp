@@ -43,6 +43,16 @@ void VideoTrackList::add_track(GC::Ref<VideoTrack> video_track)
         m_media_element->update_representation();
 }
 
+bool VideoTrackList::remove_track(VideoTrack& video_track)
+{
+    if (!m_video_tracks.remove_first_matching([&](auto const& entry) { return entry.ptr() == &video_track; }))
+        return false;
+    video_track.remove_video_track_list({}, *this);
+    if (m_media_element)
+        m_media_element->update_representation();
+    return true;
+}
+
 void VideoTrackList::remove_all_tracks()
 {
     for (auto& video_track : m_video_tracks) {

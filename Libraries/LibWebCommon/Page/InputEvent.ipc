@@ -40,6 +40,7 @@ struct Web::WheelGestureMark {
     u64 gesture_id;
     bool lasts_until_fingers_lift;
     u64 step_number;
+    bool left_to_ui;
 }
 
 [ExistingCpp]
@@ -55,6 +56,7 @@ struct Web::KeyEvent {
     u64 id;
     Vector<Web::TextEditingCommand> editing_commands;
     bool native_editing_binding_resolved;
+    Web::UIEvents::KeyCode physical_key;
 }
 
 [ExistingCpp]

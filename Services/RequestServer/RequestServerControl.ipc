@@ -9,6 +9,9 @@
 
 endpoint RequestServerControl
 {
+    // The top-level site a per-site RequestServer serves. The UI process sends it before anything else, rather than on
+    // the command line, where any local process could read it.
+    set_top_level_site(Utf16String top_level_site) =|
 
     // The client IDs let the UI process tell whose cookies a client may use.
     connect_new_client(::RequestServer::IsPrivate is_private, ::RequestServer::SiteBinding site_binding) => (IPC::TransportHandle handle, int client_id)
@@ -42,6 +45,7 @@ endpoint RequestServerControl
     remove_cache_entries_accessed_before(UnixDateTime before) =|
 
     retrieved_http_cookie(int client_id, u64 request_id, ::RequestServer::RequestType request_type, u64 cookie_request_id, String cookie) =|
+    looked_up_known_hsts_host(int client_id, u64 lookup_id, bool is_known) =|
     stored_response_cookies_and_hsts_policy(int client_id, u64 request_id, u64 store_request_id) =|
     // The addresses that the system resolver found for a name, or nothing if the lookup failed.
     resolved_host_with_system_resolver(u64 resolution_id, Optional<Vector<ByteString>> addresses) =|

@@ -160,9 +160,15 @@ def indexed_property_getter_call(interface: Interface) -> Optional[str]:
         "CSSUnparsedValue": "token_at",
         "CSSKeyframesRule": "item",
     }
+    # NB: HTMLFormElement is a shell, whose indexed properties a free function in HTMLFormElementInlines.h finds.
+    if interface.name == "HTMLFormElement":
+        return f"HTML::form_item(impl, {index_argument})"
+    # NB: libweb_rust finds the indexed properties of a select element, which a free function in HTMLSelectElement.h
+    #     asks it for.
+    if interface.name == "HTMLSelectElement":
+        return f"HTML::select_item(impl, {index_argument})"
     method_name = idl_implementation_cpp_name(operation) or method_name_by_interface.get(interface.name, "item")
-    receiver = "const_cast<HTML::HTMLSelectElement&>(impl)" if interface.name == "HTMLSelectElement" else "impl"
-    return f"{receiver}.{method_name}({index_argument})"
+    return f"impl.{method_name}({index_argument})"
 
 
 def indexed_property_getter_value_mode(interface: Interface) -> str:
@@ -287,8 +293,12 @@ def indexed_property_setter_call(interface: Interface, operation: SpecialOperati
         return f"impl.{idl_implementation_cpp_name(operation)}(index, {value_name})"
     if hook_name == "set_value_of_indexed_property":
         return f"impl.set_value_of_indexed_property(index, {value_name})"
-    if interface.name in ("HTMLOptionsCollection", "HTMLSelectElement"):
-        return f"impl.set_value_of_indexed_property(index, {value_name})"
+    # NB: libweb_rust sets the indexed properties of an options collection and of its select element, which a free
+    #     function in HTMLOptionsCollection.h has it do.
+    if interface.name == "HTMLOptionsCollection":
+        return f"HTML::set_value_of_indexed_property_of_options(impl.select(), index, {value_name})"
+    if interface.name == "HTMLSelectElement":
+        return f"HTML::set_value_of_indexed_property_of_options(impl, index, {value_name})"
     if interface.name in ("SVGLengthList", "SVGNumberList", "SVGPointList", "SVGStringList", "SVGTransformList"):
         return f"impl.replace_item({value_name}, index)"
     return f"impl.{hook_name}(index, {value_name})"
@@ -346,6 +356,7 @@ def write_indexed_property_setter_implementation(
 
     if interface.name in ("HTMLOptionsCollection", "HTMLSelectElement"):
         includes.add("LibWeb/DOM/Element.h")
+        includes.add("LibWeb/HTML/HTMLOptionsCollection.h")
         conversion = to_idl_value(
             OperationParameter(
                 "idl_value", IDLType("Element", True), extended_attributes=value_parameter.extended_attributes
@@ -505,7 +516,7 @@ def write_named_item_value_implementation(
         value_source_by_interface = {
             "HTMLAllCollection": "impl.named_item(name)",
             "HTMLFormControlsCollection": "impl.named_item_or_radio_node_list(name)",
-            "HTMLFormElement": "impl.named_item_or_radio_node_list(name)",
+            "HTMLFormElement": "HTML::form_named_item_or_radio_node_list(impl, name)",
         }
         out.write(
             f"""{legacy_platform_object_function_signature(interface, "named_item_value")}
@@ -806,9 +817,14 @@ def write_indexed_property_getter(
 """
     )
     write_operation_parameter_conversions(out, operation.parameters, includes, context)
+    call = f"idl_object->{idl_implementation_cpp_name(operation)}({parameter_name})"
+    # NB: libweb_rust finds the indexed properties of a select element, which a free function in HTMLSelectElement.h
+    #     asks it for.
+    if interface.name == "HTMLSelectElement":
+        call = f"HTML::select_item(*idl_object, {parameter_name})"
     out.write(
         f"""
-    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({parameter_name}); }}));
+    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));
     return {to_javascript_value(operation.return_type, "R", includes, context, getter_realm_argument)};
 }}
 
@@ -850,9 +866,10 @@ def write_named_property_getter(
 """
     )
     write_operation_parameter_conversions(out, operation.parameters, includes, context)
+    call = f"idl_object->{idl_implementation_cpp_name(operation)}({parameter_name})"
     out.write(
         f"""
-    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({parameter_name}); }}));
+    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));
     return {to_javascript_value(operation.return_type, "R", includes, context, getter_realm_argument)};
 }}
 

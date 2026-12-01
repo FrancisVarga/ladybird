@@ -9,6 +9,7 @@
 pub mod character_types;
 mod column;
 mod fast_hash;
+pub mod format;
 mod generic_lexer;
 pub mod math;
 pub mod perf_map;
@@ -74,6 +75,7 @@ const _: () = assert!(std::mem::offset_of!(Utf16StringDataHeader, hash) == 12);
 const _: () = assert!(std::mem::offset_of!(Utf16StringDataHeader, flags) == 16);
 
 /// A borrowed view of an `AK::Utf16String` or `AK::Utf16FlyString`.
+#[derive(Clone, Copy)]
 pub enum Utf16StringUnits<'a> {
     /// One byte per code unit, all of them ASCII.
     Ascii(&'a [u8]),
@@ -381,6 +383,18 @@ impl Utf16String {
 
     pub fn to_ascii_lowercase(&self) -> Self {
         match self.as_units() {
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units)
+                if !units.iter().any(u8::is_ascii_uppercase) =>
+            {
+                self.clone()
+            }
+            Utf16StringUnits::Ascii(units) if units.len() < size_of::<usize>() => {
+                let mut bytes = [0; size_of::<usize>()];
+                let bytes = &mut bytes[..units.len()];
+                bytes.copy_from_slice(units);
+                bytes.make_ascii_lowercase();
+                Self::from_short_ascii(bytes)
+            }
             Utf16StringUnits::Ascii(units) => Self::from_ascii(&units.to_ascii_lowercase()),
             Utf16StringUnits::Latin1(units) => Self::from_latin1(&units.to_ascii_lowercase()),
             Utf16StringUnits::Utf16(units) => Self::from_utf16(
@@ -398,6 +412,7 @@ impl Utf16String {
     /// Creates a string in AK's native representation from the Latin-1 bytes of `pieces` one after the other, which
     /// add up to `length` bytes, copying each piece into the string's storage directly. `is_ascii` tells whether
     /// every byte is ASCII.
+    #[inline]
     pub fn from_latin1_concatenation<'a>(
         length: usize,
         is_ascii: bool,

@@ -75,7 +75,6 @@ unsafe extern "C" fn on_id(id: *mut c_void, bytes: ak::Span<'_, u8>) {
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#environment-settings-object
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CppEnvironmentSettingsObject(CppCell);
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
@@ -99,6 +98,14 @@ pub(crate) fn current_settings_object(vm: &Vm) -> CppEnvironmentSettingsObject {
 }
 
 impl CppEnvironmentSettingsObject {
+    /// # Safety
+    ///
+    /// `environment` must be a live environment settings object.
+    pub(crate) unsafe fn from_raw(environment: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live environment settings object.
+        Self(unsafe { CppCell::from_raw(environment) })
+    }
+
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }

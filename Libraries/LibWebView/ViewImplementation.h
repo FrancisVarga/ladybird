@@ -79,6 +79,7 @@
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageBackingStores.h>
+#include <LibWebView/PasskeyPrompts.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/Settings.h>
@@ -106,6 +107,13 @@ enum class PermissionPromptKind : u8 {
     SystemDeniedNotice,
 };
 
+// A device the user may choose for what a site asks to use, e.g. one of several cameras.
+struct PermissionPromptDevice {
+    ByteString id;
+    String label;
+    bool is_default { false };
+};
+
 // What the UI shows the user when a site asks for a permission. The origin is the top-level one the decision is kept
 // for; a file: page has none worth showing, so the prompt names it as a file instead.
 struct PermissionPromptRequest {
@@ -114,6 +122,8 @@ struct PermissionPromptRequest {
     bool is_file { false };
     bool show_os_hint { false };
     PermissionPromptKind kind { PermissionPromptKind::Question };
+    // The devices the user is offered a choice of, where there is more than one and the site has not named its own.
+    Vector<PermissionPromptDevice> devices {};
 
     bool is_same_request_as(PermissionPromptRequest const& other) const
     {
@@ -122,6 +132,7 @@ struct PermissionPromptRequest {
 };
 
 using PermissionPromptCallback = Function<void(Web::Permissions::PromptOutcome)>;
+using PasskeyChoiceCallback = Function<void(Optional<u32>)>;
 
 // One permission as the site information panel shows it for the site a view shows.
 struct SitePermissionRow {
@@ -173,6 +184,8 @@ public:
     void show_microphone_denied_notice();
     // The UI calls this each time a prompt comes up on screen.
     void did_show_permission_prompt(PermissionPromptRequest const&);
+    // The user allowed the request with this one of the devices its prompt offered. Said ahead of the answer.
+    void did_choose_permission_prompt_device(PermissionPromptRequest const&, ByteString const& device_id);
 
     // The system answers with answer when it's asked, which it is while authorization is NotDetermined. A held answer
     // waits for release_system_microphone_answer_for_testing().
@@ -461,7 +474,7 @@ public:
     void set_editing_history_state(bool can_undo, bool can_redo);
     bool can_undo() const { return m_can_undo; }
     bool can_redo() const { return m_can_redo; }
-    void find_in_page(Utf16String const& query, CaseSensitivity = CaseSensitivity::CaseInsensitive, bool highlight_all_matches = false);
+    void find_in_page(Utf16String const& query, CaseSensitivity = CaseSensitivity::CaseInsensitive);
     void find_in_page_next_match();
     void find_in_page_previous_match();
     void find_in_page_end();
@@ -596,6 +609,9 @@ public:
     // The tab captures while the AudioServer holds a capture stream for any page of it.
     void update_microphone_capture(Badge<WebContentPage>) { update_microphone_capture(); }
     bool is_capturing_audio() const { return m_tab_indicators.is_active(TabIndicator::UsingMicrophone); }
+    // The tab captures video while the CameraServer holds a capture stream for any page of it.
+    void update_camera_capture(Badge<WebContentPage>) { update_camera_capture(); }
+    bool is_capturing_video() const { return m_tab_indicators.is_active(TabIndicator::UsingCamera); }
 
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
     Vector<bool> const& playing_audio_indicator_transitions() const { return m_playing_audio_indicator_transitions; }
@@ -716,8 +732,8 @@ public:
     Function<void(Optional<JsonObject>)> on_received_current_grid;
     Function<void(Optional<JsonObject>)> on_received_current_flexbox;
     Function<void(JsonObject)> on_received_accessibility_tree;
-    Function<void(u64 sequence, Vector<AccessibilityNodeData>)> on_accessibility_tree_received;
-    Function<void(u64 base_sequence, u64 sequence, AccessibilityTreeDelta)> on_accessibility_tree_changed;
+    Function<void(u64 sequence, EncodedAccessibilityTree)> on_accessibility_tree_received;
+    Function<void(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta)> on_accessibility_tree_changed;
     Function<void(i64)> on_accessibility_focus_changed;
     Function<void(Web::UniqueNodeID)> on_received_hovered_node_id;
     Function<void(Mutation)> on_dom_mutation_received;
@@ -755,6 +771,24 @@ public:
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
     Function<void(PermissionPromptRequest const&)> on_cancel_permission_prompt;
+    // Asks the user to choose among the options of a WebAuthn ceremony for the Relying Party: the accounts of the
+    // passkeys to sign in with, or the authenticators to create a passkey on. The answer is the index of one, or
+    // nothing when the user chooses none. With no accounts, there is no passkey for the Relying Party, which the
+    // user is told before the answer of nothing.
+    Function<void(PasskeyChoiceKind, String const& rp_id, Vector<Utf16String> const& options, PasskeyChoiceCallback)> on_request_passkey_choice;
+    // Tells the user to connect and touch a security key, until the prompt is dismissed. The answer comes only when
+    // the user cancels. With a QR code, which has a byte for each module of its square, the user can scan the code
+    // with a phone instead.
+    Function<void(SecurityKeyPromptKind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel)> on_request_security_key_prompt;
+    // Tells the user in that prompt how far the ceremony is with a phone.
+    Function<void(PhonePromptState)> on_update_phone_prompt;
+    // Takes away what the user is being shown or asked for a WebAuthn ceremony, when it went on or ended without the
+    // user. A question that is open then has no answer. A message stays.
+    Function<void()> on_dismiss_passkey_prompt;
+    // Asks the user for the PIN that the reason names, of their security key or of the passkeys that the browser
+    // keeps. The answer is nothing when the user gives none.
+    Function<void(PinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> on_request_pin;
+    Function<void(PasskeyMessage, String const& rp_id)> on_show_passkey_message;
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
@@ -785,6 +819,7 @@ public:
 
     void did_request_spell_check(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text);
     void did_request_writing_suggestion(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text, u32 caret_offset);
+    void did_request_text_replacement(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text);
     void reset_spell_checking();
     void did_request_link_context_menu(Badge<WebContentPage>, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, Optional<u64> text_fragment_generation_id);
     void did_generate_text_fragment_url(u64 request_id, Optional<URL::URL>);
@@ -950,6 +985,7 @@ protected:
     void reset_page_media_state();
     void update_audibility();
     void update_microphone_capture();
+    void update_camera_capture();
 
     // A navigation to make again on reload: one the user stopped before its document was activated, or one a crash cut
     // short. It's made again from the source it was first made from, when it has one (a javascript: URL has none).
@@ -963,7 +999,7 @@ protected:
     struct CrashState;
     void handle_web_content_process_crash(WebContentCrashReason);
     void did_save_crash_report(ByteString report_name);
-    void respawn_web_content_process_after_crash();
+    [[nodiscard]] bool respawn_web_content_process_after_crash();
     void prepare_for_navigation_after_crash(Optional<NavigationToRetry> navigation_to_retry = {});
     void set_crash_state(Optional<CrashState>);
 
@@ -984,6 +1020,7 @@ protected:
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<bool>> select_word_for_dictionary_lookup(Gfx::IntPoint widget_position);
     void reject_pending_selection_requests();
+    void finish_closing_browsing_context();
 
     String m_window_handle;
     NonnullOwnPtr<PageBackingStores> m_backing_stores { make<PageBackingStores>() };
@@ -1131,6 +1168,10 @@ protected:
     };
     Queue<PendingExternalURLRequest> m_pending_external_url_requests;
     ExternalURLRequestPolicy m_external_url_request_policy;
+    // How many text replacement requests the page may still make: one for each character that can end a word the user
+    // typed, so a page can't ask about text the user didn't type.
+    size_t m_text_replacement_requests_allowed { 0 };
+    void allow_text_replacement_request_for(u32 typed_code_point);
     bool m_external_url_confirmation_pending { false };
 
     RefPtr<Core::Timer> m_backing_store_shrink_timer;

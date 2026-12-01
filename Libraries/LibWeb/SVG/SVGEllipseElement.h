@@ -13,7 +13,6 @@ namespace Web::SVG {
 
 class SVGEllipseElement final : public SVGGeometryElement {
     WEB_WRAPPABLE(SVGEllipseElement, SVGGeometryElement);
-    GC_DECLARE_ALLOCATOR(SVGEllipseElement);
 
 public:
     virtual ~SVGEllipseElement() override = default;
@@ -35,16 +34,7 @@ public:
     REFLECT_ANIMATED_LENGTH_ATTRIBUTE(ry, Vertical, SVGLengthValue::number(0));
 
 private:
-    virtual bool is_svg_ellipse_element() const final { return true; }
-
-    SVGEllipseElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGEllipseElement(DOM::RustMadePrefix);
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGEllipseElement>() const { return is_svg_ellipse_element(); }
 
 }

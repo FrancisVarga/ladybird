@@ -22,6 +22,9 @@ pub(crate) mod async_iterable;
 pub(crate) mod callback;
 pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
+pub(crate) mod dom_event_target;
+pub(crate) mod dom_node;
+pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
 pub(crate) mod event_target;
 #[cfg(web_idl_bindings)]
@@ -34,6 +37,8 @@ pub(crate) mod maplike;
 pub(crate) mod new_global_object;
 pub(crate) mod promise;
 pub(crate) mod realm_data;
+#[cfg(web_idl_bindings)]
+pub(crate) mod reflection;
 pub(crate) mod services;
 pub(crate) mod setlike;
 pub(crate) mod structured_data;
@@ -57,7 +62,7 @@ use crate::bindings::services::{
 pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> R) -> R {
     // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
     // SAFETY: The bindings run on the main thread.
-    unsafe { web_bindings_push_element_queue() };
+    let reactions_stack = unsafe { web_bindings_push_element_queue() };
 
     // 2. Run the originally-specified steps for this construct, catching any exceptions. If the steps return a value,
     //    let value be the returned value. If they throw an exception, let exception be the thrown exception.
@@ -66,7 +71,7 @@ pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> 
     // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
     // 4. Invoke custom element reactions in queue.
     // SAFETY: The bindings run on the main thread, and the queue is the one this function pushed.
-    unsafe { web_bindings_pop_element_queue_and_invoke_reactions() };
+    unsafe { web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack) };
 
     // 5. If an exception exception was thrown by the original steps, rethrow exception.
     // 6. If a value value was returned from the original steps, return value.

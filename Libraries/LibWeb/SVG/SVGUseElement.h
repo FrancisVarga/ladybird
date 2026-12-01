@@ -19,7 +19,6 @@ class SVGUseElement final
     : public SVGGraphicsElement
     , public SVGURIReferenceMixin<SupportsXLinkHref::Yes> {
     WEB_WRAPPABLE(SVGUseElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGUseElement);
 
 public:
     virtual ~SVGUseElement() override = default;
@@ -50,7 +49,7 @@ public:
     GC::Ptr<SVGElement> instance_root() const;
 
 private:
-    SVGUseElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGUseElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void visit_edges(Cell::Visitor&) override;
@@ -59,10 +58,6 @@ private:
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    virtual bool is_svg_use_element() const override { return true; }
-
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     virtual bool needs_preparation_for_style_computation() const override { return m_reclone_pending; }
     virtual void prepare_for_style_computation() override;
@@ -102,12 +97,5 @@ private:
 public:
     using DocumentUseElementList = IntrusiveList<&SVGUseElement::m_list_node>;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGUseElement>() const { return is_svg_use_element(); }
 
 }

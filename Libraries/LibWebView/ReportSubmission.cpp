@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/Array.h>
+#include <AK/CharacterTypes.h>
 #include <AK/Hex.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -24,6 +26,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ReportSubmission.h>
+#include <LibWebView/SystemDescription.h>
 
 namespace WebView {
 
@@ -75,19 +78,27 @@ void ReportSubmission::Contents::add_build_information(StringView platform, Stri
     add_text("build_configuration"sv, "text"sv, build_configuration);
 }
 
+static StringView report_line(StringView report_text, StringView name)
+{
+    for (auto line : report_text.split_view('\n')) {
+        if (line.starts_with(name) && line.substring_view(name.length()).starts_with(": "sv))
+            return line.substring_view(name.length() + 2);
+    }
+    return {};
+}
+
 void ReportSubmission::Contents::add_platform_features(StringView report_text)
 {
-    auto header = [&](StringView name) -> StringView {
-        for (auto line : report_text.split_view('\n')) {
-            if (line.starts_with(name) && line.substring_view(name.length()).starts_with(": "sv))
-                return line.substring_view(name.length() + 2);
-        }
-        return {};
-    };
-    if (auto features = JsonValue::from_string(header("Platform features"sv)); !features.is_error() && features.value().is_array())
+    if (auto features = JsonValue::from_string(report_line(report_text, "Platform features"sv)); !features.is_error() && features.value().is_array())
         add("platform_features"sv, "platform_features"sv, features.release_value());
-    add_text("gpu_device"sv, "text"sv, header("GPU device"sv));
-    add_text("gpu_driver"sv, "text"sv, header("GPU driver"sv));
+    add_text("gpu_device"sv, "text"sv, report_line(report_text, "GPU device"sv));
+    add_text("gpu_driver"sv, "text"sv, report_line(report_text, "GPU driver"sv));
+}
+
+void ReportSubmission::Contents::add_system_details(StringView report_text)
+{
+    for (auto const& field : reported_system_fields)
+        add_text(field.key, "text"sv, report_line(report_text, field.name));
 }
 
 ByteString ReportSubmission::build_manifest(Contents const& contents, ReadonlySpan<Attachment> attachments)
@@ -174,6 +185,24 @@ static Optional<u64> solve_challenge(ByteString const& token, u64 expected_work,
 static bool is_transient_status(u32 status)
 {
     return status == 408 || status == 409 || status == 429 || (status >= 500 && status < 600);
+}
+
+// The server says why it refused a request in an "error" member. It is shown to the user, so only a short line of
+// printable text is taken from it.
+static Optional<String> server_error_reason(ReadonlyBytes body)
+{
+    static constexpr size_t maximum_reason_length = 200;
+
+    auto response = parse_json_object(StringView { body });
+    if (!response.has_value())
+        return {};
+    auto reason = response->get_string("error"sv);
+    if (!reason.has_value())
+        return {};
+    auto text = reason->bytes_as_string_view().trim_whitespace();
+    if (text.is_empty() || text.length() > maximum_reason_length || !all_of(text, is_ascii_printable))
+        return {};
+    return to_string(text);
 }
 
 // Only a delay in seconds is honored. A date falls back to the regular delay between attempts.
@@ -345,10 +374,7 @@ void ReportSubmission::solve_proof(ByteString token, u64 expected_work)
             main_thread_event_loop = Core::EventLoop::current_weak(), attempt = m_attempt, token = move(token),
             expected_work]() mutable -> intptr_t {
             auto nonce = solve_challenge(token, expected_work, cancelled);
-            auto event_loop = main_thread_event_loop->take();
-            if (!event_loop)
-                return 0;
-            event_loop->deferred_invoke(
+            main_thread_event_loop->deferred_invoke(
                 [weak_this = move(weak_this), attempt, token = move(token), nonce]() mutable {
                     auto self = weak_this.strong_ref();
                     if (!self || self->m_attempt != attempt || self->m_proof_cancelled.load())
@@ -505,7 +531,11 @@ void ReportSubmission::did_receive_response(StringView activity, bool had_networ
         return;
     }
     if (*response_code < 200 || *response_code >= 300) {
-        fail(MUST(String::formatted("Report server returned {} while {}.", *response_code, activity)),
+        auto reason = server_error_reason(body);
+        auto message = reason.has_value()
+            ? MUST(String::formatted("Report server returned {} while {}: {}.", *response_code, activity, *reason))
+            : MUST(String::formatted("Report server returned {} while {}.", *response_code, activity));
+        fail(move(message),
             is_transient_status(*response_code) ? ShouldRetry::Yes : ShouldRetry::No,
             retry_after_ms(response_headers));
         return;

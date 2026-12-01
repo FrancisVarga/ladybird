@@ -8,7 +8,7 @@ use core::cell::Cell;
 use core::ops::Deref;
 
 use ak::Utf16String;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::embedding::host::host_object::host_object_has_impure_lookup_internal_methods;
 use crate::gc::class::{Class, ExternalMemorySize, GcCell, define_cell};
@@ -251,9 +251,11 @@ pub struct Promise {
     /// Whether something may resolve the promise: resolving functions CreateResolvingFunctions made for it, or the
     /// direct resolve() of a promise nothing else resolves.
     has_resolver: Cell<bool>,
-    result: Cell<Value>,                                    // [[PromiseResult]]
+    result: Cell<Value>, // [[PromiseResult]]
+    #[gc(owned = "only the mutator changes the reactions, and only the promise's destructor frees them")]
     fulfill_reactions: GcRefCell<Vec<Gc<PromiseReaction>>>, // [[PromiseFulfillReactions]]
-    reject_reactions: GcRefCell<Vec<Gc<PromiseReaction>>>,  // [[PromiseRejectReactions]]
+    #[gc(owned = "only the mutator changes the reactions, and only the promise's destructor frees them")]
+    reject_reactions: GcRefCell<Vec<Gc<PromiseReaction>>>, // [[PromiseRejectReactions]]
 }
 
 define_cell!(

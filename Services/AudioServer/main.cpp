@@ -18,12 +18,17 @@
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #include <LibSandbox/ConnectBroker.h>
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     int crash_report_fd = -1;
@@ -44,7 +49,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(is_headless, "Discard the mixed output instead of playing it", "headless");
     args_parser.parse(arguments);
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "AudioServer"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-audio"sv));
 
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())

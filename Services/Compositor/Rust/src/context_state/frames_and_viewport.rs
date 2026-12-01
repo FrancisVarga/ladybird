@@ -144,7 +144,7 @@ impl ContextState {
         );
         FirstWheelStepRouteForTesting {
             route: self.async_scroll_tree.route_first_wheel_step(
-                self.wheel_gesture_routing.admission(),
+                self.wheel_gesture_routing.routing_refusal(),
                 self.scene.visual_context_tree_for_compositing(),
                 &self.scroll_state_snapshot,
                 position,
@@ -159,12 +159,10 @@ impl ContextState {
     pub fn scroll_state_for_testing(&self, scroller: AsyncScrollNodeStableID) -> String {
         let mut scroll_state = JsonWriter(async_scrolling_state_to_json(self.async_scroll_tree.state()));
         scroll_state.0.pop();
-        let admission = self.wheel_gesture_routing.admission();
-        let admission_name = if admission == WheelRoutingAdmission::Accepted {
-            "accepted".to_string()
-        } else {
-            input_routing_decision_for_wheel_step_not_admitted_by(admission).name()
-        };
+        let admission_name = self
+            .wheel_gesture_routing
+            .routing_refusal()
+            .map_or_else(|| "accepted".to_string(), |refusal| refusal.name());
         scroll_state.key("wheelRoutingAdmission");
         scroll_state.string(&admission_name);
         if let Some(index) = self.async_scroll_tree.scroll_node_index_for_stable_id(scroller)
@@ -397,7 +395,7 @@ impl ContextState {
             .asks_for_display_list_where_scrolled(&ShownOfDisplayList {
                 display_list_id: display_list.id(),
                 window,
-                visual_context_tree: visual_context_tree.as_arc(),
+                visual_context_tree,
                 scroll_state_snapshot: &self.scroll_state_snapshot,
                 viewport_size: self.viewport_size,
             });
@@ -583,6 +581,7 @@ impl ContextState {
                 stable_node_id,
                 compositor_scroll_offset,
                 last_relative_scroll_delta,
+                device_pixels_per_css_pixel: self.async_scroll_tree.device_pixels_per_css_pixel(),
                 visual_viewport_scale,
                 applied_scroll_request_id: self
                     .applied_scroll_request_ids

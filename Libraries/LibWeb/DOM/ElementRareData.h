@@ -30,7 +30,6 @@ struct Element::RareData
     GC::Ptr<CSS::StylePropertyMap> attribute_style_map;
     GC::Ptr<DOMTokenList> class_list;
     GC::Ptr<DOMTokenList> part_list;
-    GC::Ptr<NamedNodeMap> attribute_map;
     mutable OwnPtr<PseudoElementData> pseudo_element_data;
     CustomHighlightStyles custom_highlight_styles;
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;
@@ -85,7 +84,6 @@ struct Element::RareData
     // The edges the most recent relative scroll of this element's scrolling box went toward, as scroll-state(scrolled)
     // reads them.
     u8 last_relative_scroll_direction { 0 };
-    Fullscreen::RequestType fullscreen_request_type { Fullscreen::RequestType::Standard };
 
     // https://w3c.github.io/webappsec-csp/#is-element-nonceable
     // AD-HOC: We need to know the element had a duplicate attribute when it was created from the HTML parser.

@@ -7,13 +7,13 @@
 use core::ops::Deref;
 
 use hashbrown::HashMap;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::gc::weak_container::WeakContainer;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -31,7 +31,7 @@ struct WeakMapValues(HashMap<Gc<CellHeader>, Value, foldhash::fast::RandomState>
 //         remove_dead_cells() once they die, together with their values, which then also hands the slots of the
 //         surviving entries to a collection that moves cells.
 unsafe impl Trace for WeakMapValues {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for (&key, value) in &self.0 {
             // SAFETY: See above.
             unsafe { visitor.visit_ephemeron_without_pinning(key, value) };
@@ -62,9 +62,7 @@ define_cell!(
 
 impl ExternalMemorySize for WeakMap {
     fn external_memory_size(&self) -> usize {
-        self.base
-            .external_memory_size()
-            .saturating_add(self.values.borrow().0.allocation_size())
+        self.values.borrow().0.allocation_size()
     }
 }
 

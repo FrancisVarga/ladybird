@@ -20,7 +20,7 @@ use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::ink_overflow::{InkOverflow, ScopeInkBound, own_ink_overflow, scope_ink_bound};
 use crate::painting::paint_order_plan::PaintScope;
 use crate::painting::paint_read::GeometryRead;
-use crate::painting::visual_context::{ClipNodeData, VisualContextTree, WorldTransforms};
+use crate::painting::visual_context::{ClipNodeData, SpatialNodeTransforms, VisualContextTree, WorldTransforms};
 use crate::painting::{node_painting, style_queries};
 use libgfx_rust::{FloatRect, IntRect};
 use smallvec::SmallVec;
@@ -190,7 +190,7 @@ impl InkBoundsAudit {
                 .zip(counts)
                 .map(|(name, count)| format!("{name}={count}"))
                 .collect();
-            eprintln!("Paint ink bounds audit: {}", summary.join(" "));
+            ak::warnln!("Paint ink bounds audit: {}", summary.join(" "));
         }
     }
 }
@@ -302,10 +302,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 }
                 Some(bounding_rect) if !bounding_rect.is_empty() && !estimate_device.contains_rect(bounding_rect) => {
                     panic!(
-                        "Paint ink bounds violation: {kind:?} of {:?} {owner:?}, border box {:?}, recorded {} {:?} outside own estimate {:?} (device pixels, including 2px comparison slack; CSS estimate {:?})",
+                        "Paint ink bounds violation: {kind:?} of {:?} {owner:?}, border box {:?}, recorded {:?} {:?} outside own estimate {:?} (device pixels, including 2px comparison slack; CSS estimate {:?})",
                         self.source.node_kind_if_live(owner),
                         crate::painting::paintable_geometry::absolute_border_box_rect(self.source, owner),
-                        header.command_type.name(),
+                        header.command_type,
                         bounding_rect,
                         estimate_device,
                         estimate.rect
@@ -492,7 +492,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             {
                 return;
             }
-            require_inside_open_scopes(&header.command_type.name(), bounding_rect, runs[run_index].context);
+            require_inside_open_scopes(&header.command_type, bounding_rect, runs[run_index].context);
         });
         if checked {
             self.ink_bounds_audit.count(Count::CheckedAgainstScopes);

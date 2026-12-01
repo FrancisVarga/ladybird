@@ -12,6 +12,7 @@ pub(crate) use crate::css::display::*;
 
 pub(crate) mod abspos_engine;
 pub(crate) mod abspos_inputs;
+mod bidi;
 pub(crate) mod block_formatting_context;
 pub(crate) mod box_alignment;
 pub mod commit;
@@ -41,6 +42,7 @@ pub(crate) mod line_builder;
 pub(crate) mod line_clamp_edge;
 pub(crate) mod math_formatting_context;
 mod memo_invalidations;
+pub(crate) mod memory_report;
 pub mod node_data;
 pub(crate) mod node_facts;
 mod parallel_layout;

@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -15,6 +17,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::Fetch::Fetching {
@@ -72,7 +75,7 @@ static void transmit_null_request_body(GC::Ref<Infrastructure::FetchController> 
     //    fetchParams’s process request end-of-body and fetchParams’s task destination.
     if (!controller->algorithms()->process_request_end_of_body())
         return;
-    Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
+    controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
         controller->algorithms()->process_request_end_of_body()->function()();
     }));
 }
@@ -133,6 +136,13 @@ static void drain_request_body_stream(GC::Ref<Infrastructure::FetchController> c
     request_body_reader->body->incrementally_read_loop(request_body_reader->reader, task_destination, ignore_chunk, ignore_end_of_body, ignore_error);
 }
 
+void report_response_completed_to_observers(Infrastructure::FetchController& controller, Infrastructure::Response const& response, Infrastructure::FetchTimingInfo const& timing_info)
+{
+    if (!WebDriver::BiDi::network_events_enabled())
+        return;
+    WebDriver::BiDi::network_response_completed(controller, observed_response(response), timing_info);
+}
+
 void FetchEventSink::handle_event(Engine::EngineEvent event)
 {
     VERIFY(m_agent_thread_id.is_current_thread());
@@ -148,7 +158,7 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
             finish_fetch_response_handover(controller, move(delivery));
         },
         [&](Engine::Event::RequestBodyProgress const& progress) {
-            Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller, progress.length), [](auto& controller, auto& length) {
+            controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller, progress.length), [](auto& controller, auto& length) {
                 process_body_chunk(controller, length);
             }));
         },
@@ -157,7 +167,7 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
                 transmit_null_request_body(controller);
                 return;
             }
-            Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
+            controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller), [](auto& controller) {
                 process_end_of_body(controller);
             }));
         },
@@ -167,8 +177,16 @@ void FetchEventSink::handle_event(Engine::EngineEvent event)
         [&](Engine::Event::RequestBodySentFromSource const&) {
             drain_request_body_stream(controller);
         },
-        [&](Engine::Event::NetworkActivity const& network_activity) {
-            controller->page()->did_receive_network_activity(network_activity);
+        [&](Engine::Event::TransportActivity const& activity) {
+            controller->page()->did_receive_network_activity(activity);
+        },
+        [&](Engine::Event::FetchNetworkActivity const& activity) {
+            if (!activity.cors_preflight_id.has_value())
+                controller->set_observed_request(activity.request);
+            WebDriver::BiDi::receive_network_activity(controller, activity);
+        },
+        [&](Engine::Event::ViolationReport const& report) {
+            ContentSecurityPolicy::report_a_violation_of_a_request(controller->realm(), report.violation);
         },
         [&](Engine::Event::RequestTransmissionEnded const& ended) {
             controller->control_block().settle_network_phases(ended.network_phases);

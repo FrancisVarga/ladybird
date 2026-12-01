@@ -50,6 +50,9 @@ struct WEBCOMMON_API KeyEvent {
     u64 id { 0 };
     Vector<TextEditingCommand> editing_commands {};
     bool native_editing_binding_resolved { false };
+
+    // The key at the same position on a US keyboard, or Key_Invalid where the UI can't tell.
+    Web::UIEvents::KeyCode physical_key { Web::UIEvents::KeyCode::Key_Invalid };
 };
 
 inline bool is_keyboard_scroll_key(Web::UIEvents::KeyCode key, u32 modifiers)
@@ -153,6 +156,8 @@ struct WheelGestureMark {
     // of, rather than until its events pause.
     bool lasts_until_fingers_lift { false };
     u64 step_number { 0 };
+    // No scroller can take this first step of the gesture, so the UI may use the gesture unless the page cancels it.
+    bool left_to_ui { false };
 };
 
 struct WEBCOMMON_API MouseEvent {

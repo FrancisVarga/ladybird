@@ -11,6 +11,9 @@
 #include <AK/Debug.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/ImmutableBytes.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/ReferrerPolicy/AbstractOperations.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
@@ -32,8 +35,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -48,21 +49,18 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
-#include <LibWeb/ReferrerPolicy/AbstractOperations.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 
 namespace Web::HTML {
-
-GC_DEFINE_ALLOCATOR(HTMLLinkElement);
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
     return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
 }
 
-HTMLLinkElement::HTMLLinkElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLLinkElement::HTMLLinkElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -1125,10 +1123,15 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
 
         // 5. If entry's on response available is null, then set entry's response to response; otherwise call entry's
         //    on response available given response.
-        if (!entry->on_response_available)
-            entry->response = response;
-        else
-            entry->on_response_available->function()(response);
+        // AD-HOC: A cancelled entry takes no response, and an entry gives its response once.
+        if (!entry->on_response_available) {
+            if (!entry->cancelled)
+                entry->response = response;
+        } else {
+            auto on_response_available = entry->on_response_available;
+            entry->on_response_available = nullptr;
+            on_response_available->function()(response);
+        }
 
         // 6. If processResponse is given, then call processResponse with response.
         if (process_response)
@@ -1138,6 +1141,11 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
     auto controller = Fetch::Fetching::fetch(realm, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
     controller_holder->set_controller(controller);
     entry->controller = controller;
+
+    // AD-HOC: A stopped preload cancels its entry, so no consumer waits for a response that may never come.
+    controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(entry), [](auto& entry) {
+        entry->cancel();
+    }));
 
     // 12. Let commit be the following steps given a Document document:
     auto commit = GC::create_function(GC::Heap::the(), GC::captures(entry, report_timing, move(key)), [](auto& entry, auto& report_timing, auto& key, DOM::Document& document) {

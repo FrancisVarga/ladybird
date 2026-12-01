@@ -15,9 +15,11 @@
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/OutputSession.h>
 #include <LibAudio/RecordStream.h>
+#include <LibCamera/CaptureStream.h>
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibDevTools/IndexedDBSerialization.h>
+#include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -53,7 +55,6 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/TextDirectiveGenerator.h>
@@ -122,6 +123,42 @@ static Optional<Web::Geolocation::CoordinatesData> geolocation_coordinates_from_
         .heading = position.heading,
         .speed = position.speed,
     };
+}
+
+// Whether the rendering update lays `document` out: It lays out every document but one whose navigable container, or
+// one of whose containers' further up, isn't rendered (a display: none iframe, e.g.).
+static bool rendering_lays_out(Web::DOM::Document const& document)
+{
+    auto navigable = document.navigable();
+    if (!navigable)
+        return false;
+    auto container = navigable->container();
+    if (!container)
+        return true;
+    return container->has_layout_box() && rendering_lays_out(container->document());
+}
+
+// Serializing a mutation's target reads the layout of each document it reaches: the target's own, and the document of
+// every navigable container in the target's shadow-including subtree, nested ones included. A document no rendering
+// update lays out is never waited for, which would hold back every mutation behind it; the serializer leaves out its
+// layout instead.
+static bool layout_read_by_serialization_is_up_to_date(Web::DOM::Node const& target)
+{
+    if (rendering_lays_out(target.document()) && !target.document().layout_is_up_to_date())
+        return false;
+    bool up_to_date = true;
+    const_cast<Web::DOM::Node&>(target).for_each_shadow_including_inclusive_descendant([&](Web::DOM::Node& node) {
+        auto* element = as_if<Web::DOM::Element>(node);
+        if (!element || !element->is_navigable_container())
+            return Web::TraversalDecision::Continue;
+        auto const* content_document = static_cast<Web::HTML::NavigableContainer const*>(element)->content_document_without_origin_check();
+        if (content_document && !layout_read_by_serialization_is_up_to_date(*content_document)) {
+            up_to_date = false;
+            return Web::TraversalDecision::Break;
+        }
+        return Web::TraversalDecision::Continue;
+    });
+    return up_to_date;
 }
 
 static String serialize_dom_mutation_target(Web::DOM::Node const& target)
@@ -546,6 +583,7 @@ void PageClient::set_window_size(Web::DevicePixelSize size)
 
 void PageClient::compositor_process_lost()
 {
+    page().did_lose_compositor();
     page().notify_all_webgl_contexts_lost();
     page().detach_all_media_element_video_sinks_after_compositor_lost();
 
@@ -1143,6 +1181,12 @@ GC::Ptr<WebContentConsoleClient> PageClient::attach_js_console(Web::DOM::Documen
 
 void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
 {
+    // The UI announces the load from the accessibility tree it holds, so send it the changes still waiting first: They
+    // arrive ahead of the load finishing.
+    if (m_accessibility_update_timer && m_accessibility_update_timer->is_active() && page().accessibility_interested()) {
+        m_accessibility_update_timer->stop();
+        publish_accessibility_tree(false);
+    }
     client().async_did_finish_loading(m_id, navigable_id, document_id);
 }
 
@@ -1246,7 +1290,7 @@ void PageClient::page_did_change_accessibility_tree()
     schedule_accessibility_tree_update();
 }
 
-void PageClient::schedule_accessibility_tree_update()
+void PageClient::schedule_accessibility_tree_update(AccessibilityUpdateDelay delay)
 {
     if (!page().accessibility_interested())
         return;
@@ -1265,8 +1309,32 @@ void PageClient::schedule_accessibility_tree_update()
     // the AT 200 ms after the first of them, and a steadily mutating page gets a fresh tree every 200 ms — the way
     // Gecko (NotificationController::ScheduleProcessing), WebKit (AXObjectCache::deferElementAddedOrRemoved starts
     // m_performCacheUpdateTimer only while it's inactive) and Blink (AXObjectCacheImpl::ScheduleAXUpdate) coalesce.
-    if (!m_accessibility_update_timer->is_active())
-        m_accessibility_update_timer->start();
+    //
+    // OPTIMIZATION: A publish walks the whole tree, so on a huge document it can take longer than the interval, and a
+    //               document that keeps changing (one the parser is still streaming in, e.g.) would then spend nearly
+    //               all its time publishing. So the wait is at least three times as long as the last publish took,
+    //               which keeps publishing to a quarter of the time at most. How long a publish takes depends on its
+    //               document, so a newly navigated-to document starts again from the shortest wait.
+    static constexpr auto MINIMUM_INTERVAL = AK::Duration::from_milliseconds(200);
+
+    // But the AT waits for what its own action changed, so that update comes after the shortest wait, even if a longer
+    // one is already running.
+    if (delay == AccessibilityUpdateDelay::Minimum) {
+        if (!m_accessibility_update_timer->is_active() || m_accessibility_update_timer->interval() > MINIMUM_INTERVAL)
+            m_accessibility_update_timer->restart(MINIMUM_INTERVAL);
+        return;
+    }
+
+    auto last_publish = AK::Duration::zero();
+    if (page().has_local_traversable()) {
+        if (auto document = page().local_traversable()->active_document(); document && document->unique_id() == m_last_accessibility_publish_document_id)
+            last_publish = m_last_accessibility_publish_duration;
+    }
+    auto interval = max(MINIMUM_INTERVAL, last_publish + last_publish + last_publish);
+    // A wait already running is kept, unless it's longer than the document's own: one a slow document armed before the
+    // page navigated away from it.
+    if (!m_accessibility_update_timer->is_active() || m_accessibility_update_timer->interval() > interval)
+        m_accessibility_update_timer->restart(interval);
 }
 
 void PageClient::publish_accessibility_tree(bool whole_tree_requested)
@@ -1280,16 +1348,35 @@ void PageClient::publish_accessibility_tree(bool whole_tree_requested)
         return;
     document->update_layout(Web::DOM::UpdateLayoutReason::InspectAccessibilityTree);
 
+    // Only the tree's own cost sets the wait before the next update, not the layout the page would do anyway.
+    auto start_time = MonotonicTime::now();
+    ScopeGuard record_duration = [&] {
+        m_last_accessibility_publish_duration = MonotonicTime::now() - start_time;
+        m_last_accessibility_publish_document_id = document->unique_id();
+    };
+
     auto change = document->build_accessibility_tree_change(m_accessibility_change_tracker, whole_tree_requested);
     if (change.is_whole_tree) {
-        client().async_did_get_accessibility_tree(m_id, ++m_accessibility_tree_sequence, move(change.nodes));
+        auto tree = WebView::EncodedAccessibilityTree::encode(change.nodes);
+        change.nodes = {};
+        if (tree.is_error()) {
+            dbgln("Unable to encode the accessibility tree: {}", tree.error());
+            return;
+        }
+        client().async_did_get_accessibility_tree(m_id, ++m_accessibility_tree_sequence, tree.release_value());
         return;
     }
     if (change.nodes.is_empty() && change.removed_ids.is_empty())
         return;
+    auto delta = WebView::EncodedAccessibilityTreeDelta::encode({ move(change.nodes), move(change.removed_ids) });
+    if (delta.is_error()) {
+        // The UI notices the gap in the sequence and asks for the whole tree.
+        dbgln("Unable to encode an accessibility tree change: {}", delta.error());
+        ++m_accessibility_tree_sequence;
+        return;
+    }
     auto base_sequence = m_accessibility_tree_sequence++;
-    client().async_did_change_accessibility_tree(m_id, base_sequence, m_accessibility_tree_sequence,
-        WebView::AccessibilityTreeDelta { move(change.nodes), move(change.removed_ids) });
+    client().async_did_change_accessibility_tree(m_id, base_sequence, m_accessibility_tree_sequence, delta.release_value());
 }
 
 void PageClient::page_did_finish_test(Utf16String const& text)
@@ -1421,9 +1508,9 @@ void PageClient::page_did_request_geolocation_position(u64 request_id, Web::HTML
     client().async_did_request_geolocation_position(m_id, request_id, requesting_document_id);
 }
 
-void PageClient::page_did_request_permission(u64 request_id, Web::HTML::CrossProcessId requesting_document_id, Utf16String const& name)
+void PageClient::page_did_request_permission(u64 request_id, Web::HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device)
 {
-    client().async_did_request_permission(m_id, request_id, requesting_document_id, name);
+    client().async_did_request_permission(m_id, request_id, requesting_document_id, name, names_device);
 }
 
 void PageClient::page_did_request_show_notification(u64 notification_id, Web::HTML::CrossProcessId document_id, Web::NotificationsAPI::NotificationData const& data, RefPtr<Gfx::Bitmap const> icon)
@@ -1447,6 +1534,36 @@ void PageClient::page_did_abandon_notification(u64 notification_id)
 void PageClient::page_did_handle_notification_click(u64 notification_id, bool into_focus)
 {
     client().async_did_handle_notification_click(m_id, notification_id, into_focus);
+}
+
+void PageClient::page_did_request_make_credential(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest const& request)
+{
+    client().async_did_request_make_credential(m_id, request_id, document_id, request);
+}
+
+void PageClient::page_did_request_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest const& request)
+{
+    client().async_did_request_get_assertion(m_id, request_id, document_id, request);
+}
+
+void PageClient::page_did_cancel_web_authentication_request(u64 request_id)
+{
+    client().async_did_cancel_web_authentication_request(m_id, request_id);
+}
+
+void PageClient::page_did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id)
+{
+    client().async_did_focus_web_authentication_field(m_id, document_id);
+}
+
+bool PageClient::page_did_request_is_user_verifying_platform_authenticator_available()
+{
+    return client().did_request_is_user_verifying_platform_authenticator_available(m_id);
+}
+
+String PageClient::page_did_request_virtual_authenticator_command_for_testing(String const& command, String const& parameters)
+{
+    return client().did_request_virtual_authenticator_command_for_testing(m_id, command, parameters);
 }
 
 String PageClient::page_did_request_notifications_state_for_testing()
@@ -1801,16 +1918,6 @@ void PageClient::page_did_request_clear_storage_for_testing(Web::StorageAPI::Sto
         test_connection->did_request_clear_storage_for_testing(m_id, storage_endpoint, environment.id);
 }
 
-bool PageClient::page_did_is_known_hsts_host(String const& domain)
-{
-    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidIsKnownHstsHost>(domain);
-    if (!response) {
-        dbgln("WebContent client disconnected during DidIsKnownHstsHost. Exiting peacefully.");
-        Core::Process::terminate_immediately(0);
-    }
-    return response->result();
-}
-
 u64 PageClient::page_did_request_storage_usage(Web::HTML::EnvironmentId const& environment_id)
 {
     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestStorageUsage>(m_id, environment_id);
@@ -2102,6 +2209,13 @@ bool PageClient::page_did_request_tab_is_capturing_audio_for_testing()
     return false;
 }
 
+bool PageClient::page_did_request_tab_is_capturing_video_for_testing()
+{
+    if (auto* test_connection = client().test_connection())
+        return test_connection->did_request_tab_is_capturing_video_for_testing(m_id);
+    return false;
+}
+
 void PageClient::page_did_report_audio_capture_for_testing(Web::PageId labelled_page_id, bool capturing)
 {
     if (auto* test_connection = client().test_connection())
@@ -2219,6 +2333,14 @@ void PageClient::request_file_for_webdriver(u64 command_id, Web::FileRequest fil
     client().request_file_for_webdriver(m_id, command_id, move(file_request));
 }
 
+Web::FileSystem::Response PageClient::page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileSystem::Request const& request)
+{
+    auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestFileSystemOperation>(m_id, environment.id, request);
+    if (!response)
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    return response->take_response();
+}
+
 URL::BlobURLEntry::Token PageClient::page_did_add_blob_url_entry(Web::HTML::EnvironmentSettingsObject const& environment, Utf16String const& url, Web::FileAPI::SerializedBlobURLEntry const& entry)
 {
     auto response = client().send_sync_but_allow_failure<Messages::WebContentClient::DidAddBlobUrlEntry>(m_id, environment.id, url, entry);
@@ -2325,6 +2447,11 @@ void PageClient::page_did_request_writing_suggestion(u64 request_id, Utf16String
     client().async_did_request_writing_suggestion(m_id, request_id, text, caret_offset);
 }
 
+void PageClient::page_did_request_text_replacement(u64 request_id, Utf16String const& text)
+{
+    client().async_did_request_text_replacement(m_id, request_id, text);
+}
+
 void PageClient::page_did_request_primary_paste()
 {
     client().async_did_request_primary_paste(m_id);
@@ -2360,6 +2487,12 @@ NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playb
 void PageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager& playback_manager)
 {
     playback_manager.set_audio_group(audio_playback_group(m_id));
+}
+
+// The UI process takes the label of a camera stream for the ID of the page it captures for.
+NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView device_id, Camera::StreamRequest request, Camera::CaptureStream::FrameCallback callback)
+{
+    return Camera::CaptureStream::create(device_id, m_id.value(), request, move(callback));
 }
 
 NonnullRefPtr<Audio::RecordStream::CreatePromise> PageClient::create_audio_record_stream(StringView device_id, Audio::RecordStream::RecordCallback callback)
@@ -2518,7 +2651,7 @@ void PageClient::page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node 
     }
 
     auto mutation_message = WebView::Mutation { type.to_utf16_string().to_utf8(), target.unique_id(), {}, mutation.release_value() };
-    if (m_pending_dom_mutations.is_empty() && target.document().layout_is_up_to_date()) {
+    if (m_pending_dom_mutations.is_empty() && layout_read_by_serialization_is_up_to_date(target)) {
         send_dom_mutation(target, move(mutation_message));
         return;
     }
@@ -2534,7 +2667,7 @@ void PageClient::flush_pending_dom_mutations()
     }
 
     while (!m_pending_dom_mutations.is_empty()) {
-        if (!m_pending_dom_mutations.head().target->document().layout_is_up_to_date())
+        if (!layout_read_by_serialization_is_up_to_date(*m_pending_dom_mutations.head().target))
             break;
 
         auto pending_mutation = m_pending_dom_mutations.dequeue();

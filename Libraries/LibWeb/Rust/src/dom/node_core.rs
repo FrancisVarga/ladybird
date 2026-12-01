@@ -1,0 +1,1120 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The core of a DOM node: the tree state of a node, whose layout is defined here, and which C++ embeds in DOM::Node and
+//! reads and writes in place.
+
+use core::cell::Cell;
+use core::num::NonZeroU32;
+
+use libgc_api::Trace;
+use libgc_api::member::write_barrier;
+
+use super::event_target::EventTargetMember;
+use super::id_map::IdMapField;
+use super::strings::FlyStringField;
+use super::strings::StringField;
+use super::weak_cells::WeakCellRegistryField;
+use crate::css::style::tree::StyleNodeID;
+use crate::css::style::tree::TreeScopeID;
+use crate::render_state::DocumentHost;
+use crate::stage::MainThread;
+
+super::trace::member_fields!(NodeMember, DocumentMember, ElementMember, ShadowRootMember);
+super::trace::fields_without_cells!(TreeScopeField, StyleNodeField, CppNodeFlags, NodeType);
+super::trace::fields_without_cells!(StyleEngineHostField);
+
+/// A node, named by its compressed cell pointer: its offset into the GC heap region in units of the 8-byte cell
+/// alignment, as a GC::Member holds it. Two node pointers are equal exactly when they name the same node.
+///
+/// NB: The conservative stack scan recognizes a compressed pointer, so one on the stack keeps its node alive. A
+///     collection that moves cells only runs when it does not scan the stack, and so while nothing holds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodePointer(NonZeroU32);
+
+impl NodePointer {
+    /// The compressed cell pointer, which is never 0.
+    #[inline(always)]
+    pub fn compressed(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The node `compressed` names, which is never 0.
+    #[inline(always)]
+    pub(super) fn from_compressed(compressed: u32) -> Self {
+        Self(NonZeroU32::new(compressed).expect("a node pointer is never null"))
+    }
+}
+
+/// A field that holds a node or null, laid out as C++'s GC::Member<DOM::Node>, which is what C++ sees it as: a compressed
+/// cell pointer in 32 bits, with 0 for null. Rust and C++ both write it, and the collector rewrites it when it moves the
+/// node, so it is a Cell.
+#[repr(transparent)]
+pub struct NodeMember(Cell<u32>);
+
+impl NodeMember {
+    #[inline(always)]
+    pub(crate) const fn null() -> Self {
+        Self(Cell::new(0))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<NodePointer> {
+        NonZeroU32::new(self.0.get()).map(NodePointer)
+    }
+
+    /// Stores `node`, or null, as GC::Member's assignment does, through the write barrier hook.
+    #[inline(always)]
+    pub(crate) fn set(&self, node: Option<NodePointer>) {
+        let compressed = node.map_or(0, NodePointer::compressed);
+        write_barrier(self.0.as_ptr(), compressed);
+        self.0.set(compressed);
+    }
+}
+
+/// A field that holds a document, laid out as C++'s GC::Member<DOM::Document>, which is what C++ sees it as. A document is
+/// a node, whose compressed pointer is the document's, so it reads as a node.
+#[repr(transparent)]
+pub struct DocumentMember(Cell<u32>);
+
+impl DocumentMember {
+    #[inline(always)]
+    pub fn get(&self) -> Option<NodePointer> {
+        NonZeroU32::new(self.0.get()).map(NodePointer)
+    }
+}
+
+/// The state of a CharacterData node beyond that of every node, which C++ embeds in DOM::CharacterData as its only
+/// storage of it.
+/// https://dom.spec.whatwg.org/#characterdata
+#[derive(Trace)]
+#[repr(C)]
+pub struct CharacterDataCore {
+    data: StringField,
+}
+
+impl CharacterDataCore {
+    /// The core of a new node whose data is `data`, which passes to it.
+    #[inline(always)]
+    pub(super) fn new(data: ak::Utf16String) -> Self {
+        Self {
+            data: StringField::from_owned(data),
+        }
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-cd-data
+    #[inline(always)]
+    pub fn data(&self) -> &StringField {
+        &self.data
+    }
+
+    /// The data's string, whose reference passes to the caller, as the node is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// The core must be that of a node that is being destroyed, which nothing reads after this.
+    #[inline(always)]
+    pub(super) unsafe fn take_data(&self) -> ak::Utf16String {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.data.take() }
+    }
+}
+
+/// The state of a ProcessingInstruction node beyond that of every CharacterData node, which Rust lays out at the end of
+/// the node and C++ embeds in DOM::ProcessingInstruction.
+/// https://dom.spec.whatwg.org/#interface-processinginstruction
+#[derive(Trace)]
+#[repr(C)]
+pub struct ProcessingInstructionCore {
+    /// https://dom.spec.whatwg.org/#concept-pi-target
+    target: FlyStringField,
+}
+
+impl ProcessingInstructionCore {
+    /// The core of a new node whose target is `target`, which passes to it.
+    #[inline(always)]
+    pub(super) fn new(target: ak::Utf16FlyString) -> Self {
+        Self {
+            target: FlyStringField::from_owned(target),
+        }
+    }
+
+    #[inline(always)]
+    pub fn target(&self) -> &FlyStringField {
+        &self.target
+    }
+
+    /// Drops the strings of the core, as the node is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// The core must be that of a node that is being destroyed, which nothing reads after this.
+    #[inline(always)]
+    pub(super) unsafe fn release(&self) {
+        // SAFETY: Guaranteed by the caller.
+        drop(unsafe { self.target.take() });
+    }
+}
+
+/// The state of a DocumentType node beyond that of every node, which Rust lays out at the end of the node and C++ embeds
+/// in DOM::DocumentType.
+/// https://dom.spec.whatwg.org/#interface-documenttype
+#[derive(Trace)]
+#[repr(C)]
+pub struct DocumentTypeCore {
+    /// https://dom.spec.whatwg.org/#concept-doctype-name
+    name: FlyStringField,
+    /// https://dom.spec.whatwg.org/#concept-doctype-publicid
+    public_id: StringField,
+    /// https://dom.spec.whatwg.org/#concept-doctype-systemid
+    system_id: StringField,
+}
+
+impl DocumentTypeCore {
+    /// The core of a new doctype with the strings given, whose references pass to it.
+    #[inline(always)]
+    pub(super) fn new(name: ak::Utf16FlyString, public_id: ak::Utf16String, system_id: ak::Utf16String) -> Self {
+        Self {
+            name: FlyStringField::from_owned(name),
+            public_id: StringField::from_owned(public_id),
+            system_id: StringField::from_owned(system_id),
+        }
+    }
+
+    #[inline(always)]
+    pub fn name(&self) -> &FlyStringField {
+        &self.name
+    }
+
+    #[inline(always)]
+    pub fn public_id(&self) -> &StringField {
+        &self.public_id
+    }
+
+    #[inline(always)]
+    pub fn system_id(&self) -> &StringField {
+        &self.system_id
+    }
+
+    /// Drops the strings of the core, as the node is destroyed.
+    ///
+    /// # Safety
+    ///
+    /// The core must be that of a node that is being destroyed, which nothing reads after this.
+    #[inline(always)]
+    pub(super) unsafe fn release(&self) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            drop(self.name.take());
+            drop(self.public_id.take());
+            drop(self.system_id.take());
+        }
+    }
+}
+
+/// A field that holds an element or null, laid out as C++'s GC::Member<DOM::Element>, which is what C++ sees it as. An
+/// element starts with its node, so it reads as a node.
+#[repr(transparent)]
+pub struct ElementMember(Cell<u32>);
+
+impl ElementMember {
+    /// A field that holds `element`, or null, as GC::Member's constructor makes it, which takes no write barrier.
+    #[inline(always)]
+    pub(super) fn new(element: Option<NodePointer>) -> Self {
+        Self(Cell::new(element.map_or(0, NodePointer::compressed)))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<NodePointer> {
+        NonZeroU32::new(self.0.get()).map(NodePointer)
+    }
+
+    /// Stores `element`, or null, as GC::Member's assignment does, through the write barrier hook.
+    #[inline(always)]
+    pub(super) fn set(&self, element: Option<NodePointer>) {
+        let compressed = element.map_or(0, NodePointer::compressed);
+        write_barrier(self.0.as_ptr(), compressed);
+        self.0.set(compressed);
+    }
+}
+
+/// A field that holds a Window or null, laid out as C++'s GC::Member<HTML::Window>, which is what C++ sees it as. A
+/// Window starts with its event target, so it reads as one.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct WindowMember(EventTargetMember);
+
+impl WindowMember {
+    #[inline(always)]
+    pub fn as_event_target_member(&self) -> &EventTargetMember {
+        &self.0
+    }
+}
+
+/// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid out
+/// as the pointer C++ sees it as. C++ sets it as the engine starts tracking the tree, and the host lives as long as the
+/// document.
+#[repr(transparent)]
+pub struct StyleEngineHostField(Cell<*const DocumentHost>);
+
+impl StyleEngineHostField {
+    #[inline(always)]
+    pub(super) const fn null() -> Self {
+        Self(Cell::new(core::ptr::null()))
+    }
+}
+
+/// The state of a Text node beyond that of every CharacterData node, which C++ embeds in DOM::Text as its only storage
+/// of it.
+/// https://dom.spec.whatwg.org/#text
+#[derive(Trace)]
+#[repr(C)]
+pub struct TextCore {
+    assigned_slot: ElementMember,
+    /// The maximum length of the text of the form control whose value the node holds, or TEXT_NO_MAX_LENGTH for none,
+    /// which only C++ reads and writes.
+    max_length: Cell<u32>,
+    /// Whether the node holds the value of a password input, which only C++ reads and writes.
+    is_password_input: Cell<bool>,
+}
+
+/// What a Text node's max_length holds where it has no maximum length.
+pub const TEXT_NO_MAX_LENGTH: u32 = u32::MAX;
+
+impl TextCore {
+    /// The core of a new Text node: one without an assigned slot, a maximum length, or a password to hold.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self {
+            assigned_slot: ElementMember(Cell::new(0)),
+            max_length: Cell::new(TEXT_NO_MAX_LENGTH),
+            is_password_input: Cell::new(false),
+        }
+    }
+
+    /// https://dom.spec.whatwg.org/#slotable-assigned-slot
+    #[inline(always)]
+    pub fn assigned_slot(&self) -> Option<NodePointer> {
+        self.assigned_slot.get()
+    }
+}
+
+/// A field that holds a shadow root or null, laid out as C++'s GC::Member<DOM::ShadowRoot>, which is what C++ sees it
+/// as. A shadow root starts with its node, so it reads as a node.
+#[repr(transparent)]
+pub struct ShadowRootMember(Cell<u32>);
+
+impl ShadowRootMember {
+    /// A field that holds null, as GC::Member's default constructor makes it.
+    #[inline(always)]
+    pub(super) fn null() -> Self {
+        Self(Cell::new(0))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<NodePointer> {
+        NonZeroU32::new(self.0.get()).map(NodePointer)
+    }
+
+    /// Stores `shadow_root`, or null, as GC::Member's assignment does, through the write barrier hook.
+    #[inline(always)]
+    pub(super) fn set(&self, shadow_root: Option<NodePointer>) {
+        let compressed = shadow_root.map_or(0, NodePointer::compressed);
+        write_barrier(self.0.as_ptr(), compressed);
+        self.0.set(compressed);
+    }
+}
+
+/// The state of a DocumentFragment node beyond that of every node, which C++ embeds in DOM::DocumentFragment as its only
+/// storage of it.
+/// https://dom.spec.whatwg.org/#documentfragment
+#[derive(Trace)]
+#[repr(C)]
+pub struct DocumentFragmentCore {
+    host: ElementMember,
+    /// The style engine's number for the tree scope of a shadow root, or the document's where C++ has numbered none for
+    /// it yet. Only a shadow root has a scope of its own.
+    style_engine_tree_scope: TreeScopeField,
+}
+
+impl DocumentFragmentCore {
+    /// The core of a new DocumentFragment, which has no host, and the tree scope number 0, as the constructor of
+    /// DOM::DocumentFragment makes it.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self {
+            host: ElementMember(Cell::new(0)),
+            style_engine_tree_scope: TreeScopeField(Cell::new(0)),
+        }
+    }
+
+    /// The core of a new shadow root, whose host is `host`, and whose tree scope C++ numbers as it needs one.
+    #[inline(always)]
+    pub(super) fn with_host(host: NodePointer) -> Self {
+        Self {
+            host: ElementMember(Cell::new(host.compressed())),
+            style_engine_tree_scope: TreeScopeField(Cell::new(0)),
+        }
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-documentfragment-host
+    #[inline(always)]
+    pub fn host(&self) -> Option<NodePointer> {
+        self.host.get()
+    }
+
+    /// Sets the host, as a shadow root is attached to its host or detached from it.
+    #[inline(always)]
+    pub(crate) fn set_host(&self, host: Option<NodePointer>) {
+        self.host.set(host);
+    }
+
+    #[inline(always)]
+    pub fn style_engine_tree_scope(&self) -> TreeScopeID {
+        self.style_engine_tree_scope.get()
+    }
+}
+
+/// Whether the document may have a node with a blocking wheel event listener, which C++ sets as it adds the first such
+/// listener, and as it adopts a node from a document that may have one. It is never cleared.
+pub const DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER: u8 = 1 << 0;
+/// Whether an observer registered in the document has ever asked for "childList" records, which mutation_observers.rs
+/// sets as one does, and as the document adopts a node one is registered on. It is never cleared. The same holds for
+/// the two flags below.
+pub const DOCUMENT_OBSERVES_CHILD_LIST: u8 = 1 << 1;
+/// Whether an observer registered in the document has ever asked for "attributes" records.
+pub const DOCUMENT_OBSERVES_ATTRIBUTES: u8 = 1 << 2;
+/// Whether an observer registered in the document has ever asked for "characterData" records.
+pub const DOCUMENT_OBSERVES_CHARACTER_DATA: u8 = 1 << 3;
+/// Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
+/// the document's translator or DevTools. C++ keeps it as their state changes.
+pub const DOCUMENT_HAS_MUTATION_LISTENER: u8 = 1 << 4;
+/// Whether the document's type is "html" rather than "xml". C++ sets it, and keeps the type nowhere else.
+/// https://dom.spec.whatwg.org/#concept-document-type
+pub const DOCUMENT_IS_HTML_DOCUMENT: u8 = 1 << 5;
+/// Whether the document has an editing history, which hears of every mutation in it. C++ sets it as it makes the
+/// history, which lives as long as the document.
+pub const DOCUMENT_HAS_EDITING_HISTORY: u8 = 1 << 6;
+/// Whether replacing the data of a node in the document with the same data keeps the offsets of the document's
+/// selection, which C++ sets while it dispatches the input event of an editing command.
+pub const DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT: u8 = 1 << 7;
+
+// The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
+// where noted.
+
+/// Whether the document's style engine may have deferred a style change transaction for a geometry read, which the
+/// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
+/// engine's state of it changes.
+pub const DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT: u8 = 1 << 0;
+/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case. C++ keeps it as
+/// the document's mode changes.
+/// https://dom.spec.whatwg.org/#concept-document-quirks
+pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
+/// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
+/// layer only where it has members, such as as an element is removed.
+/// https://drafts.csswg.org/css-position-4/#document-top-layer
+pub const DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS: u8 = 1 << 2;
+
+/// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
+/// of it.
+/// https://dom.spec.whatwg.org/#interface-document
+#[derive(Trace)]
+#[repr(C)]
+pub struct DocumentCore {
+    /// The DOCUMENT_* flags.
+    flags: Cell<u8>,
+    /// Whether the document's custom element registry is a global custom element registry, which C++ keeps as it sets
+    /// the registry. Whether a registry is scoped never changes, so this changes only with the registry.
+    /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
+    custom_element_registry_is_global: Cell<bool>,
+    /// The DOCUMENT_STYLE_* flags, in what was padding before the Window.
+    style_flags: Cell<u8>,
+    /// The document's Window, which is its relevant global object while it has a browsing context.
+    window: WindowMember,
+    /// The live ranges whose start node's node document is the document, as its DOM::WeakCellRegistry of them mirrors
+    /// them, see weak_cells.rs.
+    /// https://dom.spec.whatwg.org/#concept-live-range
+    #[gc(untraced = "the document holds its live ranges weakly")]
+    live_ranges: WeakCellRegistryField,
+    /// The NodeIterator objects whose root's node document is the document, as its DOM::WeakCellRegistry of them
+    /// mirrors them.
+    /// https://dom.spec.whatwg.org/#nodeiterator
+    #[gc(untraced = "the document holds its NodeIterators weakly")]
+    node_iterators: WeakCellRegistryField,
+    /// The stamp of the last change to the children of a node whose node document is the document, see
+    /// tree_version.rs.
+    node_tree_version: Cell<u64>,
+    /// The stamp of the last change to the children of a node whose node document is the document that added or
+    /// removed an element.
+    element_tree_version: Cell<u64>,
+    /// The stamps the last changes to the attributes of the elements whose node document is the document that the
+    /// filters of collections read took, one for each HTMLCollection::AttributeInvalidationType but None.
+    collection_attribute_versions: [Cell<u64>; COLLECTION_ATTRIBUTE_TYPE_COUNT],
+    /// The DOM tree version of the document that the tree positions of its elements, which C++ keeps to sort its
+    /// animations, were taken at. An attribute change moves no element, so it keeps them, see attributes.rs.
+    element_tree_positions_dom_tree_version: Cell<u64>,
+    /// The elements of the document tree by their IDs, see id_map.rs.
+    #[gc(untraced = "the map holds its elements weakly")]
+    ids: IdMapField,
+    /// The host of the style engine that tracks the document's tree, which the DOM algorithms tell of what they change.
+    style_engine_host: StyleEngineHostField,
+}
+
+/// The number of attribute types whose changes DocumentCore counts for the collections.
+pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 5;
+
+// NB: The style flags take what was padding, so the core keeps its size.
+const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
+
+impl DocumentCore {
+    /// The core of a new document, which has no flags, Window, live ranges, NodeIterators or elements with IDs, and
+    /// whose tree versions rust_dom_start_tree_versions_of_document() starts, as the constructor of DOM::Document makes
+    /// it.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self {
+            flags: Cell::new(0),
+            custom_element_registry_is_global: Cell::new(false),
+            style_flags: Cell::new(0),
+            window: WindowMember(EventTargetMember::null()),
+            live_ranges: WeakCellRegistryField::empty(),
+            node_iterators: WeakCellRegistryField::empty(),
+            node_tree_version: Cell::new(0),
+            element_tree_version: Cell::new(0),
+            collection_attribute_versions: Default::default(),
+            element_tree_positions_dom_tree_version: Cell::new(0),
+            ids: IdMapField::empty(),
+            style_engine_host: StyleEngineHostField::null(),
+        }
+    }
+
+    /// Releases the document's map of elements by ID, as LibGC destroys the document.
+    ///
+    /// # Safety
+    ///
+    /// The core must be that of a document that is being destroyed, and nothing may read the map after.
+    pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
+        self.ids.release(main_thread);
+    }
+
+    /// The DOCUMENT_* flags.
+    #[inline(always)]
+    pub fn flags(&self) -> u8 {
+        self.flags.get()
+    }
+
+    /// Sets the DOCUMENT_* flags `flags`.
+    #[inline(always)]
+    pub(super) fn add_flags(&self, flags: u8) {
+        self.flags.set(self.flags.get() | flags);
+    }
+
+    /// Whether the document's style engine may have a deferred style change event to consume, see
+    /// DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT.
+    #[inline(always)]
+    pub(super) fn may_have_deferred_style_change_event(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
+    }
+
+    /// Sets whether the document's top layer contains an element, see DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS.
+    #[inline(always)]
+    pub(super) fn set_has_top_layer_elements(&self, value: bool) {
+        let flags = self.style_flags.get();
+        self.style_flags.set(if value {
+            flags | DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS
+        } else {
+            flags & !DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS
+        });
+    }
+
+    /// The host of the style engine that tracks the document's tree, or none while none tracks it.
+    #[inline(always)]
+    pub fn style_engine_host(&self) -> Option<&DocumentHost> {
+        // SAFETY: C++ points the field at the host of the document's style engine, which lives as long as the document.
+        unsafe { self.style_engine_host.0.get().as_ref() }
+    }
+
+    /// Whether the document is in quirks mode, see DOCUMENT_STYLE_IN_QUIRKS_MODE.
+    #[inline(always)]
+    pub fn in_quirks_mode(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_IN_QUIRKS_MODE != 0
+    }
+
+    /// Whether the document's custom element registry is a global custom element registry.
+    #[inline(always)]
+    pub(super) fn custom_element_registry_is_global(&self) -> bool {
+        self.custom_element_registry_is_global.get()
+    }
+
+    /// The elements of the document tree by their IDs.
+    #[inline(always)]
+    pub(super) fn ids(&self) -> &IdMapField {
+        &self.ids
+    }
+
+    /// The document's Window, or none.
+    #[inline(always)]
+    pub fn window(&self) -> &WindowMember {
+        &self.window
+    }
+
+    #[inline(always)]
+    pub fn may_have_blocking_wheel_event_listener(&self) -> bool {
+        self.flags.get() & DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER != 0
+    }
+
+    #[inline(always)]
+    pub fn live_ranges(&self) -> &WeakCellRegistryField {
+        &self.live_ranges
+    }
+
+    #[inline(always)]
+    pub fn node_iterators(&self) -> &WeakCellRegistryField {
+        &self.node_iterators
+    }
+
+    #[inline(always)]
+    pub fn node_tree_version(&self) -> u64 {
+        self.node_tree_version.get()
+    }
+
+    #[inline(always)]
+    pub fn element_tree_version(&self) -> u64 {
+        self.element_tree_version.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_tree_versions(&self, stamp: u64, elements_changed: bool) {
+        self.node_tree_version.set(stamp);
+        if elements_changed {
+            self.element_tree_version.set(stamp);
+        }
+    }
+
+    #[inline(always)]
+    pub fn collection_attribute_version(&self, attribute_type: usize) -> u64 {
+        self.collection_attribute_versions[attribute_type].get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_collection_attribute_version(&self, attribute_type: usize, stamp: u64) {
+        self.collection_attribute_versions[attribute_type].set(stamp);
+    }
+
+    #[inline(always)]
+    pub(super) fn element_tree_positions_dom_tree_version(&self) -> &Cell<u64> {
+        &self.element_tree_positions_dom_tree_version
+    }
+}
+
+/// A field that holds a tree scope's number, laid out as C++'s CSS::TreeScopeID, which is what C++ sees it as, with 0 for
+/// the document's.
+#[repr(transparent)]
+pub struct TreeScopeField(Cell<u32>);
+
+impl TreeScopeField {
+    #[inline(always)]
+    pub fn get(&self) -> TreeScopeID {
+        TreeScopeID(self.0.get())
+    }
+}
+
+/// A field that holds a node's identity in its document's style engine, laid out as C++'s CSS::StyleNodeID, which is what
+/// C++ sees it as, with 0 for none.
+#[repr(transparent)]
+pub struct StyleNodeField(Cell<u32>);
+
+impl StyleNodeField {
+    #[inline(always)]
+    pub fn get(&self) -> Option<StyleNodeID> {
+        StyleNodeID::from_raw(self.0.get())
+    }
+}
+
+/// A byte of flags that only C++ reads and writes, laid out as C++'s DOM::CppNodeFlags, which is what C++ sees it as.
+/// The node keeps it in its core, beside the core's own flags, so that DOM::Node does not grow.
+#[repr(transparent)]
+pub struct CppNodeFlags(Cell<u8>);
+
+// The flags of a node's core, a bit each in its flags byte, which C++ reads and writes as well.
+
+/// Whether the node is connected.
+/// https://dom.spec.whatwg.org/#connected
+pub const NODE_IS_CONNECTED: u8 = 1 << 0;
+/// Whether the node is in an editable subtree, as Node::recompute_editable_subtree_flag() works it out.
+pub const NODE_IN_EDITABLE_SUBTREE: u8 = 1 << 1;
+/// Whether the node's registered observer list, see mutation_observers.rs, holds any registered observer,
+/// transient or not.
+/// https://dom.spec.whatwg.org/#registered-observer-list
+pub const NODE_HAS_REGISTERED_OBSERVERS: u8 = 1 << 2;
+/// Whether the node is a shadow root whose mode is "closed", which is set as the shadow root is made, and never
+/// changes.
+/// https://dom.spec.whatwg.org/#shadowroot-mode
+pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
+/// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
+/// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
+pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
+
+/// The type of a node, laid out as C++'s DOM::NodeType, which is what C++ sees it as.
+/// https://dom.spec.whatwg.org/#dom-node-nodetype
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct NodeType(u16);
+
+impl NodeType {
+    pub const INVALID: Self = Self(0);
+    pub const ELEMENT_NODE: Self = Self(1);
+    pub const ATTRIBUTE_NODE: Self = Self(2);
+    pub const TEXT_NODE: Self = Self(3);
+    pub const CDATA_SECTION_NODE: Self = Self(4);
+    pub const ENTITY_REFERENCE_NODE: Self = Self(5);
+    pub const ENTITY_NODE: Self = Self(6);
+    pub const PROCESSING_INSTRUCTION_NODE: Self = Self(7);
+    pub const COMMENT_NODE: Self = Self(8);
+    pub const DOCUMENT_NODE: Self = Self(9);
+    pub const DOCUMENT_TYPE_NODE: Self = Self(10);
+    pub const DOCUMENT_FRAGMENT_NODE: Self = Self(11);
+    pub const NOTATION_NODE: Self = Self(12);
+
+    /// The nodeType attribute value.
+    #[inline(always)]
+    pub fn value(self) -> u16 {
+        self.0
+    }
+}
+
+/// The tree state of a node, which C++ embeds in DOM::Node as its only storage of it: the node's type, its node
+/// document, its root, whether it is connected, its tree links, and how it stands in its document's style engine.
+/// https://dom.spec.whatwg.org/#concept-tree
+#[derive(Trace)]
+#[repr(C)]
+pub struct NodeCore {
+    parent: NodeMember,
+    first_child: NodeMember,
+    last_child: NodeMember,
+    next_sibling: NodeMember,
+    previous_sibling: NodeMember,
+    document: DocumentMember,
+    root: NodeMember,
+    /// The node's identity in its document's style engine. Only an element, a text node, a shadow root or a document
+    /// takes one.
+    style_node_id: StyleNodeField,
+    // NB: The type is set as the node is made, and never changes.
+    node_type: NodeType,
+    /// The NODE_* flags.
+    flags: Cell<u8>,
+    cpp_flags: CppNodeFlags,
+    /// The generation of the node's child list in which the child indices its element children remember hold, which
+    /// is never 0. See child_index.rs.
+    child_index_generation: Cell<u32>,
+}
+
+impl NodeCore {
+    // The offsets of the compressed tree links in the core, which the engine follows itself for the direct getters of
+    // Node's attributes.
+    pub(super) const PARENT_OFFSET: usize = core::mem::offset_of!(NodeCore, parent);
+    pub(super) const FIRST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, first_child);
+    pub(super) const LAST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, last_child);
+    pub(super) const PREVIOUS_SIBLING_OFFSET: usize = core::mem::offset_of!(NodeCore, previous_sibling);
+    pub(super) const NEXT_SIBLING_OFFSET: usize = core::mem::offset_of!(NodeCore, next_sibling);
+
+    #[inline(always)]
+    pub fn node_type(&self) -> NodeType {
+        self.node_type
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-node-document
+    #[inline(always)]
+    pub fn document(&self) -> NodePointer {
+        self.document.get().expect("a node always has a node document")
+    }
+
+    /// The root of the node's tree, which links.rs keeps up to date as the node is inserted and removed.
+    /// https://dom.spec.whatwg.org/#concept-tree-root
+    #[inline(always)]
+    pub fn root(&self) -> NodePointer {
+        self.root.get().expect("a node always has a root")
+    }
+
+    #[inline(always)]
+    fn has_flag(&self, flag: u8) -> bool {
+        self.flags.get() & flag != 0
+    }
+
+    /// Whether the node's registered observer list holds any registered observer, see NODE_HAS_REGISTERED_OBSERVERS.
+    #[inline(always)]
+    pub fn has_registered_observers(&self) -> bool {
+        self.has_flag(NODE_HAS_REGISTERED_OBSERVERS)
+    }
+
+    /// https://dom.spec.whatwg.org/#connected
+    #[inline(always)]
+    pub fn is_connected(&self) -> bool {
+        self.has_flag(NODE_IS_CONNECTED)
+    }
+
+    /// Sets or clears NODE_IS_CONNECTED, and clears NODE_AWAITS_CONNECTION_STEPS.
+    #[inline(always)]
+    pub(super) fn set_is_connected(&self, value: bool) {
+        let flags = self.flags.get() & !(NODE_IS_CONNECTED | NODE_AWAITS_CONNECTION_STEPS);
+        self.flags.set(if value { flags | NODE_IS_CONNECTED } else { flags });
+    }
+
+    /// Sets NODE_IS_CONNECTED and NODE_AWAITS_CONNECTION_STEPS, as the node joins a connected tree in an insertion.
+    #[inline(always)]
+    pub(super) fn set_connected_by_insertion(&self) {
+        self.flags
+            .set(self.flags.get() | NODE_IS_CONNECTED | NODE_AWAITS_CONNECTION_STEPS);
+    }
+
+    /// Whether the node awaits the steps of the insertion that connected it, see NODE_AWAITS_CONNECTION_STEPS.
+    #[inline(always)]
+    pub(super) fn awaits_connection_steps(&self) -> bool {
+        self.has_flag(NODE_AWAITS_CONNECTION_STEPS)
+    }
+
+    /// Clears NODE_AWAITS_CONNECTION_STEPS, and answers whether it was set.
+    #[inline(always)]
+    pub(super) fn take_awaits_connection_steps(&self) -> bool {
+        let flags = self.flags.get();
+        self.flags.set(flags & !NODE_AWAITS_CONNECTION_STEPS);
+        flags & NODE_AWAITS_CONNECTION_STEPS != 0
+    }
+
+    #[inline(always)]
+    pub fn is_closed_shadow_root(&self) -> bool {
+        self.has_flag(NODE_IS_CLOSED_SHADOW_ROOT)
+    }
+
+    #[inline(always)]
+    pub fn is_in_editable_subtree(&self) -> bool {
+        self.has_flag(NODE_IN_EDITABLE_SUBTREE)
+    }
+
+    /// Sets or clears NODE_HAS_REGISTERED_OBSERVERS, as the node's registered observer list gains its first registered
+    /// observer or loses its last, see mutation_observers.rs.
+    #[inline(always)]
+    pub(super) fn set_has_registered_observers(&self, value: bool) {
+        let flags = self.flags.get() & !NODE_HAS_REGISTERED_OBSERVERS;
+        self.flags.set(if value {
+            flags | NODE_HAS_REGISTERED_OBSERVERS
+        } else {
+            flags
+        });
+    }
+
+    #[inline(always)]
+    pub(super) fn set_in_editable_subtree(&self, value: bool) {
+        let flags = self.flags.get() & !NODE_IN_EDITABLE_SUBTREE;
+        self.flags
+            .set(if value { flags | NODE_IN_EDITABLE_SUBTREE } else { flags });
+    }
+
+    #[inline(always)]
+    pub fn style_node_id(&self) -> Option<StyleNodeID> {
+        self.style_node_id.get()
+    }
+
+    #[inline(always)]
+    pub fn parent(&self) -> Option<NodePointer> {
+        self.parent.get()
+    }
+
+    #[inline(always)]
+    pub fn first_child(&self) -> Option<NodePointer> {
+        self.first_child.get()
+    }
+
+    #[inline(always)]
+    pub fn last_child(&self) -> Option<NodePointer> {
+        self.last_child.get()
+    }
+
+    #[inline(always)]
+    pub fn next_sibling(&self) -> Option<NodePointer> {
+        self.next_sibling.get()
+    }
+
+    #[inline(always)]
+    pub fn previous_sibling(&self) -> Option<NodePointer> {
+        self.previous_sibling.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_parent(&self, node: Option<NodePointer>) {
+        self.parent.set(node);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_first_child(&self, node: Option<NodePointer>) {
+        self.first_child.set(node);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_last_child(&self, node: Option<NodePointer>) {
+        self.last_child.set(node);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_next_sibling(&self, node: Option<NodePointer>) {
+        self.next_sibling.set(node);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_previous_sibling(&self, node: Option<NodePointer>) {
+        self.previous_sibling.set(node);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_root(&self, node: NodePointer) {
+        self.root.set(Some(node));
+    }
+
+    #[inline(always)]
+    pub(super) fn child_index_generation(&self) -> u32 {
+        self.child_index_generation.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_child_index_generation(&self, generation: u32) {
+        self.child_index_generation.set(generation);
+    }
+}
+
+/// The version counters of the tree a ParentNode heads, which C++ embeds in DOM::ParentNode as its only storage of them.
+/// See tree_version.rs.
+#[derive(Trace)]
+#[repr(C)]
+pub struct ParentNodeCore {
+    dom_tree_version: Cell<u64>,
+    character_data_version: Cell<u64>,
+}
+
+impl ParentNodeCore {
+    /// The core of a new ParentNode, whose children never changed.
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self {
+            dom_tree_version: Cell::new(0),
+            character_data_version: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn dom_tree_version(&self) -> u64 {
+        self.dom_tree_version.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_dom_tree_version(&self, version: u64) {
+        self.dom_tree_version.set(version);
+    }
+
+    #[inline(always)]
+    pub fn character_data_version(&self) -> u64 {
+        self.character_data_version.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_character_data_version(&self, version: u64) {
+        self.character_data_version.set(version);
+    }
+}
+
+#[cfg(test)]
+impl NodeMember {
+    pub(crate) fn null_for_test() -> Self {
+        Self(Cell::new(0))
+    }
+}
+
+#[cfg(test)]
+impl ShadowRootMember {
+    pub(crate) fn null_for_test() -> Self {
+        Self(Cell::new(0))
+    }
+
+    pub(crate) fn set_for_test(&self, shadow_root: Option<NodePointer>) {
+        self.0.set(shadow_root.map_or(0, NodePointer::compressed));
+    }
+}
+
+#[cfg(test)]
+impl CharacterDataCore {
+    pub(crate) fn for_test(data: &str) -> Self {
+        Self {
+            data: StringField::for_test(data),
+        }
+    }
+}
+
+#[cfg(test)]
+impl DocumentFragmentCore {
+    pub(crate) fn null_for_test() -> Self {
+        Self {
+            host: ElementMember(Cell::new(0)),
+            style_engine_tree_scope: TreeScopeField(Cell::new(0)),
+        }
+    }
+
+    pub(crate) fn set_host_for_test(&self, host: Option<NodePointer>) {
+        self.host.0.set(host.map_or(0, NodePointer::compressed));
+    }
+
+    pub(crate) fn set_style_engine_tree_scope_for_test(&self, tree_scope: TreeScopeID) {
+        self.style_engine_tree_scope.0.set(tree_scope.0);
+    }
+}
+
+#[cfg(test)]
+impl DocumentCore {
+    pub(crate) fn for_test() -> Self {
+        Self::new()
+    }
+
+    pub(crate) fn set_flags_for_test(&self, flags: u8) {
+        self.flags.set(self.flags.get() | flags);
+    }
+
+    pub(crate) fn set_may_have_blocking_wheel_event_listener_for_test(&self) {
+        self.flags
+            .set(self.flags.get() | DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER);
+    }
+}
+
+impl NodeCore {
+    /// Sets the node document of the node, an Attr node, for which that is all setting it does.
+    #[inline(always)]
+    pub(super) fn set_document_of_attr(&self, document: NodePointer) {
+        self.document.0.set(document.compressed());
+    }
+}
+
+#[cfg(test)]
+impl NodeCore {
+    pub(crate) fn set_has_registered_observers_for_test(&self) {
+        self.flags.set(self.flags.get() | NODE_HAS_REGISTERED_OBSERVERS);
+    }
+
+    pub(crate) fn set_style_node_id_for_test(&self, node: Option<StyleNodeID>) {
+        self.style_node_id.0.set(node.map_or(0, StyleNodeID::raw));
+    }
+
+    pub(crate) fn set_document_for_test(&self, document: NodePointer) {
+        self.document.0.set(document.compressed());
+    }
+
+    pub(crate) fn set_is_connected_for_test(&self) {
+        self.flags.set(self.flags.get() | NODE_IS_CONNECTED);
+    }
+
+    pub(crate) fn set_is_closed_shadow_root_for_test(&mut self) {
+        self.flags.set(self.flags.get() | NODE_IS_CLOSED_SHADOW_ROOT);
+    }
+
+    /// The core of a node of `node_type`, `node`, for a test tree: the root of a tree of its own, whose node document is
+    /// `document`.
+    pub(crate) fn for_test(node_type: NodeType, node: NodePointer, document: NodePointer) -> Self {
+        Self::new(node_type, node, document)
+    }
+}
+
+impl NodeCore {
+    /// The core of `node`, a new node of `node_type` that is no document: the root of a tree of its own, which is not
+    /// connected, and whose node document is `document`.
+    #[inline(always)]
+    pub(super) fn new(node_type: NodeType, node: NodePointer, document: NodePointer) -> Self {
+        let member = |node: Option<NodePointer>| NodeMember(Cell::new(node.map_or(0, NodePointer::compressed)));
+        Self {
+            parent: member(None),
+            first_child: member(None),
+            last_child: member(None),
+            next_sibling: member(None),
+            previous_sibling: member(None),
+            document: DocumentMember(Cell::new(document.compressed())),
+            root: member(Some(node)),
+            style_node_id: StyleNodeField(Cell::new(0)),
+            node_type,
+            flags: Cell::new(0),
+            cpp_flags: CppNodeFlags(Cell::new(0)),
+            child_index_generation: Cell::new(1),
+        }
+    }
+
+    /// Sets the NODE_* flags `flags` of a new node, as the constructors of the classes of nodes that start out with them
+    /// set them: a closed shadow root says so, and a document is connected.
+    #[inline(always)]
+    pub(super) fn set_initial_flags(&self, flags: u8) {
+        self.flags.set(self.flags.get() | flags);
+    }
+}
+
+#[cfg(test)]
+impl ElementMember {
+    pub(crate) fn null_for_test() -> Self {
+        Self(Cell::new(0))
+    }
+
+    pub(crate) fn set_for_test(&self, element: Option<NodePointer>) {
+        self.0.set(element.map_or(0, NodePointer::compressed));
+    }
+}
+
+#[cfg(test)]
+impl TextCore {
+    pub(crate) fn null_for_test() -> Self {
+        Self {
+            assigned_slot: ElementMember::null_for_test(),
+            max_length: Cell::new(TEXT_NO_MAX_LENGTH),
+            is_password_input: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn set_assigned_slot_for_test(&self, slot: Option<NodePointer>) {
+        self.assigned_slot.set_for_test(slot);
+    }
+}
+
+#[cfg(test)]
+impl ParentNodeCore {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            dom_tree_version: Cell::new(0),
+            character_data_version: Cell::new(0),
+        }
+    }
+}
+
+// NB: Node.cpp asserts the same layout of the C++ types these are seen as.
+const _: () = assert!(size_of::<NodeMember>() == 4 && align_of::<NodeMember>() == 4);
+const _: () = assert!(size_of::<DocumentMember>() == 4 && align_of::<DocumentMember>() == 4);
+const _: () = assert!(size_of::<NodeType>() == 2 && align_of::<NodeType>() == 2);
+const _: () = assert!(size_of::<ElementMember>() == 4 && align_of::<ElementMember>() == 4);
+const _: () = assert!(size_of::<ShadowRootMember>() == 4 && align_of::<ShadowRootMember>() == 4);
+const _: () = assert!(size_of::<TreeScopeField>() == 4 && align_of::<TreeScopeField>() == 4);
+const _: () = assert!(size_of::<StyleNodeField>() == 4 && align_of::<StyleNodeField>() == 4);
+const _: () = assert!(size_of::<CppNodeFlags>() == 1 && align_of::<CppNodeFlags>() == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(compressed: u32) -> NodeMember {
+        NodeMember(Cell::new(compressed))
+    }
+
+    #[test]
+    fn null_member_names_no_node() {
+        assert_eq!(member(0).get(), None);
+    }
+
+    #[test]
+    fn members_name_the_same_node_exactly_when_their_compressed_pointers_are_equal() {
+        assert!(member(0x2000_0000).get().is_some());
+        assert_eq!(member(0x2000_0000).get(), member(0x2000_0000).get());
+        assert_ne!(member(0x2000_0000).get(), member(0x2000_0001).get());
+    }
+}

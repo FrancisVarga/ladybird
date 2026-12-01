@@ -7,14 +7,17 @@
 #pragma once
 
 #include <AK/Utf16View.h>
+#include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
+#include <LibFetch/ContentSecurityPolicy/RequestViolation.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/Forward.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
-#include <LibWeb/ContentSecurityPolicy/FetchIntegration.h>
+#include <LibWeb/Forward.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
 
 namespace Web::ContentSecurityPolicy {
 
+void report_a_violation_of_a_request(JS::Realm&, RequestViolation const&);
 [[nodiscard]] ViolationReporter violation_reporter_for_request(JS::Realm&, NonnullRefPtr<Fetch::Infrastructure::Request>);
 void report_a_violation_found_in_another_process(HTML::EnvironmentSettingsObject&, u64 policy_index, Utf16FlyString const& directive, URL::URL resource);
 WEB_API void report_a_violation_found_in_another_process(HTML::EnvironmentSettingsObject&, u64 policy_index, RemoteViolationDirective, URL::URL resource);

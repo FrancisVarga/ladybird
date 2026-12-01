@@ -5,11 +5,11 @@
  */
 
 use ak::Utf16FlyString;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 pub use crate::layout::environment::PrivateEnvironment;
@@ -59,7 +59,7 @@ impl PrivateName {
 
 // SAFETY: The symbol is the only cell a private name holds.
 unsafe impl Trace for PrivateName {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.symbol.trace(visitor);
     }
 }
@@ -77,7 +77,7 @@ define_cell!(PrivateEnvironment, Other);
 
 // SAFETY: Visits the outer environment and the names.
 unsafe impl Trace for PrivateEnvironment {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.outer.trace(visitor);
         self.storage.trace(visitor);
     }

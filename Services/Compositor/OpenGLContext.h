@@ -20,8 +20,8 @@
 
 class SkImage;
 
-#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS)
-#    define ENABLE_WEBGL_CPU_PAINTING_SURFACE
+#if defined(AK_OS_MACOS) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)) || defined(AK_OS_WINDOWS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#    define ENABLE_WEBGL
 #endif
 
 namespace Compositor {
@@ -66,7 +66,6 @@ public:
     u32 default_framebuffer() const;
     u32 default_renderbuffer() const;
 
-    WebGLVersion webgl_version() const { return m_webgl_version; }
     bool supports_pixel_buffer_objects() const;
     bool supports_pack_subimage_parameters() const;
     bool can_copy_images_into_textures();
@@ -104,7 +103,7 @@ private:
 #if defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
     void create_texture_from_egl_image(ColorBuffer&);
 #endif
-#if defined(ENABLE_WEBGL_CPU_PAINTING_SURFACE)
+#ifdef ENABLE_WEBGL
     void allocate_cpu_painting_surface(ColorBuffer&);
     void copy_default_framebuffer_to_cpu_painting_surface();
 #endif

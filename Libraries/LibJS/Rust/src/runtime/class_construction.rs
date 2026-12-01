@@ -7,8 +7,8 @@
 use core::cell::Cell;
 
 use ak::{ScopeGuard, Utf16FlyString};
+use libgc_api::Trace;
 use libjs_abi::ClassElementKind;
-use libjs_runtime_macros::Trace;
 
 use crate::bytecode::class_blueprint::{ClassBlueprint, ClassElementDescriptor};
 use crate::bytecode::executable::Executable;
@@ -223,7 +223,6 @@ pub fn construct_class(
                     vm.lexical_environment(),
                     running_execution_context(vm).private_environment(),
                     home_object,
-                    realm.function_prototype(),
                 );
 
                 let method_value = Value::from_object(method_function);
@@ -357,7 +356,6 @@ pub fn construct_class(
                             vm.lexical_environment(),
                             running_execution_context(vm).private_environment(),
                             home_object,
-                            realm.function_prototype(),
                         );
                         if has_computed_name {
                             let ClassElementName::PropertyKey(key) = &element_name else {
@@ -397,7 +395,6 @@ pub fn construct_class(
                     vm.lexical_environment(),
                     running_execution_context(vm).private_environment(),
                     home_object,
-                    realm.function_prototype(),
                 );
                 static_elements.push(StaticElement::Block(body_function));
             }

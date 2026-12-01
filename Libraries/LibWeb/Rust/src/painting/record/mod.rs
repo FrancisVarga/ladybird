@@ -55,6 +55,10 @@ pub struct RecordingOutput {
     pub(crate) root_background_canvas_rect: CssPixelRect,
     /// The name of the chunk the canvas was recorded into, outside the walked scopes, or none where it drew nothing.
     pub(crate) prologue_id: Option<crate::painting::display_list::chunks::ChunkId>,
+    pub(crate) find_in_page_current_match_bounces: bool,
+    pub(crate) find_in_page_dim_opacity: f32,
+    /// Whether the recording drew the inspector's overlays.
+    pub(crate) has_inspector_overlays: bool,
     pub root_group_color: libgfx_rust::Color,
     /// The rows' hit-test items stamp of the frame the recording recorded: hit testing walks its rows, which place
     /// other items in a frame with another stamp or another visual context tree.
@@ -170,6 +174,7 @@ pub(crate) struct BasePaintFacts {
     pub has_fixed_background: bool,
     pub has_scroll_offset_dependent_background: bool,
     pub paints_column_rules: bool,
+    pub paints_gap_decorations: bool,
     pub paint_phase_mask: u8,
 }
 
@@ -399,7 +404,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         &mut self,
         node: crate::layout::node_data::NodeSlotId,
         highlight: HighlightPseudoElement,
-    ) -> Arc<paint::text::SelectionStyleAnswer> {
+    ) -> Option<Arc<paint::text::SelectionStyleAnswer>> {
         let key = node.index;
         let is_current = highlight == HighlightPseudoElement::SearchTextCurrent;
         let cached = if is_current {
@@ -414,8 +419,15 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let committed = self
             .first_non_anonymous_ancestor_row(node)
             .and_then(|element_row| self.committed_highlight_pseudo_style(highlight, node, element_row));
-        let answer =
-            Self::highlight_style_answer(committed, || self.default_search_text_style(style_source, highlight));
+        // While find-in-page dims the page, a match other than the current one is a highlight only where a style makes
+        // it one.
+        let answer = if committed.is_none() && !is_current && self.inputs.dims_page_for_find_in_page {
+            None
+        } else {
+            Some(Self::highlight_style_answer(committed, || {
+                self.default_search_text_style(style_source, highlight)
+            }))
+        };
         let cache = if is_current {
             &mut self.scratch.search_text_current_style_cache
         } else {
@@ -564,26 +576,28 @@ impl<O: Observer> PaintRecorder<'_, O> {
         style_source: crate::layout::node_data::NodeSlotId,
         highlight: HighlightPseudoElement,
     ) -> paint::text::SelectionStyleAnswer {
-        if highlight == HighlightPseudoElement::SearchTextCurrent {
+        let is_current = highlight == HighlightPseudoElement::SearchTextCurrent;
+        let dims_page = self.inputs.dims_page_for_find_in_page;
+        let facts = if dims_page && !is_current {
+            Default::default()
+        } else if is_current && !self.paint_state.search_text.current_match_is_painted_over_dim {
             let background_color = self.default_selection_background(style_source, true);
-            return paint::text::SelectionStyleAnswer {
-                facts: crate::painting::host::FfiSelectionStyleFacts {
-                    background_color,
-                    wash_color: background_color,
-                    ..Default::default()
-                },
-                shadows: Vec::new(),
-                decoration_metrics: None,
-            };
-        }
-        let background_color = libgfx_rust::Color::from_rgb(255, 255, 0);
-        paint::text::SelectionStyleAnswer {
-            facts: crate::painting::host::FfiSelectionStyleFacts {
+            crate::painting::host::FfiSelectionStyleFacts {
+                background_color,
+                wash_color: background_color,
+                ..Default::default()
+            }
+        } else {
+            let background_color = libgfx_rust::Color::from_rgb(255, 255, 0);
+            crate::painting::host::FfiSelectionStyleFacts {
                 background_color,
                 text_color: Some(libgfx_rust::Color::from_rgb(0, 0, 0)).into(),
                 wash_color: background_color,
                 ..Default::default()
-            },
+            }
+        };
+        paint::text::SelectionStyleAnswer {
+            facts,
             shadows: Vec::new(),
             decoration_metrics: None,
         }
@@ -686,6 +700,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                     paintable,
                 ),
             paints_column_rules: paint::column_rule::has_visible_column_rule(style),
+            paints_gap_decorations: paint::gap_decorations::has_visible_gap_decorations(style),
             paint_phase_mask: 0,
         };
         facts.paint_phase_mask = paint::paint_phase_mask(self, paintable, style, &facts);
@@ -756,7 +771,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if self.svg_resource_walk.is_some() {
             let transform = self
                 .recorder
-                .ambient_inline_transform()
+                .accumulated_inline_transform()
                 .unwrap_or_else(libgfx_rust::AffineTransform::identity);
             return libgfx_rust::FloatSize {
                 width: transform.x_scale(),

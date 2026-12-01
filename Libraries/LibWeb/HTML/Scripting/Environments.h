@@ -10,20 +10,21 @@
 
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
+#include <LibFetch/Fetch/Infrastructure/KeepaliveQuotaAccountant.h>
+#include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
-#include <LibWeb/Fetch/Infrastructure/KeepaliveQuotaAccountant.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
 #include <LibWeb/HTML/Scripting/ModuleMap.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/ServiceWorker/Registration.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 
 namespace Web::HTML {
@@ -67,6 +68,8 @@ public:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#environment-discarding-steps
     virtual void discard_environment() { }
+
+    [[nodiscard]] SerializedEnvironment serialized_environment() const;
 
 protected:
     Environment() = default;

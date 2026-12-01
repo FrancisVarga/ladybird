@@ -29,6 +29,7 @@ static_assert(offsetof(GCCellTypeInfo, finalize) == offsetof(CellTypeInfo, final
 static_assert(offsetof(GCCellTypeInfo, destroy) == offsetof(CellTypeInfo, destroy));
 static_assert(offsetof(GCCellTypeInfo, external_memory_size) == offsetof(CellTypeInfo, external_memory_size));
 static_assert(offsetof(GCCellTypeInfo, class_name) == offsetof(CellTypeInfo, class_name));
+static_assert(offsetof(GCCellTypeInfo, traced_on_owner_thread) == offsetof(CellTypeInfo, traced_on_owner_thread));
 static_assert(sizeof(CellKind) == sizeof(uint8_t));
 
 static_assert(GC_CELL_KIND_OTHER == to_underlying(CellKind::Other));
@@ -132,6 +133,12 @@ struct CAPI {
         auto* cell = heap.allocate_cell(descriptor, Heap::TriggersCollection::No);
         heap.mark_if_allocated_during_incremental_sweep(*cell);
         return cell;
+    }
+
+    // NB: A large cell has blocks of its own, which the incremental sweep never has pending, so it needs no marking.
+    static Cell* allocate_large_storage_cell(Heap& heap, CellAllocatorDescriptorBase& descriptor, size_t size)
+    {
+        return heap.allocate_large_cell(descriptor, size, Heap::TriggersCollection::No);
     }
 
     static_assert(sizeof(Heap::m_allocated_bytes_since_last_gc) == sizeof(size_t));
@@ -333,6 +340,11 @@ void gc_heap_enqueue_post_gc_task(GCHeap* heap, GCCallback callback, void* conte
     as_heap(heap).enqueue_post_gc_task([callback, context] { callback(context); });
 }
 
+void gc_heap_enqueue_post_move_task(GCHeap* heap, GCCallback callback, void* context)
+{
+    as_heap(heap).enqueue_post_move_task([callback, context] { callback(context); });
+}
+
 void gc_heap_register_sweep_callback(GCHeap* heap, GCCallback callback, void* context)
 {
     as_heap(heap).register_sweep_callback([callback, context] { callback(context); });
@@ -371,7 +383,20 @@ void gc_allocator_set_traced_on_owner_thread_only(GCAllocator* allocator)
 
 void gc_allocator_set_movable(GCAllocator* allocator)
 {
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_large());
     reinterpret_cast<CAPICellAllocator*>(allocator)->set_movable();
+}
+
+void gc_allocator_set_large(GCAllocator* allocator)
+{
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_movable());
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_large();
+}
+
+size_t gc_large_cell_capacity(size_t size)
+{
+    VERIFY(size <= NumericLimits<size_t>::max() - HeapBlock::cells_offset() - HeapBlock::BLOCK_SIZE);
+    return round_up_to_power_of_two(HeapBlock::cells_offset() + size, HeapBlock::BLOCK_SIZE) - HeapBlock::cells_offset();
 }
 
 GCCell* gc_heap_allocate_cell(GCHeap* heap, GCAllocator* allocator)
@@ -386,6 +411,12 @@ GCCell* gc_heap_allocate_storage_cell(GCHeap* heap, GCAllocator* allocator)
     return as_gc_cell(CAPI::allocate_storage_cell(as_heap(heap), descriptor));
 }
 
+GCCell* gc_heap_allocate_large_storage_cell(GCHeap* heap, GCAllocator* allocator, size_t size)
+{
+    auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    return as_gc_cell(CAPI::allocate_large_storage_cell(as_heap(heap), descriptor, size));
+}
+
 GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
 {
 #ifdef HAS_ADDRESS_SANITIZER
@@ -394,8 +425,16 @@ GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
     return nullptr;
 #else
     auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    // NB: Large cells only come from gc_heap_allocate_large_storage_cell().
+    if (descriptor.is_large())
+        return nullptr;
     return reinterpret_cast<GCCell**>(CAPI::local_free_cells(as_heap(heap), descriptor));
 #endif
+}
+
+GCHeap* gc_cell_heap(GCCell const* cell)
+{
+    return reinterpret_cast<GCHeap*>(&HeapBlockBase::from_cell(reinterpret_cast<Cell const*>(cell))->heap());
 }
 
 void* gc_cell_heap_context(GCCell const* cell)
@@ -455,6 +494,11 @@ GCWeakImpl* gc_heap_create_weak_impl(GCHeap* heap, GCCell* cell)
     // NB: A weak impl without references is reclaimed by the next weak block sweep.
     impl->ref();
     return as_gc_weak_impl(impl);
+}
+
+GCWeakImpl* gc_cell_create_weak_impl(GCCell* cell)
+{
+    return gc_heap_create_weak_impl(gc_cell_heap(cell), cell);
 }
 
 GCWeakImpl* gc_weak_impl_null(void)
@@ -518,6 +562,16 @@ void gc_marker_visit_ephemeron_without_pinning(GCMarker* marker, GCCell* key, GC
 void gc_marker_visit_member(GCMarker* marker, uint32_t const* slot)
 {
     FFI::rust_gc_marker_visit_member(reinterpret_cast<FFI::Marker*>(marker), slot);
+}
+
+void gc_marker_visit_owned_member(GCMarker* marker, uint32_t const* slot)
+{
+    FFI::rust_gc_marker_visit_owned_member(reinterpret_cast<FFI::Marker*>(marker), slot);
+}
+
+void gc_marker_visit_owned_cell_pointer(GCMarker* marker, uintptr_t const* slot)
+{
+    FFI::rust_gc_marker_visit_owned_cell_pointer(reinterpret_cast<FFI::Marker*>(marker), slot);
 }
 
 void gc_marker_visit_interior_pointer(GCMarker* marker, uintptr_t const* slot, GCCell* cell)

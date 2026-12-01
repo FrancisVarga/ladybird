@@ -1,0 +1,267 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The members of HTMLElement that are implemented in Rust, https://html.spec.whatwg.org/multipage/dom.html#htmlelement
+
+use ak::Utf16String;
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, HTMLElementBooleanMember, HTMLElementStringMember, Hidden, HiddenValue,
+    InvalidContentEditableValue, PopoverException,
+};
+use libweb_rust::dom::node_class::NodeClassId;
+
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::{CallContext, Exception, WebIdlResult};
+
+/// https://html.spec.whatwg.org/multipage/dom.html#showpopoveroptions
+pub(crate) struct ShowPopoverOptions {
+    pub(crate) source: Option<CppInterface>,
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#togglepopoveroptions
+pub(crate) struct TogglePopoverOptions {
+    pub(crate) parent: ShowPopoverOptions,
+    pub(crate) force: Option<bool>,
+}
+
+pub(crate) enum BooleanOrUnrestrictedDoubleOrDOMString {
+    Boolean(bool),
+    UnrestrictedDouble(f64),
+    DOMString(Utf16String),
+}
+
+pub(crate) enum TogglePopoverOptionsOrBoolean {
+    TogglePopoverOptions(TogglePopoverOptions),
+    Boolean(bool),
+}
+
+fn popover_exception(exception: PopoverException) -> Exception {
+    match exception {
+        PopoverException::NotSupported => dom_exception("NotSupportedError", "Element is not a popover"),
+        PopoverException::InvalidState => {
+            dom_exception("InvalidStateError", "Element is not in a valid state to show a popover")
+        }
+    }
+}
+
+/// The node of the source member of popover options, an HTML element.
+fn source_node(source: Option<&CppInterface>) -> Option<DomNode> {
+    source.map(|source| {
+        DomNode::of_wrapper(&source.wrapper(), NodeClassId::HTMLElement).expect("the source is an HTML element")
+    })
+}
+
+/// https://html.spec.whatwg.org/multipage/popover.html#dom-popover
+pub(crate) fn popover(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::html_element_popover(this.cell()) }.map(Utf16String::from_utf8))
+}
+
+/// https://html.spec.whatwg.org/multipage/popover.html#dom-popover
+pub(crate) fn set_popover(this: &DomNode, _: &mut CallContext, value: Option<Utf16String>) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_html_element_popover(this.cell(), value) };
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/popover.html#dom-showpopover
+pub(crate) fn show_popover(this: &DomNode, _: &mut CallContext, options: ShowPopoverOptions) -> WebIdlResult<()> {
+    let source = source_node(options.source.as_ref());
+    // SAFETY: The nodes are live HTML elements, and the bindings run on the main thread.
+    unsafe { dom_bindings::html_element_show_popover(this.cell(), source.as_ref().map(DomNode::cell)) }
+        .map_err(popover_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/popover.html#dom-hidepopover
+pub(crate) fn hide_popover(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::html_element_hide_popover(this.cell()) }.map_err(popover_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/popover.html#dom-togglepopover
+pub(crate) fn toggle_popover(
+    this: &DomNode,
+    _: &mut CallContext,
+    options: TogglePopoverOptionsOrBoolean,
+) -> WebIdlResult<bool> {
+    // 1. Let force be null.
+    // 2. If options is a boolean, set force to options.
+    // 3. Otherwise, if options["force"] exists, set force to options["force"].
+    // 4. Let source be options["source"] if it exists; otherwise, null.
+    let (force, source) = match &options {
+        TogglePopoverOptionsOrBoolean::Boolean(force) => (Some(*force), None),
+        TogglePopoverOptionsOrBoolean::TogglePopoverOptions(options) => {
+            (options.force, source_node(options.parent.source.as_ref()))
+        }
+    };
+    // SAFETY: The nodes are live HTML elements, and the bindings run on the main thread.
+    unsafe { dom_bindings::html_element_toggle_popover(this.cell(), force, source.as_ref().map(DomNode::cell)) }
+        .map_err(popover_exception)
+}
+
+fn boolean_member(this: &DomNode, member: HTMLElementBooleanMember) -> WebIdlResult<bool> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::html_element_boolean_member(this.cell(), member) })
+}
+
+fn set_boolean_member(this: &DomNode, member: HTMLElementBooleanMember, value: bool) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_html_element_boolean_member(this.cell(), member, value) };
+    Ok(())
+}
+
+fn string_member(this: &DomNode, member: HTMLElementStringMember) -> WebIdlResult<Utf16String> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(Utf16String::from_utf8(unsafe {
+        dom_bindings::html_element_string_member(this.cell(), member)
+    }))
+}
+
+fn set_string_member(this: &DomNode, member: HTMLElementStringMember, value: Utf16String) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_html_element_string_member(this.cell(), member, value) };
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-translate
+pub(crate) fn translate(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
+    boolean_member(this, HTMLElementBooleanMember::Translate)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-translate
+pub(crate) fn set_translate(this: &DomNode, _: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    set_boolean_member(this, HTMLElementBooleanMember::Translate, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-dir
+pub(crate) fn dir(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    string_member(this, HTMLElementStringMember::Dir)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-dir
+pub(crate) fn set_dir(this: &DomNode, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    set_string_member(this, HTMLElementStringMember::Dir, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-hidden
+pub(crate) fn hidden(
+    this: &DomNode,
+    _: &mut CallContext,
+) -> WebIdlResult<Option<BooleanOrUnrestrictedDoubleOrDOMString>> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(Some(match unsafe { dom_bindings::html_element_hidden(this.cell()) } {
+        Hidden::UntilFound => BooleanOrUnrestrictedDoubleOrDOMString::DOMString(Utf16String::from_utf8("until-found")),
+        Hidden::Boolean(hidden) => BooleanOrUnrestrictedDoubleOrDOMString::Boolean(hidden),
+    }))
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-hidden
+pub(crate) fn set_hidden(
+    this: &DomNode,
+    _: &mut CallContext,
+    value: Option<BooleanOrUnrestrictedDoubleOrDOMString>,
+) -> WebIdlResult<()> {
+    let value = match value {
+        Some(BooleanOrUnrestrictedDoubleOrDOMString::Boolean(value)) => HiddenValue::Boolean(value),
+        Some(BooleanOrUnrestrictedDoubleOrDOMString::UnrestrictedDouble(value)) => HiddenValue::Double(value),
+        Some(BooleanOrUnrestrictedDoubleOrDOMString::DOMString(value)) => HiddenValue::String(value),
+        None => HiddenValue::Null,
+    };
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_html_element_hidden(this.cell(), value) };
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
+pub(crate) fn draggable(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
+    boolean_member(this, HTMLElementBooleanMember::Draggable)
+}
+
+/// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
+pub(crate) fn set_draggable(this: &DomNode, _: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    set_boolean_member(this, HTMLElementBooleanMember::Draggable, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
+pub(crate) fn spellcheck(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
+    boolean_member(this, HTMLElementBooleanMember::Spellcheck)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
+pub(crate) fn set_spellcheck(this: &DomNode, _: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    set_boolean_member(this, HTMLElementBooleanMember::Spellcheck, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
+pub(crate) fn writing_suggestions(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    string_member(this, HTMLElementStringMember::WritingSuggestions)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
+pub(crate) fn set_writing_suggestions(this: &DomNode, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    set_string_member(this, HTMLElementStringMember::WritingSuggestions, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#attr-autocapitalize
+pub(crate) fn autocapitalize(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    string_member(this, HTMLElementStringMember::Autocapitalize)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#attr-autocapitalize
+pub(crate) fn set_autocapitalize(this: &DomNode, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    set_string_member(this, HTMLElementStringMember::Autocapitalize, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-autocorrect
+pub(crate) fn autocorrect(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
+    boolean_member(this, HTMLElementBooleanMember::Autocorrect)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-autocorrect
+pub(crate) fn set_autocorrect(this: &DomNode, _: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    set_boolean_member(this, HTMLElementBooleanMember::Autocorrect, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-contenteditable
+pub(crate) fn content_editable(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(Utf16String::from_ascii(
+        unsafe { dom_bindings::html_element_content_editable(this.cell()) }.as_bytes(),
+    ))
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-contenteditable
+pub(crate) fn set_content_editable(this: &DomNode, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::set_html_element_content_editable(this.cell(), value) }.map_err(
+        |InvalidContentEditableValue| {
+            dom_exception(
+                "SyntaxError",
+                "Invalid contentEditable value, must be 'true', 'false', 'plaintext-only' or 'inherit'",
+            )
+        },
+    )
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-iscontenteditable
+pub(crate) fn is_content_editable(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::html_element_is_content_editable(this.cell()) })
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-accesskeylabel
+pub(crate) fn access_key_label(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::html_element_access_key_label(this.cell()) })
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-click
+pub(crate) fn click(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
+    // SAFETY: The node is a live HTML element, and the bindings run on the main thread.
+    unsafe { dom_bindings::html_element_click(this.cell()) };
+    Ok(())
+}

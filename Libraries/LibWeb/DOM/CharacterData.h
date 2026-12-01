@@ -16,21 +16,25 @@
 
 namespace Web::DOM {
 
+// The callbacks libweb_rust makes as it replaces the data of a CharacterData node (see Rust/src/dom/character_data.rs).
+struct RustCharacterDataHooks {
+    static void character_data_replaced(Node*, size_t old_data, size_t offset, size_t count, size_t data_length, u8 steps);
+    static AbstractRange* selection_range(Node* document);
+};
+
 // https://dom.spec.whatwg.org/#characterdata
-class WEB_API CharacterData
+class WEB_API AK_COMPACT_EMPTY_BASES CharacterData
     : public Node
     , public ChildNode<CharacterData>
     , public NonDocumentTypeChildNode<CharacterData> {
     WEB_WRAPPABLE(CharacterData, Node);
-    GC_DECLARE_ALLOCATOR(CharacterData);
 
 public:
-    virtual ~CharacterData() override;
-
-    Utf16String const& data() const { return m_data; }
+    Utf16String const& data() const { return m_character_data_core.data; }
     void set_data(Utf16View const&);
+    void set_data(Utf16String const&);
 
-    unsigned length_in_utf16_code_units() const { return m_data.length_in_code_units(); }
+    unsigned length_in_utf16_code_units() const { return m_character_data_core.data.length_in_code_units(); }
 
     WebIDL::ExceptionOr<Utf16String> substring_data(size_t offset_in_utf16_code_units, size_t count_in_utf16_code_units) const;
     WebIDL::ExceptionOr<void> append_data(Utf16View const&);
@@ -53,7 +57,9 @@ protected:
         OwnPtr<Unicode::Segmenter> word_segmenter;
     };
 
-    CharacterData(Document&, NodeType, Utf16String);
+    // NB: libweb_rust defines, allocates and destroys every CharacterData node, see Rust/src/dom/node_objects.rs.
+    explicit CharacterData(VtableProbe);
+    virtual ~CharacterData() override = default;
 
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
     RareData& ensure_character_data_rare_data() const;
@@ -61,9 +67,14 @@ protected:
     RareData const* character_data_rare_data() const;
 
 private:
+    friend struct RustCharacterDataHooks;
+
     virtual size_t external_memory_size() const override;
 
-    Utf16String m_data;
+    WebIDL::ExceptionOr<void> replace_data(size_t offset, size_t count, Utf16View const&, Utf16String const* data_string);
+    void did_replace_data(Utf16String const& old_data, size_t offset, size_t count, size_t data_length);
+
+    RustFFI::CharacterDataCore m_character_data_core;
 };
 
 }

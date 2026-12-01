@@ -8,10 +8,10 @@
 // stand-in RequestServer client's, which start at 0 in each case.
 
 #include "FetchTestFixtures.h"
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibGC/Testing.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigationSourceSnapshot.h>
@@ -99,6 +99,7 @@ static void start_navigation(FetchHarness const& harness, NonnullRefPtr<ReachedS
         .history_handling = Web::Bindings::NavigationHistoryBehavior::Push,
         .user_involvement = source.user_involvement,
         .navigation_id = navigation_id,
+        .navigation_timing_type = Web::Bindings::NavigationTimingType::BackForward,
     };
     auto& realm = navigable->active_window()->principal_realm();
     auto source_snapshot_params = Web::HTML::create_source_snapshot_params_from_navigation_source_snapshot(realm, request.source_snapshot_params);
@@ -155,6 +156,58 @@ TEST_CASE(a_followed_redirect_runs_its_next_hop_under_the_id_of_its_fetch)
     EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "follow redirect of 1" }));
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /followed", "release lease 0", "stop 0", "start 1 GET /followed-final" }));
     EXPECT(is_rooted(*token));
+}
+
+namespace {
+
+// Sends an invalid follow before forwarding the navigation's real follow.
+class InvalidFollowInjector final : public Web::Fetch::Engine::EngineCommandSink {
+public:
+    explicit InvalidFollowInjector(NonnullRefPtr<ReachedSteps> misbehaviors)
+        : m_engine(Web::HTML::surrounding_agent().network_activity_observers, make<MisbehaviorRecordingAgent>(move(misbehaviors)))
+    {
+    }
+
+    virtual void attach_to_executor(Web::Fetch::Engine::FetchExecutor& executor) override { m_engine.attach_to_executor(executor); }
+
+    virtual void handle_command(Web::Fetch::Engine::EngineCommand command) override
+    {
+        if (auto* resolve = command.get_pointer<ResolveRedirect>()) {
+            if (auto* follow = resolve->resolution.get_pointer<ResolveRedirect::Follow>()) {
+                Web::Fetch::Engine::MainFetchInput next_hop { follow->next_hop.fetch_params, Web::Fetch::Infrastructure::Response::create() };
+                m_engine.handle_command(ResolveRedirect { resolve->fetch_id, resolve->continuation_id, ResolveRedirect::Follow { move(next_hop) } });
+            }
+        }
+        m_engine.handle_command(move(command));
+    }
+
+private:
+    Web::Fetch::Fetching::FetchEngine m_engine;
+};
+
+}
+
+TEST_CASE(a_rejected_follow_leaves_the_redirect_open)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto misbehaviors = make_ref_counted<ReachedSteps>();
+    harness.run_fetches_on(make<InvalidFollowInjector>(misbehaviors));
+    StandInRequestServer request_server { harness };
+    auto completions = make_ref_counted<ReachedSteps>();
+
+    start_navigation(harness, completions, "http://127.0.0.1:8000/rejected-follow"sv, "rejected-follow"_utf16);
+    auto redirect_id = request_server.wait_for_request("GET"sv);
+    request_server.send_headers(redirect_id, 302, { location("/rejected-follow-final"sv) });
+    auto final_id = request_server.wait_for_request("GET"sv);
+    request_server.send_headers(final_id, 200);
+    run_until_completions(harness, completions, 1);
+    harness.settle();
+
+    EXPECT_EQ(misbehaviors->steps, (Vector<ByteString> { "The agent gave main fetch a response other than a network error" }));
+    EXPECT_EQ(completions->steps, (Vector<ByteString> { "navigation params" }));
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /rejected-follow", "release lease 0", "stop 0", "start 1 GET /rejected-follow-final" }));
 }
 
 TEST_CASE(a_redirect_without_a_location_is_accepted_as_the_navigations_response)
@@ -370,6 +423,8 @@ TEST_CASE(a_redirect_abandoned_after_its_request_finished_has_its_lease_released
     VERIFY(token.has_value());
     request_server.send_headers(redirect_id, 302, { location("http://["sv) });
     request_server.send_finished(redirect_id);
+    // The client hears that the request finished before the redirect is abandoned.
+    request_server.deliver_sent_messages();
     run_until_completions(harness, completions, 1);
     request_server.wait_for_message("release lease 0"sv);
     harness.run_until_step(commands, "end of fetch 1"sv);
@@ -468,6 +523,40 @@ TEST_CASE(a_redirect_followed_after_its_fetch_was_aborted_runs_no_hop)
     EXPECT(!is_rooted(controller->token()));
 }
 
+// The abort lands after the redirect's headers arrived but before main fetch hands the redirect over, so the redirect
+// reaches the agent with no continuation for it to answer.
+TEST_CASE(a_redirect_handed_over_after_its_fetch_was_aborted_moves_its_request_on_and_posts_nothing)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto commands = harness.record_commands();
+    StandInRequestServer request_server { harness };
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_navigation_request_for("http://127.0.0.1:8000/early-aborted-redirect"sv);
+    auto controller = GC::make_root(harness.fetch_as_a_navigation(request, recording_responses(harness.realm->heap(), record)));
+    auto redirect_id = request_server.wait_for_request("GET"sv);
+    request_server.send_headers(redirect_id, 302, { location("/early-aborted-final"sv) });
+    request_server.deliver_sent_messages();
+    harness.with_execution_context([&] { controller->abort(*harness.realm, {}); });
+    harness.run_until_responses(record, 1);
+    harness.run_until_step(commands, "end of fetch 1"sv);
+    request_server.wait_for_message("release lease 0"sv);
+
+    // The abort stops the request before main fetch opens the redirect, which releases the lease.
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /early-aborted-redirect", "stop 0", "release lease 0" }));
+
+    // The redirect's steps move the request on to the next URL, and post no answer.
+    harness.with_execution_context([&] { controller->process_next_manual_redirect(); });
+    harness.settle();
+    EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "abort 1", "end of fetch 1" }));
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /early-aborted-redirect", "stop 0", "release lease 0" }));
+    EXPECT_EQ(describe_responses(*record), (Vector<ByteString> { "302" }));
+    EXPECT_EQ(request->redirect_count(), 1);
+    EXPECT(!is_rooted(controller->token()));
+}
+
 // Another navigation takes over while the redirect's process response task is queued.
 TEST_CASE(a_navigation_aborted_while_its_redirect_waits_gets_no_network_error)
 {
@@ -491,7 +580,7 @@ TEST_CASE(a_navigation_aborted_while_its_redirect_waits_gets_no_network_error)
 
         // The redirect's process response task is queued, but has not run.
         VERIFY(was_handed_over(*controller));
-        EXPECT_EQ(controller->original_fetch_params()->request()->redirect_count(), 0);
+        EXPECT_EQ(controller->request()->redirect_count(), 0);
         EXPECT(completions->steps.is_empty());
 
         // The navigation aborts its fetch and completes with null at once.
@@ -507,7 +596,7 @@ TEST_CASE(a_navigation_aborted_while_its_redirect_waits_gets_no_network_error)
     EXPECT_EQ(completions->steps, (Vector<ByteString> { "null" }));
     EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "abort 1", "end of fetch 1", "follow redirect of 1" }));
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /taken-over-redirect", "release lease 0", "stop 0" }));
-    EXPECT_EQ(controller->original_fetch_params()->request()->redirect_count(), 1);
+    EXPECT_EQ(controller->request()->redirect_count(), 1);
     EXPECT(!is_rooted(controller->token()));
 }
 

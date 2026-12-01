@@ -12,7 +12,7 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use std::borrow::Cow;
 
-use ak::{Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
+use ak::{Utf16FlyString, Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
     IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, ThrowCompletionOr, Trace, TypedArrayBase,
@@ -34,7 +34,6 @@ use crate::bindings::{CallContext, WebIdlResult};
 
 /// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
 #[derive(Clone, Eq, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct UsvString(Utf16String);
 
 impl UsvString {
@@ -148,7 +147,6 @@ impl From<UsvString> for Utf16String {
 
 /// https://webidl.spec.whatwg.org/#idl-ByteString
 #[derive(Clone, Eq, PartialEq, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ByteString(Vec<u8>);
 
 impl ByteString {
@@ -245,11 +243,36 @@ pub(crate) fn to_enumeration_value(
     }
 }
 
+/// A value of an enumeration, with AK's one-word representation of it when it is a short string, which is computed when
+/// the program is compiled.
+#[derive(Clone, Copy)]
+pub(crate) struct EnumerationValue {
+    value: &'static str,
+    short_string_raw: Option<usize>,
+}
+
+impl EnumerationValue {
+    pub(crate) const fn new(value: &'static str) -> Self {
+        Self {
+            value,
+            short_string_raw: ak::utf16_short_string_raw(value),
+        }
+    }
+}
+
 /// A value of an enumeration converted to a JS value, https://webidl.spec.whatwg.org/#js-enumeration
-pub(crate) fn enumeration_value_to_js(cx: &CallContext, enumeration_value: &str) -> Value {
+#[inline]
+pub(crate) fn enumeration_value_to_js(cx: &CallContext, enumeration_value: EnumerationValue) -> Value {
+    if let Some(raw) = enumeration_value.short_string_raw {
+        // NB: A short string is its own fly string, so the VM finds the string it made for it before without building
+        //     the string again.
+        // SAFETY: A short string owns no allocation or reference count.
+        let string = unsafe { Utf16FlyString::from_raw_owned(raw) };
+        return Value::from_string(PrimitiveString::create_from_fly_string(cx.vm(), &string));
+    }
     Value::from_string(PrimitiveString::create_from_ascii(
         cx.vm(),
-        enumeration_value.as_bytes(),
+        enumeration_value.value.as_bytes(),
     ))
 }
 
@@ -281,6 +304,13 @@ pub(crate) fn to_long(vm: &Vm, value: Value) -> ThrowCompletionOr<i32> {
     // 1. Let x be ? ConvertToInt(V, 32, "signed").
     // 2. Return the IDL long value that represents the same numeric value as x.
     value.to_i32(vm)
+}
+
+/// https://webidl.spec.whatwg.org/#js-short
+pub(crate) fn to_short(vm: &Vm, value: Value) -> ThrowCompletionOr<i16> {
+    // 1. Let x be ? ConvertToInt(V, 16, "signed").
+    // 2. Return the IDL short value that represents the same numeric value as x.
+    value.to_i16(vm)
 }
 
 /// A JS value converted to an unsigned short, https://webidl.spec.whatwg.org/#js-unsigned-short
@@ -690,7 +720,6 @@ fn check_buffer_of_buffer_source(
 
 /// An IDL BufferSource value, https://webidl.spec.whatwg.org/#BufferSource
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum BufferSource {
     ArrayBuffer(Gc<ArrayBuffer>),
     DataView(Gc<DataView>),
@@ -1291,6 +1320,16 @@ impl ToJs for Utf16String {
     }
 }
 
+/// An interned string, converted through the VM's cache of JS strings for interned strings.
+impl ToJs for Utf16FlyString {
+    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+        Ok(Value::from_string(PrimitiveString::create_from_fly_string(
+            cx.vm(),
+            &self,
+        )))
+    }
+}
+
 impl ToJs for UsvString {
     fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
         self.into_utf16_string().to_js(cx)
@@ -1349,7 +1388,6 @@ pub(crate) enum DOMStringOrDOMStringSequence {
 /// An object of an interface that LibWeb implements in C++, as its wrapper. Only the C++ code knows the object
 /// behind the wrapper, so an implementation hands the wrapper to a service of LibWeb to have something done with it.
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CppInterface(Gc<Object>);
 
 impl CppInterface {

@@ -8,11 +8,11 @@
 
 #include <AK/ThreadID.h>
 #include <AK/WeakPtr.h>
+#include <LibFetch/Fetch/Engine/EngineEventSink.h>
+#include <LibFetch/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/Fetch/Engine/EngineEventSink.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Fetch::Fetching {
@@ -33,5 +33,7 @@ private:
     AK::ThreadID m_agent_thread_id { AK::ThreadID::current() };
     bool m_fetch_ended { false };
 };
+
+void report_response_completed_to_observers(Infrastructure::FetchController&, Infrastructure::Response const&, Infrastructure::FetchTimingInfo const&);
 
 }

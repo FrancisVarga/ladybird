@@ -9,24 +9,25 @@
 #include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/EngineEvent.h>
+#include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
+#include <LibFetch/Fetch/Engine/FetchByteChannel.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
+#include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibJS/Runtime/TypedArray.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Fetch/Engine/EngineEvent.h>
-#include <LibWeb/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibWeb/Fetch/Engine/FetchByteChannel.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Fetching/NetworkBodyPump.h>
+#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 
@@ -85,7 +86,7 @@ NonnullRefPtr<FetchParams> create_sync_xhr_fetch_params(Web::Fetch::Infrastructu
     auto algorithms = FetchAlgorithms::create(FetchAlgorithms::Input { Web::Fetch::Engine::BodyIntent::SyncAccumulate });
     auto request = Web::Fetch::Infrastructure::Request::create();
     auto timing_info = Web::Fetch::Infrastructure::FetchTimingInfo::create();
-    return FetchParams::create(controller, move(request), algorithms, move(timing_info), Web::current_loader_config());
+    return controller.create_fetch_params(move(request), algorithms, move(timing_info), Web::current_loader_config());
 }
 
 struct BodyStreamHarness {
@@ -578,7 +579,7 @@ TEST_CASE(a_body_records_its_sizes_in_its_response_before_its_end_reaches_the_ag
     auto record = records.start(Web::Fetch::Engine::FetchId { 1 }, make<BodySizesRecordingEventSink>(response, recorded), Web::Fetch::Engine::NetworkActivityObservers::create());
     fetch_params->set_engine_record(*record);
 
-    auto pump = NetworkBodyPump::create(fetch_params.ptr(), FetchBodyDeliveryGate::NavigationHold::None, nullptr);
+    auto pump = NetworkBodyPump::create(fetch_params.ptr(), FetchBodyDeliveryGate::NavigationHold::None);
     pump->set_response(response);
     record->deliver_body(*pump->channel());
     VERIFY(pump->channel()->delivery_id().has_value());

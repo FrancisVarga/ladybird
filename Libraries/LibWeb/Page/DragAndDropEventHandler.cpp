@@ -20,6 +20,7 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/DragAndDropEventHandler.h>
+#include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
@@ -31,6 +32,7 @@ void DragAndDropEventHandler::visit_edges(JS::Cell::Visitor& visitor) const
     visitor.visit(m_source_node);
     visitor.visit(m_immediate_user_selection);
     visitor.visit(m_current_target_element);
+    visitor.visit(m_drag_feedback_document);
 }
 
 // https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model
@@ -54,6 +56,7 @@ EventResult DragAndDropEventHandler::handle_drag_start(
     CSSPixelPoint page_offset,
     CSSPixelPoint client_offset,
     CSSPixelPoint offset,
+    CSSPixelPoint drag_origin,
     unsigned button,
     unsigned buttons,
     unsigned modifiers,
@@ -133,13 +136,7 @@ EventResult DragAndDropEventHandler::handle_drag_start(
         auto contents = file.take_contents();
         auto mime_type = MimeSniff::Resource::sniff(contents);
 
-        m_drag_data_store->add_item({
-            .kind = HTML::DragDataStoreItem::Kind::File,
-            .type_string = Utf16String::from_utf8(mime_type.essence()),
-            .data = {},
-            .file_data = move(contents),
-            .file_name = file.name(),
-        });
+        m_drag_data_store->add_file(Utf16FlyString::from_utf8(mime_type.essence()), move(contents), file.name());
     }
 
     // FIXME: 6. If the list of dragged nodes is not empty, then extract the microdata from those nodes into a JSON form, and
@@ -197,19 +194,17 @@ EventResult DragAndDropEventHandler::handle_drag_start(
         //        Text
         //    The actual data
         //        url string
-        m_drag_data_store->add_item({
-            .kind = HTML::DragDataStoreItem::Kind::Text,
-            .type_string = "text/uri-list"_utf16,
-            .data = move(url),
-            .file_data = {},
-            .file_name = {},
-        });
+        m_drag_data_store->add_text("text/uri-list"_utf16_fly_string, url);
     }();
 
-    // FIXME: 8. Update the drag data store default feedback as appropriate for the user agent (if the user is dragging the
-    //           selection, then the selection would likely be the basis for this feedback; if the user is dragging an element,
-    //           then that element's rendering would be used; if the drag began outside the user agent, then the platform
-    //           conventions for determining the drag feedback should be used).
+    // 8. Update the drag data store default feedback as appropriate for the user agent (if the user is dragging the
+    //    selection, then the selection would likely be the basis for this feedback; if the user is dragging an element,
+    //    then that element's rendering would be used; if the drag began outside the user agent, then the platform
+    //    conventions for determining the drag feedback should be used).
+    if (auto* element = as_if<DOM::Element>(m_source_node.ptr()))
+        update_default_feedback(*element, drag_origin);
+    if (auto* source_node = as_if<DOM::Node>(m_source_node.ptr()))
+        m_drag_feedback_document = source_node->document();
 
     // 9. Fire a DND event named dragstart at the source node.
     auto drag_event = fire_a_drag_and_drop_event(m_source_node, HTML::EventNames::dragstart);
@@ -231,6 +226,10 @@ EventResult DragAndDropEventHandler::handle_drag_start(
     //            used as hints for where to put the cursor relative to the resulting image. The values are expressed
     //            as distances in CSS pixels from the left side and from the top side of the image respectively.
     //         2. The drag data store default feedback.
+    m_drag_feedback = m_drag_data_store->bitmap();
+    if (!m_drag_feedback.has_value())
+        m_drag_feedback = m_drag_data_store->default_feedback();
+    show_drag_feedback(client_offset);
 
     return EventResult::Handled;
 }
@@ -254,6 +253,8 @@ EventResult DragAndDropEventHandler::handle_drag_move(
         return this->fire_a_drag_and_drop_event(relevant_global_object, target, name, screen_position, page_offset, client_offset, offset, button, buttons, modifiers, related_target);
     };
 
+    show_drag_feedback(client_offset);
+
     // FIXME: 1. If the user agent is still performing the previous iteration of the sequence (if any) when the next iteration
     //           becomes due, return for this iteration (effectively "skipping missed frames" of the drag-and-drop operation).
 
@@ -261,7 +262,7 @@ EventResult DragAndDropEventHandler::handle_drag_move(
     //    drag operation to "none" (no drag operation).
     auto drag_event = fire_a_drag_and_drop_event(m_source_node, HTML::EventNames::drag);
     if (drag_event->cancelled())
-        m_current_drag_operation = HTML::DataTransferEffect::none;
+        m_current_drag_operation = "none"_utf16_fly_string;
 
     // 3. If the drag event was not canceled and the user has not ended the drag-and-drop operation, check the state of
     //    the drag-and-drop operation, as follows:
@@ -331,37 +332,19 @@ EventResult DragAndDropEventHandler::handle_drag_move(
                 if (allow_text_drop(*m_current_target_element)) {
                     // Set the current drag operation to either "copy" or "move", as appropriate given the platform
                     // conventions.
-                    m_current_drag_operation = HTML::DataTransferEffect::copy;
+                    m_current_drag_operation = "copy"_utf16_fly_string;
                 }
                 // -> Otherwise
                 else {
                     // Reset the current drag operation to "none".
-                    m_current_drag_operation = HTML::DataTransferEffect::none;
+                    m_current_drag_operation = "none"_utf16_fly_string;
                 }
             }
             // Otherwise (if the dragover event is canceled), set the current drag operation based on the values of the
             // effectAllowed and dropEffect attributes of the DragEvent object's dataTransfer object as they stood after
-            // the event dispatch finished, as per the following table:
+            // the event dispatch finished.
             else {
-                auto const& effect_allowed = drag_event->data_transfer()->effect_allowed();
-                auto const& drop_effect = drag_event->data_transfer()->drop_effect();
-
-                // effectAllowed                                             | dropEffect | Drag operation
-                // ---------------------------------------------------------------------------------------
-                // "uninitialized", "copy", "copyLink", "copyMove", or "all" | "copy"     | "copy"
-                // "uninitialized", "link", "copyLink", "linkMove", or "all" | "link"     | "link"
-                // "uninitialized", "move", "copyMove", "linkMove", or "all" | "move"     | "move"
-                // Any other case                                            |            | "none"
-                using namespace HTML::DataTransferEffect;
-
-                if (effect_allowed.is_one_of(uninitialized, copy, copyLink, copyMove, all) && drop_effect == copy)
-                    m_current_drag_operation = copy;
-                else if (effect_allowed.is_one_of(uninitialized, link, copyLink, linkMove, all) && drop_effect == link)
-                    m_current_drag_operation = link;
-                else if (effect_allowed.is_one_of(uninitialized, move, copyMove, linkMove, all) && drop_effect == move)
-                    m_current_drag_operation = move;
-                else
-                    m_current_drag_operation = none;
+                m_current_drag_operation = HTML::drag_event_operation(*drag_event);
             }
         }
     }
@@ -442,7 +425,7 @@ EventResult DragAndDropEventHandler::handle_drag_end(
         // 1. If the current drag operation is "none" (no drag operation), or if the user ended the drag-and-drop
         //    operation by canceling it (e.g. by hitting the Escape key), or if the current target element is null, then
         //    the drag operation failed. Run these substeps:
-        if (m_current_drag_operation == HTML::DataTransferEffect::none || cancelled == Cancelled::Yes || !m_current_target_element) {
+        if (m_current_drag_operation == "none"_utf16_fly_string || cancelled == Cancelled::Yes || !m_current_target_element) {
             // 1. Let dropped be false.
             dropped = false;
 
@@ -455,11 +438,11 @@ EventResult DragAndDropEventHandler::handle_drag_end(
             }
 
             // 3. Set the current drag operation to "none".
-            m_current_drag_operation = HTML::DataTransferEffect::none;
+            m_current_drag_operation = "none"_utf16_fly_string;
         }
         // Otherwise, the drag operation might be a success; run these substeps:
         else {
-            GC::Ptr<HTML::DragEvent> drag_event;
+            GC::Ptr<DOM::Event> drag_event;
 
             // 1. Let dropped be true.
             dropped = true;
@@ -475,7 +458,7 @@ EventResult DragAndDropEventHandler::handle_drag_end(
             // 3. If the event is canceled, set the current drag operation to the value of the dropEffect attribute of
             //    the DragEvent object's dataTransfer object as it stood after the event dispatch finished.
             if (drag_event && drag_event->cancelled()) {
-                m_current_drag_operation = drag_event->data_transfer()->drop_effect();
+                m_current_drag_operation = HTML::drag_event_drop_effect(*drag_event);
             }
 
             // Otherwise, the event is not canceled; perform the event's default action, which depends on the exact
@@ -494,7 +477,7 @@ EventResult DragAndDropEventHandler::handle_drag_end(
                 // -> Otherwise
                 else {
                     // Reset the current drag operation to "none".
-                    m_current_drag_operation = HTML::DataTransferEffect::none;
+                    m_current_drag_operation = "none"_utf16_fly_string;
                 }
             }
         }
@@ -516,7 +499,7 @@ EventResult DragAndDropEventHandler::handle_drag_end(
             // FIXME: The user agent should delete the dragged selection from the relevant text control.
         }
         // -> If dropped is false or if the current drag operation is "none"
-        else if (!dropped || m_current_drag_operation == HTML::DataTransferEffect::none) {
+        else if (!dropped || m_current_drag_operation == "none"_utf16_fly_string) {
             // The drag was canceled. If the platform conventions dictate that this be represented to the user (e.g. by
             // animating the dragged selection going back to the source of the drag-and-drop operation), then do so.
             return EventResult::Cancelled;
@@ -531,7 +514,8 @@ EventResult DragAndDropEventHandler::handle_drag_end(
 }
 
 // https://html.spec.whatwg.org/multipage/dnd.html#fire-a-dnd-event
-GC::Ref<HTML::DragEvent> DragAndDropEventHandler::fire_a_drag_and_drop_event(
+// drag_event.rs handles the steps that initialize and detach the drag data store.
+GC::Ref<DOM::Event> DragAndDropEventHandler::fire_a_drag_and_drop_event(
     JS::Object const& relevant_global_object,
     GC::Ptr<DOM::EventTarget> target,
     Utf16FlyString const& name,
@@ -549,78 +533,19 @@ GC::Ref<HTML::DragEvent> DragAndDropEventHandler::fire_a_drag_and_drop_event(
     //       handle this by allowing callers to pass a null `target` node. This allows us to execute all state-change
     //       operations in the fire-a-DND-event AO, and simply skip event dispatching for now if the target is null.
 
-    // 1. Let dataDragStoreWasChanged be false.
-    bool drag_data_store_was_changed = false;
-
     // 2. If no specific related target was provided, set related target to null.
 
     // 3. Let window be the relevant global object of the Document object of the specified target element.
     // NOTE: We defer this until it's needed later, to more easily handle when the target is not an element.
 
-    // 4. If e is dragstart, then set the drag data store mode to the read/write mode and set dataDragStoreWasChanged to true.
-    if (name == HTML::EventNames::dragstart) {
-        m_drag_data_store->set_mode(HTML::DragDataStore::Mode::ReadWrite);
-        drag_data_store_was_changed = true;
-    }
-
-    // 5. If e is drop, set the drag data store mode to the read-only mode.
-    else if (name == HTML::EventNames::drop) {
-        m_drag_data_store->set_mode(HTML::DragDataStore::Mode::ReadOnly);
-    }
-
-    // 6. Let dataTransfer be a newly created DataTransfer object associated with the given drag data store.
-    auto data_transfer = HTML::DataTransfer::create(*m_drag_data_store);
-
-    // 7. Set the effectAllowed attribute to the drag data store's drag data store allowed effects state.
-    data_transfer->set_effect_allowed_internal(m_drag_data_store->allowed_effects_state());
-
-    // 8. Set the dropEffect attribute to "none" if e is dragstart, drag, or dragleave; to the value corresponding to the
-    //    current drag operation if e is drop or dragend; and to a value based on the effectAllowed attribute's value and
-    //    the drag-and-drop source, as given by the following table, otherwise (i.e. if e is dragenter or dragover):
-    if (name.is_one_of(HTML::EventNames::dragstart, HTML::EventNames::drag, HTML::EventNames::dragleave)) {
-        data_transfer->set_drop_effect(HTML::DataTransferEffect::none);
-    } else if (name.is_one_of(HTML::EventNames::drop, HTML::EventNames::dragend)) {
-        data_transfer->set_drop_effect(m_current_drag_operation);
-    } else {
-        // effectAllowed                                                                     | dropEffect
-        // ---------------------------------------------------------------------------------------------------------------------------------------
-        // "none"                                                                            | "none"
-        // "copy"                                                                            | "copy"
-        // "copyLink"                                                                        | "copy", or, if appropriate, "link"
-        // "copyMove"                                                                        | "copy", or, if appropriate, "move"
-        // "all"                                                                             | "copy", or, if appropriate, either "link" or "move"
-        // "link"                                                                            | "link"
-        // "linkMove"                                                                        | "link", or, if appropriate, "move"
-        // "move"                                                                            | "move"
-        // "uninitialized" when what is being dragged is a selection from a text control     | "move", or, if appropriate, either "copy" or "link"
-        // "uninitialized" when what is being dragged is a selection                         | "copy", or, if appropriate, either "link" or "move"
-        // "uninitialized" when what is being dragged is an a element with an href attribute | "link", or, if appropriate, either "copy" or "move"
-        // Any other case                                                                    | "copy", or, if appropriate, either "link" or "move"
-        using namespace HTML::DataTransferEffect;
-
-        // clang-format off
-        if (data_transfer->effect_allowed() == none)          data_transfer->set_drop_effect(none);
-        else if (data_transfer->effect_allowed() == copy)     data_transfer->set_drop_effect(copy);
-        else if (data_transfer->effect_allowed() == copyLink) data_transfer->set_drop_effect(copy);
-        else if (data_transfer->effect_allowed() == copyMove) data_transfer->set_drop_effect(copy);
-        else if (data_transfer->effect_allowed() == all)      data_transfer->set_drop_effect(copy);
-        else if (data_transfer->effect_allowed() == link)     data_transfer->set_drop_effect(link);
-        else if (data_transfer->effect_allowed() == linkMove) data_transfer->set_drop_effect(link);
-        else if (data_transfer->effect_allowed() == move)     data_transfer->set_drop_effect(move);
-        // FIXME: Handle "uninitialized" when element drag operations are supported.
-        else data_transfer->set_drop_effect(copy);
-        // clang-format on
-    }
-
     // 9. Let event be the result of creating an event using DragEvent.
     // FIXME: Implement https://dom.spec.whatwg.org/#concept-event-create
-    HTML::DragEventInit event_init {};
+    UIEvents::MouseEventOptions event_init {};
 
     // 10. Initialize event's type attribute to e, its bubbles attribute to true, its view attribute to window, its
     //     relatedTarget attribute to related target, and its dataTransfer attribute to dataTransfer.
     event_init.bubbles = true;
     event_init.related_target = related_target;
-    event_init.data_transfer = data_transfer;
 
     if (target) {
         auto* target_node = as_if<DOM::Node>(target.ptr());
@@ -646,7 +571,7 @@ GC::Ref<HTML::DragEvent> DragAndDropEventHandler::fire_a_drag_and_drop_event(
     event_init.button = button;
     event_init.buttons = buttons;
 
-    auto event = HTML::DragEvent::create(name, event_init, page_offset.x().to_double(), page_offset.y().to_double(), offset.x().to_double(), offset.y().to_double(), HighResolutionTime::current_high_resolution_time(relevant_global_object));
+    auto event = HTML::create_drag_event(name, event_init, page_offset.x().to_double(), page_offset.y().to_double(), offset.x().to_double(), offset.y().to_double(), HighResolutionTime::current_high_resolution_time(relevant_global_object), *m_drag_data_store, m_current_drag_operation);
 
     // The "create an event" AO in step 9 should set these.
     event->set_initialized(true);
@@ -656,16 +581,7 @@ GC::Ref<HTML::DragEvent> DragAndDropEventHandler::fire_a_drag_and_drop_event(
     if (target)
         target->dispatch_event(event);
 
-    // 13. Set the drag data store allowed effects state to the current value of dataTransfer's effectAllowed attribute.
-    //     (It can only have changed value if e is dragstart.)
-    m_drag_data_store->set_allowed_effects_state(data_transfer->effect_allowed());
-
-    // 14. If dataDragStoreWasChanged is true, then set the drag data store mode back to the protected mode.
-    if (drag_data_store_was_changed)
-        m_drag_data_store->set_mode(HTML::DragDataStore::Mode::Protected);
-
-    // 15. Break the association between dataTransfer and the drag data store.
-    data_transfer->disassociate_with_drag_data_store();
+    HTML::finish_drag_event(*event);
 
     return event;
 }
@@ -689,15 +605,44 @@ bool DragAndDropEventHandler::allow_text_drop(GC::Ref<DOM::Node> node) const
     return false;
 }
 
+void DragAndDropEventHandler::update_default_feedback(DOM::Element& element, CSSPixelPoint drag_origin)
+{
+#if defined(AK_OS_MACOS)
+    static constexpr CSSPixels MAXIMUM_IMAGE_DIMENSION = 400;
+#else
+    static constexpr CSSPixels MAXIMUM_IMAGE_DIMENSION = 200;
+#endif
+    Optional<CSSPixelSize> maximum_size;
+    if (is<HTML::HTMLImageElement>(element))
+        maximum_size = CSSPixelSize { MAXIMUM_IMAGE_DIMENSION, MAXIMUM_IMAGE_DIMENSION };
+    auto raster = element.document().rasterize_element(element, maximum_size, drag_origin);
+    if (!raster.has_value())
+        return;
+    m_drag_data_store->set_default_feedback({ move(raster->frame), raster->size }, raster->point_in_raster);
+}
+
+void DragAndDropEventHandler::show_drag_feedback(CSSPixelPoint client_offset)
+{
+    if (!m_drag_feedback.has_value() || !m_drag_feedback->image.frame.has_value() || !m_drag_feedback_document)
+        return;
+
+    CSSPixelRect rect { client_offset - m_drag_feedback->hot_spot, m_drag_feedback->image.size };
+    m_drag_feedback_document->set_drag_image_overlay(Painting::DragImageOverlay { *m_drag_feedback->image.frame, rect });
+}
+
 void DragAndDropEventHandler::reset()
 {
     // When the drag-and-drop operation has completed, we no longer need the drag data store and its related fields.
     // Clear them, as we currently use the existence of the drag data store to ignore other input events.
     m_drag_data_store.clear();
+    if (m_drag_feedback_document)
+        m_drag_feedback_document->set_drag_image_overlay({});
+    m_drag_feedback_document = nullptr;
+    m_drag_feedback.clear();
     m_source_node = nullptr;
     m_immediate_user_selection = nullptr;
     m_current_target_element = nullptr;
-    m_current_drag_operation = HTML::DataTransferEffect::none;
+    m_current_drag_operation = "none"_utf16_fly_string;
 }
 
 }

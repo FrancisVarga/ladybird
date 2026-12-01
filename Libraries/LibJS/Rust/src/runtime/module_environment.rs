@@ -8,11 +8,11 @@ use core::ops::Deref;
 use std::collections::HashMap;
 
 use ak::Utf16FlyString;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::value::Value;
@@ -36,7 +36,7 @@ struct IndirectBindings(HashMap<Utf16FlyString, IndirectBinding, foldhash::fast:
 
 // SAFETY: Visits the module of every indirect binding.
 unsafe impl Trace for IndirectBindings {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for indirect_binding in self.0.values() {
             indirect_binding.trace(visitor);
         }
@@ -51,13 +51,7 @@ pub struct ModuleEnvironment {
     indirect_bindings: GcRefCell<IndirectBindings>,
 }
 
-define_cell!(ModuleEnvironment, Other, extends: [DeclarativeEnvironment, Environment], finalize: finalize);
-
-impl Finalize for ModuleEnvironment {
-    fn finalize(&self) {
-        self.base.finalize();
-    }
-}
+define_cell!(ModuleEnvironment, Other, extends: [DeclarativeEnvironment, Environment]);
 
 impl Deref for ModuleEnvironment {
     type Target = DeclarativeEnvironment;

@@ -39,6 +39,14 @@ void AudioTrackList::add_track(GC::Ref<AudioTrack> audio_track)
     audio_track->add_audio_track_list({}, *this);
 }
 
+bool AudioTrackList::remove_track(AudioTrack& audio_track)
+{
+    if (!m_audio_tracks.remove_first_matching([&](auto const& entry) { return entry.ptr() == &audio_track; }))
+        return false;
+    audio_track.remove_audio_track_list({}, *this);
+    return true;
+}
+
 void AudioTrackList::remove_all_tracks()
 {
     for (auto& audio_track : m_audio_tracks) {

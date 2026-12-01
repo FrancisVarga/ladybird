@@ -31,12 +31,13 @@ public:
     ~RemoteSourceBuffer();
 
     u64 id() const { return m_id; }
+    // The playback manager this source buffer was created for, until it is destroyed.
+    RemotePlaybackManager* playback_manager() const { return m_playback_manager; }
 
     Media::MediaSourceExtensions::PublishedState const& published_state() const { return m_published_state; }
+    // Eviction can free at least this many bytes, since the published count only grows as playback moves forward.
+    u64 evictable_bytes_lower_bound() const;
     Media::DemuxerScanState scan_state() const;
-
-    Vector<Media::Track> const& audio_tracks() const { return m_audio_tracks; }
-    Vector<Media::Track> const& video_tracks() const { return m_video_tracks; }
 
     void set_content_type_subtype(StringView subtype);
 
@@ -48,7 +49,7 @@ public:
 
     void reset_parser_state();
     void remove_coded_frames(AK::Duration start, AK::Duration end);
-    void run_coded_frame_eviction(size_t new_data_size);
+    void run_coded_frame_eviction_known_to_make_room(size_t new_data_size);
     void run_coded_frame_eviction_synchronously(size_t new_data_size);
     void set_mode(Media::MediaSourceExtensions::AppendMode);
     void set_timestamp_offset(AK::Duration);
@@ -65,8 +66,6 @@ public:
     Function<void()> on_removal_completed;
 
     void playback_manager_destroyed(Badge<RemotePlaybackManager>);
-    // The evictable bytes were counted from the playback position before the jump, so they can no longer be relied on.
-    void invalidate_evictable_bytes(Badge<RemotePlaybackManager>) { m_published_state.evictable_bytes = 0; }
     void connection_lost(Badge<RemotePlaybackManager>);
     void duration_received(Badge<RemotePlaybackManager>, double duration);
     void first_initialization_segment_received(Badge<RemotePlaybackManager>, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Vector<Media::Track> text_tracks);
@@ -91,8 +90,6 @@ private:
     Media::MediaSourceExtensions::PublishedState m_published_state;
     // Whether the end of the stream has been reached is decided here, so it takes effect on the ranges at once.
     bool m_reached_end_of_stream { false };
-    Vector<Media::Track> m_audio_tracks;
-    Vector<Media::Track> m_video_tracks;
     Optional<ByteBuffer> m_pending_append;
     Optional<u64> m_append_generation_awaiting_outcome;
 };

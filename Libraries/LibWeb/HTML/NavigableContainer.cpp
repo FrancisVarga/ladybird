@@ -7,11 +7,11 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -21,7 +21,6 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
@@ -35,6 +34,7 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
 
@@ -44,8 +44,8 @@ HashTable<NavigableContainer*>& NavigableContainer::all_instances()
     return *set;
 }
 
-NavigableContainer::NavigableContainer(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+NavigableContainer::NavigableContainer(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
     all_instances().set(this);
 }
@@ -164,7 +164,7 @@ DOM::Document const* NavigableContainer::content_document() const
         return nullptr;
 
     // 3. If document's origin and container's node document's origin are not same origin-domain, then return null.
-    if (!document->origin().is_same_origin_domain(m_document->origin()))
+    if (!document->origin().is_same_origin_domain(this->document().origin()))
         return nullptr;
 
     // 4. Return document.
@@ -652,16 +652,12 @@ ReplicatedContainerState NavigableContainer::replicated_container_state()
     if (auto const* iframe = as_if<HTMLIFrameElement>(*this))
         state.iframe_sandboxing_flag_set = iframe->iframe_sandboxing_flag_set();
     state.document_active_sandboxing_flag_set = document().active_sandboxing_flag_set();
-    state.document_embedder_policy = document().policy_container()->embedder_policy;
+    state.document_policy_container = document().policy_container()->serialize();
     state.document_permissions_policy = document().permissions_policy();
     state.local_name = local_name();
     state.name = name();
     state.iframe_referrer_policy = determine_iframe_element_referrer_policy(*this);
     state.container_policy = process_permissions_policy_attributes();
-    auto document_policy_container = document().policy_container();
-    state.document_insecure_requests_policy = document_policy_container->insecure_requests_policy();
-    state.document_upgrade_insecure_navigations_set = document_policy_container->upgrade_insecure_navigations_set();
-    state.document_csp_list = document_policy_container->csp_list.serialize();
     state.used_color_scheme = m_used_color_scheme;
     state.document_cache_mode_while_loading = document().cache_mode_while_loading();
     return state;

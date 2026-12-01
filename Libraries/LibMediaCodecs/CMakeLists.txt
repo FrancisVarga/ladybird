@@ -47,6 +47,7 @@ endif()
 
 if (USE_VULKAN_DMABUF_IMAGES)
     list(APPEND SOURCES
+        FFmpeg/FFmpegHardwareVideoDecoder.cpp
         FFmpeg/FFmpegVulkanVideoDecoder.cpp
         FFmpeg/FFmpegVulkanVideoDecoderImplementation.cpp
         Vulkan/VulkanExportableImagePool.cpp
@@ -54,8 +55,16 @@ if (USE_VULKAN_DMABUF_IMAGES)
     )
 endif()
 
-# The Vulkan decoder reaches into FFmpeg's structs, so the code that does is also compiled against the headers of each
-# other FFmpeg release, to decode with a system FFmpeg of that version.
+if (USE_VAAPI)
+    list(APPEND SOURCES
+        FFmpeg/FFmpegVAAPIVideoDecoder.cpp
+        FFmpeg/FFmpegVAAPIVideoDecoderImplementation.cpp
+        VAAPI/VAAPIDisplay.cpp
+    )
+endif()
+
+# The hardware decoders reach into FFmpeg's structs, so the code that does is also compiled against the headers
+# of each other FFmpeg release, to decode with a system FFmpeg of that version.
 set(SYSTEM_FFMPEG_HEADER_MAJORS "")
 if (LINUX AND NOT ANDROID AND USE_VULKAN_DMABUF_IMAGES)
     include(system_ffmpeg_headers)
@@ -64,9 +73,14 @@ foreach(major IN LISTS SYSTEM_FFMPEG_HEADER_MAJORS)
     set(objects LibMediaCodecsForLibAVCodec${major})
     add_library(${objects} OBJECT
         FFmpeg/FFmpegFunctions.cpp
+        FFmpeg/FFmpegHardwareVideoDecoder.cpp
         FFmpeg/FFmpegHelpers.cpp
         FFmpeg/FFmpegVulkanVideoDecoderImplementation.cpp
     )
+    if (USE_VAAPI)
+        target_sources(${objects} PRIVATE FFmpeg/FFmpegVAAPIVideoDecoderImplementation.cpp)
+        target_include_directories(${objects} SYSTEM PRIVATE $<TARGET_PROPERTY:PkgConfig::LIBVA,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif()
     ladybird_library_setup(${objects})
     target_compile_definitions(${objects} PRIVATE LADYBIRD_SYSTEM_FFMPEG_NAMESPACE=AVCodec${major} LibMediaCodecs_EXPORTS)
     set_target_properties(${objects} PROPERTIES DEFINE_SYMBOL LibMediaCodecs_EXPORTS)
@@ -118,6 +132,11 @@ endif()
 
 if (WIN32)
     target_link_libraries(LibMediaCodecs PRIVATE mfplat mfuuid)
+endif()
+
+# libva is loaded at runtime, rather than linked, so only its headers are used.
+if (USE_VAAPI)
+    target_include_directories(LibMediaCodecs SYSTEM PRIVATE $<TARGET_PROPERTY:PkgConfig::LIBVA,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
 
 if (USE_VULKAN_DMABUF_IMAGES)

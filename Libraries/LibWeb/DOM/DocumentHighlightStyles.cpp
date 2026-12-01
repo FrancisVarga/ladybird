@@ -58,9 +58,23 @@ void Document::set_needs_highlight_style_update(CSS::PseudoElement pseudo_elemen
     highlight_style_observability(pseudo_element).needs_update = true;
 }
 
+// NB: Inserted or moved content can enter a selection without moving its boundary points, so a change to the tree,
+//     which moves its version, leaves every highlight style needing an update. Rather than every change marking them,
+//     they are marked here, once the version moved since they last were.
+void Document::mark_highlight_styles_for_dom_tree_changes()
+{
+    auto current_dom_tree_version = dom_tree_version();
+    if (m_highlight_style_observability_dom_tree_version == current_dom_tree_version)
+        return;
+    m_highlight_style_observability_dom_tree_version = current_dom_tree_version;
+    for (auto& state : m_highlight_style_observability)
+        state.needs_update = true;
+}
+
 bool Document::needs_highlight_style_update() const
 {
-    return any_of(m_highlight_style_observability, [](auto const& state) { return state.needs_update; })
+    return m_highlight_style_observability_dom_tree_version != dom_tree_version()
+        || any_of(m_highlight_style_observability, [](auto const& state) { return state.needs_update; })
         || custom_highlight_static_ranges_may_have_changed();
 }
 
@@ -277,6 +291,7 @@ void Document::update_highlight_style_observability(CSS::PseudoElement pseudo_el
 
     // OPTIMIZATION: Whatever moves what shows a highlight notes that it needs an update, so one that needs none has
     //               nothing to collect.
+    mark_highlight_styles_for_dom_tree_changes();
     auto& state = highlight_style_observability(pseudo_element);
     if (pseudo_element == CSS::PseudoElement::Highlight && custom_highlight_static_ranges_may_have_changed())
         state.needs_update = true;

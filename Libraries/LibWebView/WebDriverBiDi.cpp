@@ -471,6 +471,17 @@ static RefPtr<CanonicalNavigation> navigation_with_id(Web::HTML::CrossProcessId 
     return navigation;
 }
 
+// The loader of the navigation of the navigable, or of the history operation that loads its document for the
+// navigation, as a reload does.
+static RefPtr<NavigationLoader> navigation_loader_with_id(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id)
+{
+    if (auto navigation = navigation_with_id(navigable_id, navigation_id))
+        return navigation->loader();
+    if (auto* traversable = CanonicalTraversable::traversable_containing(navigable_id))
+        return traversable->history_population_loader(navigable_id, navigation_id);
+    return nullptr;
+}
+
 static bool navigable_exists(Web::HTML::CrossProcessId navigable_id)
 {
     return CanonicalTraversable::traversable_containing(navigable_id) != nullptr;
@@ -880,7 +891,9 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
     // NB: A process hosting web content only reports on the navigables it hosts, and only the events that run there.
     //     The realms of a closing traversable's navigables are destroyed after the navigables are removed, and they
     //     are reported for the traversable instead.
-    auto navigable = page.hosted_navigable(navigable_id);
+    // NB: A process that populates a document for a navigable holds the body of the navigation's response, and reports
+    //     when the body ends, which can be before the document is activated.
+    auto navigable = name.starts_with_bytes("network."sv) ? page.hosted_or_populating_navigable(navigable_id) : page.hosted_navigable(navigable_id);
     if (!navigable.has_value() && name == "script.realmDestroyed"sv)
         navigable = page.traversable();
     if (!navigable.has_value())
@@ -896,6 +909,7 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
         "network.responseCompleted"sv,
         "network.fetchError"sv,
         "network.authRequired"sv,
+        Web::WebDriver::Network::network_interception_ended_event,
     });
     if (!any_of(content_events, [&](auto event_name) { return event_name == name; }))
         return;
@@ -916,6 +930,8 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
     }
 
     if (name.starts_with_bytes("network."sv)) {
+        // NB: Several fetches of a request share its id, so a route ends only with the interception that holds it.
+        auto interception = take_network_interception(params.as_object());
         if (auto request = params.as_object().get_object("request"sv); request.has_value()) {
             if (auto id = request->get_string("request"sv); id.has_value()) {
                 auto existing = m_blocked_network_requests.find(*id);
@@ -924,12 +940,15 @@ void WebDriverBiDi::did_receive_event(WebContentPage& page, Web::HTML::CrossProc
                 if (params.as_object().get_bool("isBlocked"sv).value_or(false)) {
                     auto url = request->get_string("url"sv).map([](auto const& url) { return URL::Parser::basic_parse(url); }).value_or({});
                     auto navigation_id = params.as_object().get_string("navigation"sv).map([](auto const& id) { return Utf16String::from_utf8(id); });
-                    m_blocked_network_requests.set(*id, { page, navigable_id, m_next_network_interception_generation++, move(url), move(navigation_id) });
-                } else if (name.is_one_of("network.responseCompleted"sv, "network.fetchError"sv))
+                    m_blocked_network_requests.set(*id, { page, navigable_id, m_next_network_interception_generation++, move(url), move(navigation_id), interception });
+                } else if (existing != m_blocked_network_requests.end() && network_event_ends_routed_block(name, interception, existing->value.interception)) {
                     m_blocked_network_requests.remove(*id);
+                }
             }
         }
     }
+    if (name == Web::WebDriver::Network::network_interception_ended_event)
+        return;
     // NB: Route bookkeeping also runs for events whose subscription changed while they were in flight.
     //     WebDriver buffers the log events that no subscription enables.
     if (!is_event_enabled(name) && name != "log.entryAdded"sv)
@@ -1104,9 +1123,9 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
                 //     navigation's loader takes such a body only for the request's URL and with the bytes WebDriver gave.
                 WeakPtr<NavigationLoader> provided_response_loader;
                 if (method == "network.provideResponse"sv && blocked->url.has_value() && blocked->navigation_id.has_value()) {
-                    if (auto navigation = navigation_with_id(blocked->navigable_id, *blocked->navigation_id); navigation) {
+                    if (auto loader = navigation_loader_with_id(blocked->navigable_id, *blocked->navigation_id)) {
                         auto overrides = Web::WebDriver::Network::deserialize_interception_overrides(method, params);
-                        if (auto loader = navigation->loader(); loader && !overrides.is_error()) {
+                        if (!overrides.is_error()) {
                             auto provided = loader->set_response_provided_by_webdriver(NavigationLoader::ResponseProvidedByWebDriver {
                                 .url = *blocked->url,
                                 .body = overrides.release_value().body.value_or({}),

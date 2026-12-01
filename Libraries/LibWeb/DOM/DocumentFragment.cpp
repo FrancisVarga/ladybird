@@ -4,34 +4,44 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 
 namespace Web::DOM {
 
-GC_DEFINE_ALLOCATOR(DocumentFragment);
+static_assert(is_shell_of_rust_object<DocumentFragment, RustFFI::DocumentFragmentObject>);
 
-DocumentFragment::DocumentFragment(Document& document)
-    : ParentNode(document, NodeType::DOCUMENT_FRAGMENT_NODE)
+DocumentFragment::DocumentFragment(VtableProbe probe)
+    : ParentNode(probe)
+    , m_document_fragment_core { .host = {}, .style_engine_tree_scope = {} }
 {
+    // NB: libweb_rust reads a fragment as the DocumentFragmentPrefix it starts with.
+    static_assert(sizeof(DocumentFragment) == sizeof(RustFFI::DocumentFragmentPrefix));
+    static_assert(offsetof(DocumentFragment, m_document_fragment_core) == offsetof(RustFFI::DocumentFragmentPrefix, core));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(DocumentFragment, m_document_fragment_core) >= sizeof(ParentNode));
 }
 
-void DocumentFragment::visit_edges(Cell::Visitor& visitor)
+// NB: Leaves the core of the fragment as libweb_rust made it.
+DocumentFragment::DocumentFragment(RustMadePrefix prefix)
+    : ParentNode(prefix)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_host);
 }
 
 void DocumentFragment::set_host(Web::DOM::Element* element)
 {
-    m_host = element;
+    // NB: libweb_rust reads the host as a node, so the element must start with its node, as every cell type starts with
+    //     its cell.
+    VERIFY(static_cast<void const*>(static_cast<Node const*>(element)) == static_cast<void const*>(element));
+    m_document_fragment_core.host = element;
 }
 
 GC::Ref<DocumentFragment> DocumentFragment::create(Document& document)
 {
-    return GC::Heap::the().allocate<DocumentFragment>(document);
+    return static_cast<DocumentFragment&>(*RustFFI::rust_dom_create_document_fragment(&document));
 }
 
 GC::Ref<DocumentFragment> DocumentFragment::create_for_constructor(JS::Object& relevant_global_object)

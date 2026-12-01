@@ -9,8 +9,15 @@
 #include <AK/Debug.h>
 #include <AK/NeverDestroyed.h>
 #include <LibCore/Directory.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/Resource.h>
 #include <LibCore/System.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HSTSPreloadData.h>
@@ -18,12 +25,7 @@
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
-#include <LibWeb/Loader/ContentBlocker.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
-#include <LibWeb/Loader/LoadRequest.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -178,7 +180,7 @@ static Optional<HTTP::NetworkIsolationKey> speculative_network_isolation_key(GC:
 {
     if (!document)
         return {};
-    return Fetch::Infrastructure::determine_the_network_partition_key(document->relevant_settings_object());
+    return Fetch::Fetching::determine_the_network_partition_key(document->relevant_settings_object());
 }
 
 void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url)
@@ -235,23 +237,29 @@ static ByteString sanitized_url_for_logging(URL::URL const& url)
     return url.to_byte_string();
 }
 
-// https://www.rfc-editor.org/rfc/rfc6797#section-8.2
-bool ResourceLoader::is_known_hsts_host(Page& page, String const& host)
+bool ResourceLoader::is_preloaded_hsts_host(String const& host)
 {
-    if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase()))
-        return true;
-
-    return page.client().page_did_is_known_hsts_host(host);
+    return HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase());
 }
 
-static void log_request_start(LoadRequest const& request)
+void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, String const& host, Function<void(bool is_known)> on_answer)
+{
+    auto request_client = request_client_for(network_isolation_key);
+    if (!request_client) {
+        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
+        return;
+    }
+    request_client->look_up_known_hsts_host(host, move(on_answer));
+}
+
+static void log_request_start(Fetch::Engine::NetworkLoadRequest const& request)
 {
     auto url_for_logging = sanitized_url_for_logging(*request.url());
 
     dbgln_if(SPAM_DEBUG, "ResourceLoader: Starting load of: \"{}\"", url_for_logging);
 }
 
-static void log_success(LoadRequest const& request)
+static void log_success(Fetch::Engine::NetworkLoadRequest const& request)
 {
     auto url_for_logging = sanitized_url_for_logging(*request.url());
     auto load_time_ms = request.load_time().to_milliseconds();
@@ -260,7 +268,7 @@ static void log_success(LoadRequest const& request)
 }
 
 template<typename ErrorType>
-static void log_failure(LoadRequest const& request, ErrorType const& error)
+static void log_failure(Fetch::Engine::NetworkLoadRequest const& request, ErrorType const& error)
 {
     auto url_for_logging = sanitized_url_for_logging(*request.url());
     auto load_time_ms = request.load_time().to_milliseconds();
@@ -269,7 +277,7 @@ static void log_failure(LoadRequest const& request, ErrorType const& error)
 }
 
 // What kind of resource a blocked request was for, as the browser names it to the user.
-static StringView blocked_resource_kind(LoadRequest const& request)
+static StringView blocked_resource_kind(Fetch::Engine::NetworkLoadRequest const& request)
 {
     using Destination = Fetch::Infrastructure::Request::Destination;
     if (!request.destination().has_value())
@@ -309,7 +317,7 @@ static StringView blocked_resource_kind(LoadRequest const& request)
     VERIFY_NOT_REACHED();
 }
 
-static bool should_block_request(LoadRequest const& request)
+static bool should_block_request(Fetch::Engine::NetworkLoadRequest const& request, GC::Ptr<Page> page)
 {
     auto const& url = request.url().value();
 
@@ -327,7 +335,7 @@ static bool should_block_request(LoadRequest const& request)
         return true;
     }
 
-    if (auto page = request.page(); !page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
+    if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
         auto source_url = request.source_url().value_or(url);
         if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
             if (page)
@@ -340,9 +348,8 @@ static bool should_block_request(LoadRequest const& request)
 }
 
 template<typename FileHandler, typename ErrorHandler>
-void ResourceLoader::handle_file_load_request(LoadRequest& request, FileHandler on_file, ErrorHandler on_error)
+void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest& request, GC::Ptr<Page> page, FileHandler on_file, ErrorHandler on_error)
 {
-    auto page = request.page();
     if (!page) {
         auto const error_message = ByteString("INTERNAL ERROR: No Page for file scheme request"sv);
         on_error(error_message);
@@ -407,87 +414,49 @@ void ResourceLoader::handle_file_load_request(LoadRequest& request, FileHandler 
 }
 
 template<typename ResourceHandler, typename ErrorHandler>
-void ResourceLoader::handle_about_load_request(LoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
+void ResourceLoader::handle_about_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
 {
     auto const& url = request.url().value();
 
     dbgln_if(SPAM_DEBUG, "Loading about: URL {}", url);
 
-    auto response_headers = HTTP::HeaderList::create({
-        { "Content-Type"sv, "text/html; charset=UTF-8"sv },
-    });
-
     // FIXME: Implement timing info for about requests.
     Requests::RequestTimingInfo timing_info {};
 
-    auto serialized_path = URL::percent_decode(url.serialize_path());
-    auto target_file = ByteString::formatted("{}.html", serialized_path);
-
-    auto about_directory = MUST(Core::Resource::load_from_uri("resource://ladybird/about-pages"_string));
-    if (about_directory->children().contains_slow(target_file.view())) {
-        auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}", target_file));
-        if (!resource.is_error()) {
-            auto const& buffer = resource.value()->data();
-            ReadonlyBytes data(buffer.data(), buffer.size());
-            on_resource(data, timing_info, response_headers);
-            return;
-        }
+    auto page = load_about_page(url);
+    if (page.is_error()) {
+        on_error(page.release_error());
+        return;
     }
-
-    on_error(ByteString::formatted("No such about page: {}", serialized_path));
+    on_resource(page.value().data.bytes(), timing_info, *page.value().response_headers);
 }
 
 template<typename ResourceHandler, typename ErrorHandler>
-void ResourceLoader::handle_resource_load_request(LoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
+void ResourceLoader::handle_resource_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
 {
-    auto const& url = request.url().value();
-
-    auto resource = Core::Resource::load_from_uri(url.serialize());
+    auto resource = load_resource(request.url().value());
     if (resource.is_error()) {
-        on_error(ByteString::formatted("{}", resource.error()));
-        return;
-    }
-
-    auto resource_value = resource.release_value();
-
-    // When resource URI is a directory use file directory loader to generate response
-    if (resource_value->is_directory()) {
-        auto directory_url = URL::Parser::basic_parse(resource_value->file_url());
-        VERIFY(directory_url.has_value());
-
-        auto maybe_response = load_file_directory_page(directory_url.release_value());
-        if (maybe_response.is_error()) {
-            on_error(ByteString::formatted("{}", maybe_response.error()));
-            return;
-        }
-
-        FileLoadResult load_result {
-            .data = maybe_response.value().bytes(),
-            .response_headers = HTTP::HeaderList::create({ { "Content-Type"sv, "text/html"sv } }),
-        };
-        on_resource(load_result);
+        on_error(resource.release_error());
         return;
     }
 
     // FIXME: Implement timing info for resource requests.
-    Requests::RequestTimingInfo timing_info {};
-
     FileLoadResult load_result {
-        .data = resource_value->data(),
-        .response_headers = response_headers_for_file(url.file_path(), resource_value->data().size(), resource_value->modified_time()),
-        .timing_info = timing_info,
+        .data = resource.value().data.bytes(),
+        .response_headers = resource.value().response_headers,
+        .timing_info = {},
     };
     on_resource(load_result);
 }
 
-RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(LoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnCachedBodyAvailable on_cached_body_available, OnComplete on_complete, Requests::RequestClient::TransferLease transfer_lease)
+RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine::NetworkLoadRequest& request, GC::Ptr<Page> page, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnCachedBodyAvailable on_cached_body_available, OnComplete on_complete, Requests::RequestClient::TransferLease transfer_lease)
 {
     auto const& url = request.url().value();
 
     log_request_start(request);
     request.start_timer();
 
-    if (should_block_request(request)) {
+    if (should_block_request(request, page)) {
         on_complete(false, {}, "Request was blocked"sv, {});
         return nullptr;
     }
@@ -532,6 +501,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(LoadRequest& 
         auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
         handle_file_load_request(
             request,
+            page,
             [request, callbacks](FileLoadResult const& load_result) {
                 log_success(request);
                 callbacks->on_headers_received(nullptr, load_result.response_headers, {}, {}, Requests::CacheState::NotCached);
@@ -618,7 +588,7 @@ static NonnullRefPtr<HTTP::HeaderList const> headers_with_normalized_values(HTTP
     return normalized_headers;
 }
 
-RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
+RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
     // FIXME: We could put this request in a queue until the client connection is re-established.
     auto request_client = request_client_for(request.network_isolation_key());
@@ -630,9 +600,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest cons
     auto cache_miss_notification = request.destination() == Fetch::Infrastructure::Request::Destination::Font
         ? Requests::RequestClient::CacheMissNotification::Yes
         : Requests::RequestClient::CacheMissNotification::No;
-    // NB: Workers have a Page shim without a navigable or a browser page ID. Their
-    //     requests are attributed through the worker's browser-level owners.
-    auto originating_page_id = request.page() && request.page()->has_top_level_traversable() ? request.page()->client().id().value() : 0;
+    auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
     auto headers = headers_with_normalized_values(request.headers());
     auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key());
     if (!protocol_request) {
@@ -648,6 +616,26 @@ void ResourceLoader::finish_network_request(NonnullRefPtr<Requests::Request> pro
 {
     if (!m_active_requests.remove(protocol_request))
         warnln("ResourceLoader: finish_network_request() called for request {}, which is not active", protocol_request->id());
+}
+
+NonnullRefPtr<PageNetworkLoader> PageNetworkLoader::create(Page& page)
+{
+    return adopt_ref(*new PageNetworkLoader(page));
+}
+
+PageNetworkLoader::PageNetworkLoader(Page& page)
+    : m_page(page)
+{
+}
+
+bool PageNetworkLoader::can_load() const
+{
+    return ResourceLoader::is_initialized();
+}
+
+RefPtr<Fetch::Engine::NetworkTransportHandle> PageNetworkLoader::load(Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnCachedBodyAvailable on_cached_body_available, OnComplete on_complete, Requests::RequestClient::TransferLease transfer_lease)
+{
+    return ResourceLoader::the().load(request, m_page.ptr(), move(on_headers_received), move(on_data_received), move(on_cached_body_available), move(on_complete), transfer_lease);
 }
 
 }

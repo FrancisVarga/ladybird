@@ -117,6 +117,7 @@ public:
     bool is_script_closable();
 
     void stop_loading();
+    void cancel_queued_javascript_url_navigations() { m_queued_javascript_url_navigations.clear(); }
 
     void set_delaying_load_events(bool value);
     void stop_delaying_load_events_for_navigation(Utf16String const& navigation_id);
@@ -209,17 +210,9 @@ public:
 
     void populate_session_history_entry_document(NavigationPopulationRequest const&, GC::Ref<SourceSnapshotParams>, bool allow_POST, GC::Ref<GC::Function<void(NavigationPopulationResult)>> response_steps);
 
-    void queue_navigation_and_traversal_task_for_session_history_entry_population(
-        URL::URL url,
-        bool source_allows_downloading,
-        Optional<URL::Origin> source_interface_origin,
-        UserNavigationInvolvement user_involvement,
-        Optional<Utf16String> navigation_id,
-        NavigationParamsVariant navigation_params,
-        ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type,
-        Bindings::NavigationTimingType navigation_timing_type,
-        GC::Ref<PopulateSessionHistoryEntryDocumentOutput> output,
-        GC::Ptr<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps);
+    // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
+    // for the request. Runs no completion steps if this process cannot take the navigation params.
+    ErrorOr<void> queue_navigation_and_traversal_task_for_session_history_entry_population(URL::URL url, NavigationPopulationRequest const&, NavigationPopulationResult, GC::Ref<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps);
 
     void create_navigation_params_for_navigation(NavigationPopulationRequest, GC::Ref<SourceSnapshotParams>, NavigationParamsVariant, Bindings::NavigationTimingType);
 
@@ -334,8 +327,9 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints into the target, which must be a shareable bitmap, then calls the callback.
-    void render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
+    // Paints into the target, which must be a shareable bitmap, then calls the callback. The target's top left corner is
+    // at origin, in device pixels from the viewport's.
+    void render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -462,7 +456,8 @@ protected:
     Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
 
 private:
-    void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
+    void render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
+    void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
@@ -847,6 +842,7 @@ public:
     bool resource_cleared = false;
     Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status;
     Optional<URL::Origin> inline_content_origin;
+    Optional<URL::Origin> pdf_viewer_origin;
     Optional<CrossProcessId> document_id;
 
     void apply_to(NonnullRefPtr<SessionHistoryEntry> entry);

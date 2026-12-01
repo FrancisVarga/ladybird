@@ -27,6 +27,7 @@ set(TEST_SOURCES
     TestID3.cpp
     TestIncrementallyPopulatedStream.cpp
     TestISOBMFF.cpp
+    TestLiveDemuxer.cpp
     TestMatroskaDemuxer.cpp
     TestMediaSupport.cpp
     TestMediaTime.cpp
@@ -43,6 +44,7 @@ set(TEST_SOURCES
     TestRemoteVideoNode.cpp
     TestSourceBufferDemuxer.cpp
     TestTimeRanges.cpp
+    TestVideoEncoder.cpp
     TestVideoFramePool.cpp
     TestVorbisDecode.cpp
     TestVP9Decode.cpp
@@ -70,6 +72,9 @@ if (LINUX)
     )
     if (USE_VULKAN_DMABUF_IMAGES)
         list(APPEND TEST_SOURCES TestFFmpegVulkanDecode.cpp)
+    endif()
+    if (USE_VAAPI)
+        list(APPEND TEST_SOURCES TestFFmpegVAAPIDecode.cpp)
     endif()
 
     # Loads the bundled libavcodec in place of a system one, which needs it to be a shared library.

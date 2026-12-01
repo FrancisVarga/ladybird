@@ -15,7 +15,7 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibThreading/Thread.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -131,8 +131,7 @@ void post_to_worker_threads(void (*function)())
 {
     MutexLocker locker(worker_threads().mutex);
     for (auto& reference : worker_threads().event_loops) {
-        if (auto event_loop = reference->take(); event_loop.is_alive())
-            event_loop->deferred_invoke([function] { function(); });
+        reference->deferred_invoke([function] { function(); });
     }
 }
 

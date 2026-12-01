@@ -6,22 +6,19 @@
  */
 
 #include <AK/AnyOf.h>
+#include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
+#include <LibFetch/ContentSecurityPolicy/HTMLIntegration.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/KeywordSources.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
 #include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
@@ -29,7 +26,11 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/WebAssembly/WebAssembly.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::ContentSecurityPolicy {
@@ -60,70 +61,79 @@ static Utf16FlyString const& directive_name(RemoteViolationDirective directive)
 
 // AD-HOC: A client another process hosts has its global object there, so its page reports the violation to that
 //         process, by the violated policy's index in the client's CSP list.
-static void report_a_violation_of_a_remote_client(Page& page, Fetch::Infrastructure::Request const& request, Policy const& policy, Utf16FlyString const& directive)
+static void report_a_violation_of_a_remote_client(Page& page, u64 policy_index, Optional<HTML::RemoteClientNavigation> const& navigation, Utf16FlyString const& directive, URL::URL const& url)
 {
-    // NB: Request's policy container is a copy of the client's, which lists the policies in the same order.
-    auto const& policies = request.policy_container().get<NonnullRefPtr<HTML::PolicyContainer const>>()->csp_list.policies();
-    auto policy_index = policies.find_first_index_if([&](auto const& candidate) { return candidate.ptr() == &policy; });
-    VERIFY(policy_index.has_value());
-
-    if (auto const& navigation = request.remote_client_navigation(); navigation.has_value()) {
+    if (navigation.has_value()) {
         // NB: The UI process checks a navigation's report against the directives the navigation can violate, and
         //     reports the URL the navigation started with, upgraded to https when the request's URL is.
-        auto url_is_https = request.url().scheme() == "https"sv;
+        auto url_is_https = url.scheme() == "https"sv;
         if (auto remote_directive = remote_violation_directive(directive); remote_directive.has_value())
-            page.client().page_did_report_navigation_violation_of_remote_client(*navigation, *policy_index, *remote_directive, url_is_https);
+            page.client().page_did_report_navigation_violation_of_remote_client(*navigation, policy_index, *remote_directive, url_is_https);
         return;
     }
-    page.client().page_did_report_violation_of_remote_client(*policy_index, directive.view().to_utf8_but_should_be_ported_to_utf16(), request.url());
+    page.client().page_did_report_violation_of_remote_client(policy_index, directive.view().to_utf8_but_should_be_ported_to_utf16(), url);
 }
 
 // AD-HOC: A child navigable's navigation violates a policy of its container's node document, whose global object the
 //         violation is reported on. See https://github.com/w3c/webappsec-csp/issues/624.
-static void report_a_violation_of_a_container_document(Page& page, Fetch::Infrastructure::Request const& request, Fetch::Infrastructure::Request::ChildNavigableNavigation const& navigation, Policy const& policy)
+static void report_a_violation_of_a_container_document(Page& page, RequestViolation::ContainerDocument const& container, RequestViolation const& violation)
 {
-    auto effective_directive = Directives::get_the_effective_directive_for_request(request);
-    VERIFY(effective_directive.has_value());
-
-    // NB: The request's copy of the container document's CSP list lists the policies in the same order.
-    auto const& policies = navigation.container_document_csp_list.policies();
-    auto policy_index = policies.find_first_index_if([&](auto const& candidate) { return candidate.ptr() == &policy; });
-    VERIFY(policy_index.has_value());
-
-    auto navigable = page.navigable_with_id(navigation.navigable_id);
+    auto navigable = page.navigable_with_id(container.navigable_id);
     if (auto container_document = navigable ? navigable->container_document() : nullptr) {
         auto& settings = container_document->relevant_settings_object();
-        auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(settings.global_object(), policy, String { effective_directive->view().to_utf8_but_should_be_ported_to_utf16() });
-        violation->set_resource(request.url());
-        violation->report_a_violation(settings.realm());
+        auto violation_object = Violation::create_a_violation_object_for_global_policy_and_directive(settings.global_object(), violation.policy, String { violation.effective_directive.view().to_utf8_but_should_be_ported_to_utf16() });
+        violation_object->set_resource(violation.resource);
+        violation_object->report_a_violation(settings.realm());
         return;
     }
 
     // NB: A container document in another process gets the report through the UI process, which checks it against the
     //     directives the navigation can violate, and reports the URL the navigation started with, upgraded to https
     //     when the request's URL is.
-    auto remote_directive = remote_violation_directive(*effective_directive);
-    if (!navigation.navigation_id.has_value() || !remote_directive.has_value())
+    auto remote_directive = remote_violation_directive(violation.effective_directive);
+    if (!container.navigation_id.has_value() || !remote_directive.has_value())
         return;
-    auto url_is_https = request.url().scheme() == "https"sv;
-    page.client().page_did_report_navigation_violation_of_container_document(navigation.navigable_id, *navigation.navigation_id, *policy_index, *remote_directive, url_is_https);
+    auto url_is_https = violation.resource.scheme() == "https"sv;
+    page.client().page_did_report_navigation_violation_of_container_document(container.navigable_id, *container.navigation_id, container.policy_index, *remote_directive, url_is_https);
+}
+
+void report_a_violation_of_a_request(JS::Realm& realm, RequestViolation const& violation)
+{
+    auto& page = Bindings::principal_host_defined_page(realm);
+    violation.reported_to.visit(
+        [&](RequestViolation::LocalClient const& client) {
+            // https://w3c.github.io/webappsec-csp/#create-violation-for-request
+            // NB: violation_of_request() ran step 1. The RequestViolation holds its directive and the request's URL.
+
+            // 2. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and
+            //    directive on request’s client’s global object, policy, and directive.
+            // NB: A client that is gone by the time its violation is reported gets no report.
+            auto settings_object = HTML::environment_settings_object_at(client.address);
+            if (!settings_object)
+                return;
+            auto violation_object = Violation::create_a_violation_object_for_global_policy_and_directive(settings_object->global_object(), violation.policy, String { violation.effective_directive.view().to_utf8_but_should_be_ported_to_utf16() });
+
+            // 3. Set violation’s resource to request’s url.
+            // Spec Note: We use request’s url, and not its current url, as the latter might contain information about redirect
+            //            targets to which the page MUST NOT be given access.
+            violation_object->set_resource(violation.resource);
+
+            // 4. Return violation.
+            // NB: The callers of this algorithm report the violation it returns.
+            violation_object->report_a_violation(realm);
+        },
+        [&](RequestViolation::RemoteClient const& client) {
+            report_a_violation_of_a_remote_client(page, client.policy_index, client.navigation, violation.effective_directive, violation.resource);
+        },
+        [&](RequestViolation::ContainerDocument const& container) {
+            report_a_violation_of_a_container_document(page, container, violation);
+        });
 }
 
 ViolationReporter violation_reporter_for_request(JS::Realm& realm, NonnullRefPtr<Fetch::Infrastructure::Request> request)
 {
     return [&realm, request](NonnullRefPtr<Policy const> policy) {
-        if (auto const& navigation = request->child_navigable_navigation(); navigation.has_value()) {
-            report_a_violation_of_a_container_document(Bindings::principal_host_defined_page(realm), request, *navigation, policy);
-            return;
-        }
-        if (Fetch::Fetching::remote_client(request)) {
-            auto effective_directive = Directives::get_the_effective_directive_for_request(request);
-            VERIFY(effective_directive.has_value());
-            report_a_violation_of_a_remote_client(Bindings::principal_host_defined_page(realm), request, policy, *effective_directive);
-            return;
-        }
-        auto violation = Violation::create_a_violation_object_for_request_and_policy(request, move(policy));
-        violation->report_a_violation(realm);
+        report_a_violation_of_a_request(realm, violation_of_request(request, move(policy)));
     };
 }
 
@@ -176,7 +186,7 @@ Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_co
                 continue;
 
             if (Fetch::Fetching::remote_client(*navigation_request)) {
-                report_a_violation_of_a_remote_client(page, *navigation_request, policy, directive.name());
+                report_a_violation_of_a_remote_client(page, index_of_policy_in_requests_csp_list(*navigation_request, policy), navigation_request->remote_client_navigation(), directive.name(), navigation_request->url());
             } else {
                 // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on navigation request’s
                 //    client’s global object, policy, and directive’s name.
@@ -225,7 +235,7 @@ Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_co
                     continue;
 
                 if (Fetch::Fetching::remote_client(*navigation_request)) {
-                    report_a_violation_of_a_remote_client(page, *navigation_request, policy, directive_name);
+                    report_a_violation_of_a_remote_client(page, index_of_policy_in_requests_csp_list(*navigation_request, policy), navigation_request->remote_client_navigation(), directive_name, navigation_request->url());
                 } else {
                     // 3. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global,
                     //    policy, and directive on navigation request’s client’s global object, policy, and directive-name.
@@ -255,95 +265,40 @@ Directives::Directive::Result should_navigation_response_to_navigation_request_o
     RefPtr<Fetch::Infrastructure::Request> navigation_request,
     GC::Ref<Fetch::Infrastructure::ResponseView> navigation_response,
     PolicyList const& response_csp_list,
-    Directives::Directive::NavigationType navigation_type,
+    Directives::Directive::NavigationType,
     GC::Ref<HTML::LocalNavigable> target)
 {
-    // 1. Let result be "Allowed".
-    auto result = Directives::Directive::Result::Allowed;
-
     // FIXME: File spec issue stating that the request can be null (e.g. from a srcdoc resource).
     if (!navigation_request)
-        return result;
+        return Directives::Directive::Result::Allowed;
 
     auto client = Fetch::Fetching::resolve_client(*navigation_request);
 
-    // NB: Only frame-ancestors reads the target's container documents. Each is the next parent navigable's active
-    //     document, and a parent navigable answers for a document hosted in another process.
+    // NB: Only frame-ancestors has a navigation response check.
     auto has_frame_ancestors = any_of(response_csp_list.policies(), [](auto const& policy) {
         return policy->contains_directive_with_name(Directives::Names::FrameAncestors);
     });
+    if (!has_frame_ancestors)
+        return Directives::Directive::Result::Allowed;
+
+    // NB: Each container document is the next parent navigable's active document, and a parent navigable answers for
+    //     a document hosted in another process.
     Vector<URL::Origin> target_container_document_origins;
-    if (has_frame_ancestors) {
-        for (auto ancestor = target->parent(); ancestor; ancestor = ancestor->parent()) {
-            // AD-HOC: An ancestor whose document was destroyed has no active document, so its origin counts as opaque.
-            auto origin = ancestor->active_document_origin();
-            target_container_document_origins.append(origin.has_value() ? origin.release_value() : URL::Origin::create_opaque());
-        }
+    for (auto ancestor = target->parent(); ancestor; ancestor = ancestor->parent()) {
+        // AD-HOC: An ancestor whose document was destroyed has no active document, so its origin counts as opaque.
+        auto origin = ancestor->active_document_origin();
+        target_container_document_origins.append(origin.has_value() ? origin.release_value() : URL::Origin::create_opaque());
     }
 
-    // 2. For each policy of response CSP list:
-    for (auto const& policy : response_csp_list.policies()) {
-        // Spec Note: Some directives (like frame-ancestors) allow a response’s Content Security Policy to act on the navigation.
-        // 1. For each directive of policy:
-        for (auto const& directive : policy->directives()) {
-            // 1. If directive’s navigation response check returns "Allowed" when executed upon navigation request, type, navigation response, target, "response", and policy skip to the next directive.
-            auto directive_result = Directives::navigation_response_check(directive, *navigation_request, navigation_type, navigation_response->record(), target_container_document_origins, Directives::Directive::CheckType::Response, policy);
-            if (directive_result == Directives::Directive::Result::Allowed)
-                continue;
-
-            // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on null, policy, and directive’s name.
-            // Spec Note: We use null for the global object, as no global exists: we haven’t processed the navigation to create a Document yet.
-            // FIXME: What should the realm be here?
-            // AD-HOC: Without a client of this process, target's active window's realm reports the violation.
-            auto& realm = client ? client->realm() : HTML::relevant_realm(*target->active_window());
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(nullptr, policy, directive.name().view().to_utf8_but_should_be_ported_to_utf16());
-
-            // 3. Set violation’s resource to navigation response’s URL.
-            if (navigation_response->url().has_value()) {
-                violation->set_resource(navigation_response->url().value());
-            } else {
-                violation->set_resource(Empty {});
-            }
-
-            // 4. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(realm);
-
-            // 5. If policy’s disposition is "enforce", then set result to "Blocked".
-            if (policy->disposition() == Policy::Disposition::Enforce)
-                result = Directives::Directive::Result::Blocked;
-        }
-    }
-
-    // 3. For each policy of navigation request’s policy container’s CSP list:
-    auto request_policy_container = navigation_request->policy_container().get<NonnullRefPtr<HTML::PolicyContainer const>>();
-    for (auto const& policy : request_policy_container->csp_list.policies()) {
-        // Spec Note: NOTE: Some directives in the navigation request’s context (like frame-ancestors) need the response before acting on the navigation.
-        // 1. For each directive of policy:
-        for (auto const& directive : policy->directives()) {
-            // 1. If directive’s navigation response check returns "Allowed" when executed upon navigation request, type, navigation response, target, "source", and policy skip to the next directive.
-            auto directive_result = Directives::navigation_response_check(directive, *navigation_request, navigation_type, navigation_response->record(), target_container_document_origins, Directives::Directive::CheckType::Source, policy);
-            if (directive_result == Directives::Directive::Result::Allowed)
-                continue;
-
-            // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on navigation request’s client’s global object, policy, and directive’s name.
-            // NB: No directive's navigation response check acts on the navigation request's own policies.
-            auto& realm = client->realm();
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(client->global_object(), policy, directive.name().view().to_utf8_but_should_be_ported_to_utf16());
-
-            // 3. Set violation’s resource to navigation request’s URL.
-            violation->set_resource(navigation_request->url());
-
-            // 4. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(realm);
-
-            // 5. If policy’s disposition is "enforce", then set result to "Blocked".
-            if (policy->disposition() == Policy::Disposition::Enforce)
-                result = Directives::Directive::Result::Blocked;
-        }
-    }
-
-    // 4. Return result.
-    return result;
+    auto const& navigation_response_url = navigation_response->url().value();
+    return should_navigation_response_to_navigation_request_of_type_in_target_be_blocked_by_content_security_policy(navigation_response_url, response_csp_list, target_container_document_origins, [&](NonnullRefPtr<Policy const> policy, Utf16FlyString const& directive_name) {
+        // FIXME: What should the realm be here?
+        // AD-HOC: Without a client of this process, target's active window's realm reports the violation.
+        auto& realm = client ? client->realm() : HTML::relevant_realm(*target->active_window());
+        auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(nullptr, policy, directive_name.view().to_utf8_but_should_be_ported_to_utf16());
+        violation->set_resource(navigation_response_url);
+        violation->report_a_violation(realm);
+    });
 }
 
 // NB: The content of a user agent shadow tree belongs to the user agent, not to the document and its policies. The

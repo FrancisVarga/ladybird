@@ -22,6 +22,7 @@ from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.realms import member_passes_realm_to_implementation
 from Generators.libweb_bindings.realms import member_realm_expr
 from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
+from Generators.libweb_bindings.rust_types import is_stringifier_implemented_in_rust
 from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
 from Generators.libweb_bindings.security_checks import implementation_check
 from Generators.libweb_bindings.security_checks import interface_needs_security_check
@@ -266,7 +267,9 @@ def define_unscopable_members(out: TextIO, includes: GeneratedIncludes, interfac
     for attribute in interface.regular_attributes:
         if "FIXME" not in attribute.extended_attributes and "Unscopable" in attribute.extended_attributes:
             unscopable_names.append(attribute.name)
-    for name, operations in overload_resolution.operation_overload_sets(interface).items():
+    # NB: The Rust bindings define the operations marked [ImplementedIn=Rust], but the prototype object holds
+    #     @@unscopables, so it names them as well.
+    for name, operations in overload_resolution.operation_overload_sets(interface, with_rust_operations=True).items():
         if all("Unscopable" in operation.extended_attributes for operation in operations):
             unscopable_names.append(name)
     if not unscopable_names:
@@ -302,12 +305,18 @@ def define_the_stringifier(
     if ("LegacyUnforgeable" in extended_attributes) != unforgeable:
         return
 
+    definition = """    object.define_native_function(realm, "toString"_utf16_fly_string, to_string, 0, default_attributes);
+"""
+    if is_stringifier_implemented_in_rust(interface):
+        # NB: The Rust bindings define toString() for a stringifier that they implement.
+        definition = (
+            f"    {rust_member_definition_entry_point(interface, interface.stringifier)}(&vm, &realm, &object);\n"
+        )
     out.write(
         wrap_with_extended_attribute_exposure_checks(
             includes,
             extended_attributes,
-            """    object.define_native_function(realm, "toString"_utf16_fly_string, to_string, 0, default_attributes);
-""",
+            definition,
             f"{interface.name}.toString",
         )
     )
@@ -391,7 +400,7 @@ def write_stringifier(
     if receiver_class is None:
         receiver_class = interface.prototype_class
 
-    if interface.stringifier is None:
+    if interface.stringifier is None or is_stringifier_implemented_in_rust(interface):
         return
 
     attribute = interface.stringifier.attribute

@@ -7,18 +7,9 @@
 //! The standalone cargo test binary has no C++ side, so release callbacks are
 //! stubbed out here.
 
-use std::cell::Cell;
 use std::ffi::c_void;
 
 use crate::css::style::reaction_application::{HostElement, HostStyleReactionApplication};
-
-thread_local! {
-    static FONT_CASCADE_LIST_UNREFS: Cell<usize> = const { Cell::new(0) };
-}
-
-pub(crate) fn font_cascade_list_unref_count() -> usize {
-    FONT_CASCADE_LIST_UNREFS.get()
-}
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_fly_string_unref(_raw: usize) {}
@@ -81,13 +72,6 @@ extern "C" fn web_css_begin_style_update_pass(_application: *mut HostStyleReacti
     unreachable!("no unit test applies style reactions");
 }
 #[unsafe(no_mangle)]
-extern "C" fn web_css_style_inheritance_parent(
-    _application: *mut HostStyleReactionApplication,
-    _element: *mut HostElement,
-) -> crate::css::style::reaction_application::FfiReactionElement {
-    unreachable!("no unit test applies style reactions");
-}
-#[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_string_unref(_raw: usize) {}
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_utf16_string_create_uninitialized(length: usize, has_latin1_storage: bool) -> usize {
@@ -111,6 +95,13 @@ extern "C" fn ladybird_utf16_string_create_uninitialized(length: usize, has_lati
 unsafe extern "C" fn ladybird_utf16_fly_string_from_utf8(data: *const u8, length: usize) -> usize {
     let bytes = unsafe { ak::slice_from_raw_parts(data, length) };
     let units = std::str::from_utf8(bytes).unwrap().encode_utf16().collect::<Vec<_>>();
+    unsafe { ladybird_utf16_fly_string_from_utf16(units.as_ptr(), units.len()) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_utf16_fly_string_from_utf16_string(raw: usize) -> usize {
+    let units = unsafe { ak::Utf16String::from_raw_borrowed(raw) }
+        .to_utf16()
+        .into_owned();
     unsafe { ladybird_utf16_fly_string_from_utf16(units.as_ptr(), units.len()) }
 }
 #[unsafe(no_mangle)]
@@ -164,20 +155,6 @@ unsafe extern "C" fn ladybird_utf16_fly_string_from_utf16(data: *const u16, leng
     }
 }
 #[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_cascade_list_ref(_raw: *const std::ffi::c_void) {}
-#[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_cascade_list_unref(_raw: *const std::ffi::c_void) {
-    FONT_CASCADE_LIST_UNREFS.set(FONT_CASCADE_LIST_UNREFS.get() + 1);
-}
-#[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_cascade_list_equals(list: *const c_void, other: *const c_void) -> bool {
-    list == other
-}
-#[unsafe(no_mangle)]
-extern "C" fn ladybird_gfx_font_cascade_list_frozen(_raw: *const std::ffi::c_void) -> *const std::ffi::c_void {
-    std::ptr::null()
-}
-#[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_font_ref(_raw: *const std::ffi::c_void) {}
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_gfx_font_unref(_raw: *const std::ffi::c_void) {}
@@ -209,18 +186,6 @@ unsafe extern "C" fn ladybird_gfx_font_snapshot(
             ..Default::default()
         }
     };
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ladybird_gfx_font_character_advances(
-    _font: *const std::ffi::c_void,
-    average: *mut f32,
-    maximum: *mut f32,
-) {
-    // SAFETY: The caller provides valid out-pointers. Test fonts have no font tables.
-    unsafe {
-        *average = 0.0;
-        *maximum = 0.0;
-    }
 }
 
 #[unsafe(no_mangle)]

@@ -11,11 +11,11 @@
 
 #include <AK/Function.h>
 #include <AK/Utf16View.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibHTTP/Forward.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWeb/HTML/HTMLElement.h>
@@ -27,7 +27,6 @@ namespace Web::HTML {
 
 class WEB_API HTMLLinkElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLLinkElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLLinkElement);
 
 public:
     virtual ~HTMLLinkElement() override;
@@ -160,14 +159,13 @@ private:
         Fetch::Infrastructure::Request::Priority fetch_priority { Fetch::Infrastructure::Request::Priority::Auto };
     };
 
-    HTMLLinkElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLLinkElement(DOM::RustMadePrefix);
 
     GC::Ptr<DOM::DOMTokenList> m_blocking;
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
     // ^DOM::Node
-    virtual bool is_html_link_element() const override { return true; }
 
     // ^HTMLElement
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;

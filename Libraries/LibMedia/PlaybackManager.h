@@ -9,6 +9,7 @@
 #include <AK/AtomicRefCounted.h>
 #include <AK/Badge.h>
 #include <AK/Debug.h>
+#include <AK/FixedArray.h>
 #include <AK/Forward.h>
 #include <AK/HashTable.h>
 #include <AK/Mutex.h>
@@ -34,11 +35,14 @@
 #include <LibMedia/TimeRanges.h>
 #include <LibMedia/Track.h>
 #include <LibMedia/VideoSinkHandle.h>
+#include <LibMediaCodecs/CodecID.h>
 #include <LibMediaCodecs/DecoderError.h>
+#include <LibMediaCodecs/FrameFlags.h>
 #include <LibMediaCodecs/VideoFrameMetadata.h>
 
 namespace Media {
 
+class LiveDemuxer;
 class WeakPlaybackManagerLink;
 class WeakPlaybackManager;
 
@@ -135,6 +139,14 @@ public:
     using AddMediaSourcePromise = Core::Promise<AddedTracks, DecoderError>;
     NonnullRefPtr<AddMediaSourcePromise> add_media_source(NonnullRefPtr<MediaStream> const&);
     NonnullRefPtr<AddMediaSourcePromise> add_media_source(NonnullRefPtr<Demuxer> const&);
+    // A source removed while it is still being added is abandoned, and its promise never settles.
+    void remove_media_source(Demuxer const&);
+
+    // A live source supplies one track at the current playback position, synchronized with the other live sources.
+    NonnullRefPtr<AddMediaSourcePromise> add_live_source(NonnullRefPtr<LiveDemuxer> const&);
+    // Send audio directly through LiveDemuxer::push_audio(); playback places video on the shared timeline.
+    // Source timestamps only need to advance at the capture rate.
+    void add_to_live_video_source(LiveDemuxer&, CodecID, FrameFlags, AK::Duration source_timestamp, FixedArray<u8> data);
 
     struct RemoteVideoEdge {
         NonnullRefPtr<RemoteVideoSink> sink;
@@ -193,6 +205,8 @@ private:
     void notify_video_sinks_of_clock_resumption();
 
     void set_clock(NonnullRefPtr<MediaClock> const&);
+    // Timeline position for synchronizing newly arrived live media.
+    AK::Duration live_edge() const;
     void disable_audio();
 
     void set_up_producers();
@@ -216,6 +230,7 @@ private:
     void check_for_demuxed_duration_change(AK::Duration);
     void dispatch_error(DecoderError&&);
     static void reject_media_source(WeakPlaybackManager, NonnullRefPtr<AddMediaSourcePromise>&&, Core::EventLoop& main_thread_event_loop, DecoderError);
+    bool finish_media_source_addition(AddMediaSourcePromise const&);
     void dispatch_buffered_ranges_change();
 
     template<typename Self>
@@ -277,11 +292,18 @@ private:
     NonnullRefPtr<MediaClock> m_clock;
     MediaTimeReader m_time_reader;
     HostHooks m_host_hooks;
+    Vector<NonnullRefPtr<LiveDemuxer>> m_live_sources;
     float m_playback_rate { 1.0f };
 
     bool m_started { false };
 
     Vector<NonnullRefPtr<Demuxer>> m_demuxers;
+
+    struct MediaSourceBeingAdded {
+        AddMediaSourcePromise const* promise;
+        RefPtr<Demuxer> demuxer;
+    };
+    Vector<MediaSourceBeingAdded> m_media_sources_being_added;
 
     VideoTracks m_video_tracks;
     VideoTrackDatas m_video_track_datas;

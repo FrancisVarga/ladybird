@@ -44,7 +44,6 @@ pub(crate) struct ReadableStreamReadResult {
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultreader
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadableStreamDefaultReader {
     generic: ReadableStreamGenericReader,
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-readrequests
@@ -136,7 +135,9 @@ impl ReadableStreamDefaultReader {
         let read_request = ReadRequest::DefaultReaderRead(promise);
 
         // 4. Perform ! ReadableStreamDefaultReaderRead(this, readRequest).
-        readable_stream_default_reader_read(cx.vm(), *this, read_request);
+        this.generic.run_read_steps_in_reader_realm(cx.vm(), || {
+            readable_stream_default_reader_read(cx.vm(), *this, read_request);
+        });
 
         // 5. Return promise.
         Ok(promise)
@@ -200,7 +201,6 @@ impl ReadableStreamDefaultReader {
 /// The state of a read-loop, https://streams.spec.whatwg.org/#read-loop, whose read request reads the next chunk with
 /// the same state.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct ReadLoop {
     realm: Gc<Realm>,
     reader: Ref<ReadableStreamDefaultReader>,

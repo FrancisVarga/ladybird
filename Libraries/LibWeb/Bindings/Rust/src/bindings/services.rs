@@ -39,15 +39,19 @@ unsafe extern "C" {
     /// Makes `wrapper` the wrapper that the world of its realm, which is not a main world, holds for the cell.
     pub(crate) fn web_bindings_set_rust_wrapper(realm: *mut c_void, cell: *mut c_void, wrapper: *mut c_void);
 
-    /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread.
-    pub(crate) fn web_bindings_push_element_queue();
+    /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread, and answers
+    /// that stack, an HTML::CustomElementReactionsStack, which lives as long as the agent.
+    pub(crate) fn web_bindings_push_element_queue() -> *mut c_void;
 
-    /// Pops the element queue from that stack and invokes the custom element reactions in it.
-    pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions();
+    /// Pops the element queue from the stack that web_bindings_push_element_queue() answered, and invokes the custom
+    /// element reactions in it.
+    pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack: *mut c_void);
 
     /// Whether the global object of the realm is a Window.
     pub(crate) fn web_bindings_realm_is_window(realm: *mut c_void) -> bool;
     pub(crate) fn web_bindings_realm_is_secure_context(realm: *mut c_void) -> bool;
+    /// Whether the realm exposes the [Experimental] member with the name, which is ASCII.
+    pub(crate) fn web_bindings_realm_exposes_experimental_member(realm: *mut c_void, name: ak::Span<'_, u8>) -> bool;
 
     pub(crate) fn web_bindings_report_an_exception(realm: *mut c_void, exception: u64);
 
@@ -66,6 +70,34 @@ unsafe extern "C" {
 
     /// The cell of the C++ object that the wrapper wraps.
     pub(crate) fn web_bindings_cell_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
+
+    /// The wrapper of the Bindings::GCAllocatedWrappable in the wrapper world of the realm, as Web::Bindings::wrap()
+    /// finds or creates it.
+    pub(crate) fn web_bindings_wrap_wrappable(realm: *mut c_void, wrappable: *mut c_void) -> *mut c_void;
+
+    /// Whether a "require-trusted-types-for" Content Security Policy directive was ever made in this process.
+    pub(crate) fn web_bindings_a_require_trusted_types_for_directive_was_made() -> bool;
+
+    /// The start of the cell of the element's NamedNodeMap, which this makes where the element has none.
+    pub(crate) fn web_bindings_element_attribute_map(element: *mut c_void) -> *mut c_void;
+
+    /// The relevant global object of the node document of the node.
+    pub(crate) fn web_bindings_relevant_global_object_of_node_document(node: *mut c_void) -> *mut c_void;
+
+    /// The raw word of the AK::Utf16String that encoding-parsing-and-serializing the URL `url`, the raw word of an
+    /// AK::Utf16String, relative to the node document of the node results in, whose reference passes to the caller, or
+    /// zero for failure.
+    pub(crate) fn web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(
+        node: *mut c_void,
+        url: usize,
+    ) -> usize;
+
+    /// Throws the exception that a step of a DOM algorithm threw, which `exception` holds and gives up, in the realm,
+    /// as the C++ bindings throw a WebIDL::Exception.
+    pub(crate) fn web_bindings_throw_hook_exception(
+        realm: *mut c_void,
+        exception: *mut libweb_rust::dom::bindings::HookException,
+    ) -> libjs_rust::api::RawNativeFunctionResult;
 
     /// Whether the object is the exotic object of a WindowProxy.
     pub(crate) fn web_bindings_object_is_window_proxy(object: *mut c_void) -> bool;

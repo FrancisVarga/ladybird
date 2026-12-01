@@ -20,21 +20,21 @@ use crate::host::{
 };
 use crate::overlays::UIOverlays;
 use crate::presenting::ContextPresenting;
-use crate::raster_host::RasterHost;
+use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
-use libcompositing_rust::display_list::layers::UnvalidatedLayerPlan;
+use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
-use libcompositing_rust::scrolling::{
-    AccumulatedVisualContextTree, CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot,
-};
+use libcompositing_rust::scrolling::{CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot};
 use libcompositing_rust::time::MonotonicTime;
-use libgfx_rust::{FloatPoint, IntSize};
+use libcompositing_rust::visual_context::VisualContextTree;
+use libgfx_rust::{FloatPoint, IntPoint, IntSize};
 use presenting::{GpuBackend, PendingAsyncPresent, PresentationCapabilities};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct CompositorCore {
     host: Rc<Host>,
@@ -580,17 +580,6 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    pub fn request_rendering_opportunity(
-        &self,
-        context_id: CompositorContextId,
-        maximum_frames_per_second: f64,
-        now: MonotonicTime,
-    ) {
-        let _entered = self.enter();
-
-        self.request_rendering_opportunity_inner(context_id, maximum_frames_per_second, now);
-    }
-
     // Asks for the next display tick the context's maximum rate lets through, for its render clock.
     pub fn request_clock_tick(&self, context_id: CompositorContextId, maximum_frames_per_second: f64) {
         let _entered = self.enter();
@@ -608,14 +597,6 @@ impl CompositorCore {
         }
         let (display_id, refresh_rate) = self.display_of(context_id);
         self.raster.request_vsync(display_id, refresh_rate);
-    }
-
-    // Delivers the rendering opportunity a context requested now rather than at the next display tick: a viewport
-    // change that arrived while an animation's opportunity was outstanding starts its update at once.
-    pub fn hurry_rendering_opportunity(&self, context_id: CompositorContextId, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.hurry_rendering_opportunity_inner(context_id, now);
     }
 
     // A frame the page laid out at the viewport rect.
@@ -658,27 +639,6 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    pub fn vsync(&self, display_id: Option<u64>, frame_time: MonotonicTime, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.vsync_inner(display_id, frame_time, now);
-        self.finish_entry(now);
-    }
-
-    pub fn gpu_work_finished(&self, token: u64, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.gpu_work_finished_inner(token, now);
-        self.finish_entry(now);
-    }
-
-    pub fn frame_ready_for_hand_off(&self, token: u64, now: MonotonicTime) {
-        let _entered = self.enter();
-
-        self.frame_ready_for_hand_off_inner(token, now);
-        self.finish_entry(now);
-    }
-
     // A video sink or an image frame that the context draws has new pixels.
     pub fn context_content_changed(&self, context_id: CompositorContextId, now: MonotonicTime) {
         let _entered = self.enter();
@@ -712,23 +672,14 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         target: &Rc<PaintingSurface>,
+        origin: IntPoint,
         now: MonotonicTime,
     ) -> bool {
         let _entered = self.enter();
 
-        let painted = self.paint_screenshot_inner(context_id, target, now);
+        let painted = self.paint_screenshot_inner(context_id, target, origin, now);
         self.finish_entry(now);
         painted
-    }
-
-    pub fn presented_frame_for_snapshot(
-        &self,
-        context_id: CompositorContextId,
-        now: MonotonicTime,
-    ) -> Option<(Rc<PaintingSurface>, IntSize)> {
-        let _entered = self.enter();
-
-        self.presented_frame_for_snapshot_inner(context_id, now)
     }
 
     // Returns false, leaving everything as it was, for scrolling state with numbers no scroll can be calculated with.
@@ -736,7 +687,7 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         display_list: Rc<DisplayList>,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         scroll_state_snapshot: ScrollStateSnapshot,
         keyboard_scroll_state: KeyboardScrollState,
         now: MonotonicTime,
@@ -755,39 +706,15 @@ impl CompositorCore {
         installed
     }
 
-    /// Forgets the plan of layers of the context, ahead of a display list or a visual context tree from WebContent that
-    /// the context may not install.
-    pub fn forget_layer_plan(&self, context_id: CompositorContextId) {
+    fn update_context<R>(&self, context_id: CompositorContextId, update: impl FnOnce(&mut ContextState) -> R) -> R {
         let _entered = self.enter();
 
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().forget_layer_plan();
-    }
-
-    /// Takes the plan of layers that came with the display list or the visual context tree the context just installed.
-    /// Fails for a plan that does not pass the checks against them.
-    pub fn take_layer_plan_of_installed_update(
-        &self,
-        context_id: CompositorContextId,
-        layer_plan: Option<UnvalidatedLayerPlan>,
-    ) -> Result<(), &'static str> {
-        let _entered = self.enter();
-
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().take_layer_plan_of_installed_update(layer_plan)
-    }
-
-    /// Takes the plan of layers that came with a scroll state, if any. Fails for a plan that does not pass the checks
-    /// against the display list and the visual context tree it is of.
-    pub fn take_layer_plan_of_scroll_state(
-        &self,
-        context_id: CompositorContextId,
-        layer_plan: Option<UnvalidatedLayerPlan>,
-    ) -> Result<(), &'static str> {
-        let _entered = self.enter();
-
-        let context = self.context_if_present(context_id).expect("context exists");
-        context.borrow_mut().take_layer_plan_of_scroll_state(layer_plan)
+        update(
+            &mut self
+                .context_if_present(context_id)
+                .expect("context exists")
+                .borrow_mut(),
+        )
     }
 
     /// Tells the host which fonts, image frames, video sinks, SVG images, clip paths and layer filters the context
@@ -799,26 +726,33 @@ impl CompositorCore {
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
-        let font_ids = context.borrow().font_ids_drawn();
-        self.raster.set_drawn_fonts(context_id, &font_ids);
-        let image_frame_ids = context.borrow().image_frame_ids_drawn();
-        self.raster.set_drawn_image_frames(context_id, &image_frame_ids);
-        let video_sink_handles = context.borrow().video_sink_handles_drawn();
-        self.raster.set_drawn_video_sinks(context_id, &video_sink_handles);
-        let vector_image_ids = context.borrow().vector_image_ids_drawn();
-        self.raster.set_drawn_vector_images(context_id, &vector_image_ids);
-        let clip_path_identities = context.borrow().clip_path_identities_drawn();
-        self.raster.set_drawn_clip_paths(context_id, &clip_path_identities);
-        let layer_filter_cache_keys = context.borrow().layer_filter_cache_keys_drawn();
-        self.raster
-            .set_drawn_layer_filters(context_id, &layer_filter_cache_keys);
+        let context = context.borrow();
+        let display_list = context.display_list();
+        let summary = display_list
+            .as_ref()
+            .map(|display_list| display_list.storage().summary());
+        let drawn_by_list = |ids_of: fn(&DisplayListSummary) -> &[u64]| summary.map_or(&[][..], ids_of);
+        let image_frame_ids = context.image_frame_ids_drawn();
+        let clip_path_identities = context.clip_path_identities_drawn();
+        let layer_filter_cache_keys = context.layer_filter_cache_keys_drawn();
+        self.raster.set_drawn_resources(
+            context_id,
+            &FfiDrawnResources {
+                font_ids: ak::Span::new(drawn_by_list(|summary| &summary.font_ids)),
+                image_frame_ids: ak::Span::new(&image_frame_ids),
+                video_sink_handles: ak::Span::new(drawn_by_list(|summary| &summary.video_sink_handles)),
+                vector_image_ids: ak::Span::new(drawn_by_list(|summary| &summary.vector_image_ids)),
+                clip_path_identities: ak::Span::new(&clip_path_identities),
+                layer_filter_cache_keys: ak::Span::new(&layer_filter_cache_keys),
+            },
+        );
     }
 
     // Returns false for a tree that does not fit the installed display list, of which only the scroll state is taken.
     pub fn update_visual_context_tree(
         &self,
         context_id: CompositorContextId,
-        visual_context_tree: AccumulatedVisualContextTree,
+        visual_context_tree: Arc<VisualContextTree>,
         scroll_state_snapshot: ScrollStateSnapshot,
         keyboard_scroll_state: KeyboardScrollState,
         now: MonotonicTime,
@@ -993,33 +927,28 @@ impl CompositorCore {
         let has_active_animation_on_display =
             context.borrow_mut().needs_animation_frames(now) && inputs.context_is_on_tick_display;
         let presents_on_display = inputs.present_is_scheduled_on_tick_display || has_active_animation_on_display;
+        let present_with_this_tick = |viewport_rect| {
+            self.present_requests.borrow_mut().push(PresentRequest {
+                context_id,
+                viewport_rect,
+                scheduling: PresentScheduling::WithDisplayTickInProgress,
+            });
+        };
         if presents_on_display {
             if inputs.context_is_on_tick_display {
                 let event = context.borrow_mut().take_scroll_fling_step(frame_time);
                 self.dispatch_scroll_fling_step(context_id, context, event, frame_time);
             }
             let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(frame_time);
-            if let Some(animation_frame) = animation_frame {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: Some(animation_frame),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if animation_frame.is_some() {
+                present_with_this_tick(animation_frame);
             }
             let rebound_frame = context.borrow_mut().advance_elastic_overscroll_rebounds(frame_time);
-            if let Some(rebound_frame) = rebound_frame {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: Some(rebound_frame),
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if rebound_frame.is_some() {
+                present_with_this_tick(rebound_frame);
             }
             if context.borrow_mut().advance_scrollbar_fades(frame_time) {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+                present_with_this_tick(None);
             }
         }
 
@@ -1032,27 +961,14 @@ impl CompositorCore {
         if presents_on_display {
             self.publish_pending_async_scroll_updates(context);
             let needs_frame = context.borrow_mut().visual_animations_need_frame(now);
-            if needs_frame {
-                context.borrow_mut().advance_visual_animations(frame_time);
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+            if needs_frame && context.borrow_mut().advance_visual_animations(frame_time) {
+                present_with_this_tick(None);
             }
             if context.borrow_mut().advance_overlay_fades(frame_time) {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+                present_with_this_tick(None);
             }
             if context.borrow_mut().compositor_layers_overlay_needs_frame(frame_time) {
-                self.present_requests.borrow_mut().push(PresentRequest {
-                    context_id,
-                    viewport_rect: None,
-                    scheduling: PresentScheduling::WithDisplayTickInProgress,
-                });
+                present_with_this_tick(None);
             }
         }
         DisplayTickResult {

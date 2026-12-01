@@ -256,6 +256,63 @@ void HubConnection::view_request_permission(u64 view_id, u64 answer_id, WebView:
     });
 }
 
+void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_passkey_choice) {
+        async_view_answer_passkey_choice(view_id, answer_id, {});
+        return;
+    }
+    view->on_request_passkey_choice(kind, rp_id, options, [view_id, answer_id](Optional<u32> index) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer_passkey_choice(view_id, answer_id, index);
+    });
+}
+
+void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_security_key_prompt) {
+        async_view_answer(view_id, answer_id, false);
+        return;
+    }
+    view->on_request_security_key_prompt(kind, rp_id, qr_code, [view_id, answer_id] {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer(view_id, answer_id, false);
+    });
+}
+
+void HubConnection::view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_update_phone_prompt)
+        view->on_update_phone_prompt(state);
+}
+
+void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_dismiss_passkey_prompt)
+        view->on_dismiss_passkey_prompt();
+}
+
+void HubConnection::view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_pin) {
+        async_view_answer_pin(view_id, answer_id, {});
+        return;
+    }
+    view->on_request_pin(reason, rp_id, [view_id, answer_id](Optional<String> pin) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer_pin(view_id, answer_id, move(pin));
+    });
+}
+
+void HubConnection::view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_show_passkey_message)
+        view->on_show_passkey_message(message, rp_id);
+}
+
 void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_date_picker)
@@ -705,6 +762,18 @@ void HubConnection::spell_checker_suggest(u64 request_id, i64 document_tag, Utf1
     });
 }
 
+void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text)
+{
+    auto* spell_checker = Application::the().spell_checker();
+    if (!spell_checker) {
+        async_spell_checker_found_text_replacement(request_id, {});
+        return;
+    }
+    spell_checker->find_text_replacement(spell_document_tag(*spell_checker, document_tag), text, [this, request_id](Optional<Web::TextReplacement> replacement) {
+        async_spell_checker_found_text_replacement(request_id, replacement);
+    });
+}
+
 void HubConnection::app_focus_view_from_notification(u64 view_id)
 {
     Application::the().focus_view_from_notification(view_id);
@@ -767,10 +836,10 @@ void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
         application.on_new_tab(urls);
 }
 
-void HubConnection::app_open_new_window(Vector<URL::URL> urls)
+void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private)
 {
     if (auto& application = Application::the(); application.on_new_window)
-        application.on_new_window(urls);
+        application.on_new_window(urls, is_private);
 }
 
 void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)
@@ -1046,13 +1115,13 @@ void HubConnection::view_request_screenshot(u64 view_id)
         view->on_request_screenshot();
 }
 
-void HubConnection::view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes)
+void HubConnection::view_accessibility_tree_received(u64 view_id, u64 sequence, WebView::EncodedAccessibilityTree tree)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_accessibility_tree_received)
-        view->on_accessibility_tree_received(move(sequence), move(nodes));
+        view->on_accessibility_tree_received(move(sequence), move(tree));
 }
 
-void HubConnection::view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta)
+void HubConnection::view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::EncodedAccessibilityTreeDelta delta)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_accessibility_tree_changed)
         view->on_accessibility_tree_changed(move(base_sequence), move(sequence), move(delta));

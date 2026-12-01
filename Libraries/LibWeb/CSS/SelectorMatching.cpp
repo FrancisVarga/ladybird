@@ -9,7 +9,6 @@
 #include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
@@ -124,7 +123,7 @@ static HTML::FormAssociatedElement const* as_form_associated_element(DOM::Elemen
 static bool element_is_default(DOM::Element const& element)
 {
     auto const* form_associated_element = as_form_associated_element(element);
-    if (form_associated_element && form_associated_element->is_submit_button() && form_associated_element->form() && form_associated_element->form()->default_button() == form_associated_element)
+    if (form_associated_element && form_associated_element->is_submit_button() && form_associated_element->form() && HTML::form_default_button(*form_associated_element->form()) == &form_associated_element->form_associated_element_to_html_element())
         return true;
     if (auto const* input_element = as_if<HTML::HTMLInputElement>(element))
         return input_element->checked_applies() && input_element->has_attribute(HTML::AttributeNames::checked);
@@ -137,7 +136,7 @@ static bool element_is_modal(DOM::Element const& element)
 {
     auto const* dialog_element = as_if<HTML::HTMLDialogElement>(element);
     // FIXME: Fullscreen elements are also modal.
-    return dialog_element && dialog_element->is_modal();
+    return dialog_element && HTML::dialog_is_modal(*dialog_element);
 }
 
 static bool element_popover_is_open(DOM::Element const& element)
@@ -181,12 +180,12 @@ static bool element_popover_is_open(DOM::Element const& element)
     X(Seeking, media->seeking())          \
     X(Stalled, media->stalled())
 
-#define ENUMERATE_METER_STATES(X)                                                                  \
-    X(EvenLessGoodValue, meter->value_state() == HTML::HTMLMeterElement::ValueState::EvenLessGood) \
-    X(HighValue, meter->value() > meter->high())                                                   \
-    X(LowValue, meter->value() < meter->low())                                                     \
-    X(OptimalValue, meter->value_state() == HTML::HTMLMeterElement::ValueState::Optimal)           \
-    X(SuboptimalValue, meter->value_state() == HTML::HTMLMeterElement::ValueState::Suboptimal)
+#define ENUMERATE_METER_STATES(X)                                                          \
+    X(EvenLessGoodValue, meter.value_state == DOM::RustFFI::MeterValueState::EvenLessGood) \
+    X(HighValue, meter.actual > meter.high)                                                \
+    X(LowValue, meter.actual < meter.low)                                                  \
+    X(OptimalValue, meter.value_state == DOM::RustFFI::MeterValueState::Optimal)           \
+    X(SuboptimalValue, meter.value_state == DOM::RustFFI::MeterValueState::Suboptimal)
 
 bool element_can_have_validity(DOM::Element const& element)
 {
@@ -286,7 +285,7 @@ CSS::PseudoClassBitmap element_states(DOM::Element const& element, ElementStateQ
     }
 
     if (has_flag(questions, ElementStateQuestions::Meter)) {
-        auto const* meter = as_if<HTML::HTMLMeterElement>(element);
+        auto meter = DOM::RustFFI::rust_html_meter_values(&element);
         ENUMERATE_METER_STATES(__SET_STATE)
     }
 #undef __SET_STATE
@@ -312,10 +311,12 @@ bool element_matches_state(DOM::Element const& element, CSS::PseudoClass pseudo_
         ENUMERATE_MEDIA_ELEMENT_STATES(__MEDIA_ELEMENT_STATE_CASE)
 #undef __MEDIA_ELEMENT_STATE_CASE
 
-#define __METER_STATE_CASE(name, holds)                             \
-    case CSS::PseudoClass::name: {                                  \
-        auto const* meter = as_if<HTML::HTMLMeterElement>(element); \
-        return meter && (holds);                                    \
+#define __METER_STATE_CASE(name, holds)                              \
+    case CSS::PseudoClass::name: {                                   \
+        if (!is<HTML::HTMLMeterElement>(element))                    \
+            return false;                                            \
+        auto meter = DOM::RustFFI::rust_html_meter_values(&element); \
+        return holds;                                                \
     }
         ENUMERATE_METER_STATES(__METER_STATE_CASE)
 #undef __METER_STATE_CASE
@@ -400,7 +401,7 @@ ValidityState element_validity_state(DOM::Element const& target)
         return ValidityState::NotApplicable;
 
     if (form_element)
-        return form_element->has_invalid_associated_element() ? ValidityState::Invalid : ValidityState::Valid;
+        return HTML::form_has_invalid_associated_element(*form_element) ? ValidityState::Invalid : ValidityState::Valid;
 
     bool has_invalid_elements = false;
     target.for_each_in_subtree([&](auto& node) {
@@ -456,25 +457,6 @@ RequiredState element_required_state(DOM::Element const& target)
     if (is<HTML::HTMLSelectElement>(target) || is<HTML::HTMLTextAreaElement>(target))
         return target.has_attribute(HTML::AttributeNames::required) ? RequiredState::Required : RequiredState::Optional;
     return RequiredState::NotApplicable;
-}
-
-static bool child_keeps_element_from_being_empty(DOM::Node const& child)
-{
-    if (is<DOM::Element>(child))
-        return true;
-    auto const* text = as_if<DOM::Text>(child);
-    return text && !text->data().is_empty();
-}
-
-bool element_is_empty_ignoring_child(DOM::Element const& element, DOM::Node const& ignored_child)
-{
-    for (auto const* child = element.first_child(); child; child = child->next_sibling()) {
-        if (child == &ignored_child)
-            continue;
-        if (child_keeps_element_from_being_empty(*child))
-            return false;
-    }
-    return true;
 }
 
 }

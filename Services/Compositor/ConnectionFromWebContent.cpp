@@ -192,11 +192,6 @@ void ConnectionFromWebContent::notify_compositor_lost()
     async_did_lose_compositor();
 }
 
-void ConnectionFromWebContent::post_message_to_web_content(IPC::MessageBuffer& buffer)
-{
-    (void)post_message(buffer);
-}
-
 void ConnectionFromWebContent::post_message_to_render_clock(IPC::MessageBuffer& buffer)
 {
     if (m_render_clock_connection)
@@ -305,11 +300,6 @@ Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse Connect
     return { move(result.pixels), result.origin_clean };
 }
 
-void ConnectionFromWebContent::placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean)
-{
-    async_placeholder_canvas_committed(canvas_id, size, origin_clean);
-}
-
 void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, u64 request_id)
 {
     if (!context_is_owned_by_this_connection(context_id)) {
@@ -324,11 +314,11 @@ void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
+void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
 {
     if (!context_is_owned_by_this_connection(context_id))
         return;
-    m_compositor_state->request_screenshot(*this, context_id, request_id, move(target_bitmap));
+    m_compositor_state->request_screenshot(*this, context_id, request_id, move(target_bitmap), origin);
 }
 
 }

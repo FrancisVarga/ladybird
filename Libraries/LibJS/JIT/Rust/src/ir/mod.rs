@@ -38,6 +38,7 @@ use crate::code::ResumeMode;
 use crate::snapshot::CellId;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::NativeCallTarget;
+use crate::snapshot::SampleSlot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct NodeId(pub u32);
@@ -433,7 +434,7 @@ pub enum VirtualObjectKind {
     /// the `AllocateFunction` it stands for copies, with the lexical and
     /// private environments in inputs 0 and 1: cell pointers, the latter null
     /// for none.
-    Closure { sample_slot: CellId },
+    Closure { sample_slot: SampleSlot },
 }
 
 /// Defines `Op` and `Op::name()`, the name of each variant, so that names cannot drift from the variants. Everything
@@ -475,7 +476,7 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -732,6 +733,10 @@ define_ops! {
         /// The `Repr::Int32` input 0, checked to be nonnegative. Exits with
         /// `ExitKind::Overflow` for unsigned counts above i32::MAX.
         CheckNonNegativeInt32,
+        /// The `Repr::Int32` input 0, the bits of a uint32, checked to be an
+        /// int32 too. Exits with `ExitKind::NotInt32`: this is what a
+        /// `CheckFloat64Int32` of the double of the uint32 checks.
+        CheckUint32IsInt32,
         /// The length of the typed array at the `Repr::Pointer` input 0, as a
         /// `Repr::Int32`, or 0 if its data is not cached (because its buffer is
         /// detached or resizable) or its length does not fit in 32 bits: how
@@ -839,7 +844,7 @@ define_ops! {
         AllocateFunction {
             executable: u32,
             shared_function_data_index: u32,
-            sample_slot: CellId,
+            sample_slot: SampleSlot,
             legacy_caller: bool,
         },
         /// A new lexical environment of the compiled function's
@@ -1381,6 +1386,10 @@ pub enum Float64Function {
     Cos,
     Tan,
     Pow,
+    /// `Math.random`, which takes no number and draws a new one each time,
+    /// from the generator of the realm of the `Math.random` function whose
+    /// address is in input 0.
+    Random,
 }
 
 impl Float64Function {
@@ -1392,6 +1401,7 @@ impl Float64Function {
             Float64Function::Cos => "Cos",
             Float64Function::Tan => "Tan",
             Float64Function::Pow => "Pow",
+            Float64Function::Random => "Random",
         }
     }
 
@@ -1399,6 +1409,7 @@ impl Float64Function {
     pub fn argument_count(self) -> usize {
         match self {
             Float64Function::Pow => 2,
+            Float64Function::Random => 0,
             _ => 1,
         }
     }
@@ -1873,7 +1884,7 @@ impl<'z> Graph<'z> {
                     seen.push(node);
                     pending.extend(data.inputs.iter().copied());
                 }
-                op if op.info().never_empty => {}
+                op if op.never_empty() => {}
                 _ => return false,
             }
         }
@@ -2218,7 +2229,9 @@ mod tests {
         let value = graph.add(Op::Constant(value::UNDEFINED), &[], Some(Repr::Tagged), 0);
         let inner = graph.add(
             Op::VirtualObject {
-                kind: VirtualObjectKind::Object { shape: CellId(1) },
+                kind: VirtualObjectKind::Object {
+                    shape: CellId::from_address(1),
+                },
                 allocation: NodeId(0),
             },
             &[value],
@@ -2227,7 +2240,9 @@ mod tests {
         );
         let outer = graph.add(
             Op::VirtualObject {
-                kind: VirtualObjectKind::Object { shape: CellId(2) },
+                kind: VirtualObjectKind::Object {
+                    shape: CellId::from_address(2),
+                },
                 allocation: NodeId(1),
             },
             &[inner, value],

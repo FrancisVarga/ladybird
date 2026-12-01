@@ -21,6 +21,7 @@
 #include <AK/WeakPtr.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/ApplyHistoryStep.h>
@@ -125,6 +126,9 @@ public:
     void stop_hosting_in_page(CanonicalNavigable&, NonnullRefPtr<WebContentPage>);
     void release_page_if_unused(NonnullRefPtr<WebContentPage>);
     void end_history_jobs(CanonicalNavigable const&, CanonicalDocument const* populated_document = nullptr);
+    // A job that populated a document, which the hosting process then created with an origin of its own, goes on with
+    // the document the UI process created in its place.
+    void replace_populated_document_of_history_jobs(CanonicalNavigable const&, CanonicalDocument const& populated_document, NonnullRefPtr<CanonicalDocument> replacement);
 
     Optional<ViewImplementation&> view() const;
     void set_view(Badge<ViewImplementation>, ViewImplementation&);
@@ -161,6 +165,10 @@ public:
     Optional<Web::HTML::CrossProcessId> const& focused_navigable_id() const { return m_focused_navigable_id; }
     void set_focused_navigable(CanonicalNavigable&, WebContentPage& requesting_page);
     RefPtr<WebContentPage> focused_navigable_host() const;
+
+    // The loader with which a history operation populates the document of the navigable for the navigation, such as a
+    // reload's, if any.
+    RefPtr<NavigationLoader> history_population_loader(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id) const;
     Web::DevicePixelPoint focused_navigable_host_offset() const;
     Web::DevicePixelPoint local_root_offset(CanonicalNavigable const&) const;
 
@@ -171,7 +179,7 @@ public:
 
     void reload(BypassCache, Optional<Utf16String> navigation_id = {});
     void stop_loading();
-    static CanonicalTraversable& create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id);
+    static CanonicalTraversable& create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id = {});
     static bool is_origin_held_by_a_document(URL::Origin const&);
     static CanonicalTraversable* traversable_containing(Web::HTML::CrossProcessId navigable_id);
     static CanonicalNavigable* navigable_with_active_browsing_context(CanonicalBrowsingContext const&);

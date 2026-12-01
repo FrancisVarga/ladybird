@@ -20,7 +20,6 @@ class HTMLScriptElement final
     : public HTMLElement
     , public HTMLOrSVGScriptElement {
     WEB_WRAPPABLE(HTMLScriptElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLScriptElement);
 
 public:
     virtual ~HTMLScriptElement() override;
@@ -29,7 +28,6 @@ public:
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
     virtual void post_connection() override;
-    virtual bool has_post_connection_steps() const override { return true; }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-supports
     static bool supports(Utf16String const& type)
@@ -59,11 +57,10 @@ protected:
     virtual bool is_implicitly_potentially_render_blocking() const override;
 
 private:
-    HTMLScriptElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLScriptElement(DOM::RustMadePrefix);
 
     GC::Ptr<DOM::DOMTokenList> m_blocking;
 
-    virtual bool is_html_script_element() const override { return true; }
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
@@ -88,12 +85,5 @@ private:
     // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-referrerpolicy
     ReferrerPolicy::ReferrerPolicy m_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLScriptElement>() const { return is_html_script_element(); }
 
 }

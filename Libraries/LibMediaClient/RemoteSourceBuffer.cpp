@@ -53,6 +53,17 @@ Media::DemuxerScanState RemoteSourceBuffer::scan_state() const
     };
 }
 
+u64 RemoteSourceBuffer::evictable_bytes_lower_bound() const
+{
+    if (!m_playback_manager || !m_playback_manager->knows_where_latest_seek_landed())
+        return 0;
+    // A count made past the current position, such as one from before a backward seek, may be more than eviction
+    // can free from here.
+    if (m_published_state.evictable_bytes_position > m_playback_manager->current_time())
+        return 0;
+    return m_published_state.evictable_bytes;
+}
+
 void RemoteSourceBuffer::set_published_state(Media::MediaSourceExtensions::PublishedState state)
 {
     m_published_state = move(state);
@@ -116,8 +127,9 @@ void RemoteSourceBuffer::remove_coded_frames(AK::Duration start, AK::Duration en
         m_client->async_remove_source_buffer_coded_frames(m_session_id, m_id, start, end);
 }
 
-void RemoteSourceBuffer::run_coded_frame_eviction(size_t new_data_size)
+void RemoteSourceBuffer::run_coded_frame_eviction_known_to_make_room(size_t new_data_size)
 {
+    m_published_state.buffer_full = false;
     if (can_send())
         m_client->async_run_source_buffer_coded_frame_eviction(m_session_id, m_id, new_data_size);
 }
@@ -189,8 +201,6 @@ void RemoteSourceBuffer::duration_received(Badge<RemotePlaybackManager>, double 
 
 void RemoteSourceBuffer::first_initialization_segment_received(Badge<RemotePlaybackManager>, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Vector<Media::Track> text_tracks)
 {
-    m_audio_tracks = audio_tracks;
-    m_video_tracks = video_tracks;
     if (on_first_initialization_segment_received)
         on_first_initialization_segment_received(move(audio_tracks), move(video_tracks), move(text_tracks));
 }

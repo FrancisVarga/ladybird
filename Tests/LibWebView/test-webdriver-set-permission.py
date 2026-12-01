@@ -28,7 +28,7 @@ def run_test(webdriver_binary):
         def log_message(self, format, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = helpers["LocalHTTPServer"](("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     with tempfile.TemporaryDirectory() as directory:
@@ -67,7 +67,7 @@ def run_test(webdriver_binary):
                 assert query("geolocation") == state, (state, query("geolocation"))
 
             for body in (
-                {"descriptor": {"name": "camera"}, "state": "granted"},
+                {"descriptor": {"name": "midi"}, "state": "granted"},
                 {"descriptor": {"name": "geolocation"}, "state": "maybe"},
                 {"descriptor": "geolocation", "state": "granted"},
                 {"state": "granted"},

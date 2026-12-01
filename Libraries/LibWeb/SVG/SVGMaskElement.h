@@ -15,12 +15,9 @@ namespace Web::SVG {
 class SVGMaskElement final : public SVGGraphicsElement {
 
     WEB_WRAPPABLE(SVGMaskElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGMaskElement);
 
 public:
     virtual ~SVGMaskElement() override;
-
-    virtual bool is_svg_mask_element() const final { return true; }
 
     virtual Optional<ViewBox> active_view_box() const override
     {
@@ -32,8 +29,6 @@ public:
     }
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
-
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     MaskContentUnits mask_content_units() const;
     MaskUnits mask_units() const;
@@ -58,7 +53,7 @@ public:
     REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::percentage(120));
 
 private:
-    SVGMaskElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGMaskElement(DOM::RustMadePrefix);
 
     Optional<MaskContentUnits> m_mask_content_units = {};
     Optional<MaskUnits> m_mask_units = {};
@@ -67,12 +62,5 @@ private:
     Optional<NumberPercentage> m_width = {};
     Optional<NumberPercentage> m_height = {};
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGMaskElement>() const { return is_svg_mask_element(); }
 
 }

@@ -18,7 +18,7 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{UsvString, enumeration_value_to_js};
+use crate::bindings::conversions::{EnumerationValue, UsvString, enumeration_value_to_js};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, relevant_settings_object,
@@ -192,7 +192,6 @@ enum State {
 
 // https://notifications.spec.whatwg.org/#notifications
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Notification {
     event_target: CppEventTarget,
 
@@ -263,7 +262,6 @@ fn notification_permission_from(permission_state: PermissionState) -> Notificati
 }
 
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 struct PermissionRequest {
     realm: Gc<Realm>,
     global: Gc<Object>,
@@ -908,9 +906,9 @@ impl Notification {
                     let permission = enumeration_value_to_js(
                         &cx,
                         match notification_permission_from(permission_state) {
-                            NotificationPermission::Default => "default",
-                            NotificationPermission::Denied => "denied",
-                            NotificationPermission::Granted => "granted",
+                            NotificationPermission::Default => const { EnumerationValue::new("default") },
+                            NotificationPermission::Denied => const { EnumerationValue::new("denied") },
+                            NotificationPermission::Granted => const { EnumerationValue::new("granted") },
                         },
                     );
 

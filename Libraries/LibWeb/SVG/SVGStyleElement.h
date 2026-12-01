@@ -15,7 +15,6 @@ class SVGStyleElement final
     : public SVGElement
     , public DOM::StyleElementBase {
     WEB_WRAPPABLE(SVGStyleElement, SVGElement);
-    GC_DECLARE_ALLOCATOR(SVGStyleElement);
 
 public:
     virtual ~SVGStyleElement() override;
@@ -28,10 +27,9 @@ public:
     virtual bool contributes_a_script_blocking_style_sheet() const final;
 
 private:
-    SVGStyleElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGStyleElement(DOM::RustMadePrefix);
 
     // ^DOM::Node
-    virtual bool is_svg_style_element() const override { return true; }
 
     // ^DOM::StyleElementBase
     virtual Element& as_element() override { return *this; }
@@ -40,12 +38,5 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGStyleElement>() const { return is_svg_style_element(); }
 
 }

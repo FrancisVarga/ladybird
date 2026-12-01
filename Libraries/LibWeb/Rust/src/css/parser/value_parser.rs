@@ -6640,6 +6640,84 @@ pub(crate) enum FontDescriptorKind {
     UnicodeRangeList,
 }
 
+/// Parses `source` as a value of the property `property_id`.
+pub(crate) fn parse_css_value_from_source(
+    context: &ParseContext,
+    property_id: u16,
+    source: TokenizerInput<'_>,
+) -> ParseOutcome {
+    let mut source_utf16 = Vec::with_capacity(source.len());
+    source.append_to(&mut source_utf16);
+    match component_values_from_source(source) {
+        Ok(values) => {
+            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
+                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
+                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
+                    Err(()) => ParseOutcome::NotHandled,
+                }
+            } else {
+                parse_css_value_after_substitution_scan(context, property_id, &values, &[], Default::default())
+            }
+        }
+        Err(()) => ParseOutcome::NotHandled,
+    }
+}
+
+/// Parses an attribute value as a value of the property `property_id`, as C++'s parse_css_value() does with the parsing
+/// params of a document, which is in quirks mode or not.
+pub(crate) fn parse_attribute_as_css_value(
+    in_quirks_mode: bool,
+    property_id: u16,
+    source: &[u16],
+) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let value_contexts = [FfiValueParsingContext {
+        kind: FfiValueParsingContextKind::Property,
+        value: property_id,
+        secondary_value: 0,
+        name: FfiUtf16View::default(),
+    }];
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        in_quirks_mode,
+        value_contexts: ak::Span::new(&value_contexts),
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    match parse_css_value_from_source(&context, property_id, TokenizerInput::Utf16(source)) {
+        ParseOutcome::Parsed(value) => Some(value),
+        ParseOutcome::Invalid | ParseOutcome::NotHandled => None,
+    }
+}
+
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
+/// with the parsing params of a document, which is in quirks mode or not.
+pub(crate) fn parse_attribute_as_css_type(
+    in_quirks_mode: bool,
+    value_type: u8,
+    source: &[u16],
+) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        in_quirks_mode,
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    // NB: C++ accepts any value of the type that a float can hold.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        TokenizerInput::Utf16(source),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
+}
+
 /// Tries the Rust value parser and returns a strong StyleValueData reference
 /// on success. A null return is disambiguated by `out_status`.
 ///
@@ -6659,22 +6737,7 @@ pub unsafe extern "C" fn rust_parse_css_value(
         *out_status = FfiParseStatus::NotHandled;
         return std::ptr::null();
     };
-    let mut source_utf16 = Vec::with_capacity(source.len());
-    source.append_to(&mut source_utf16);
-    let outcome = match component_values_from_source(source) {
-        Ok(values) => {
-            if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
-                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
-                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
-                    Err(()) => ParseOutcome::NotHandled,
-                }
-            } else {
-                parse_css_value_after_substitution_scan(context, property_id, &values, &[], Default::default())
-            }
-        }
-        Err(()) => ParseOutcome::NotHandled,
-    };
-    let (status, value) = match outcome {
+    let (status, value) = match parse_css_value_from_source(context, property_id, source) {
         ParseOutcome::Parsed(value) => (FfiParseStatus::Parsed, StyleValueArc::into_raw(value).cast()),
         ParseOutcome::Invalid => (FfiParseStatus::Invalid, std::ptr::null()),
         ParseOutcome::NotHandled => (FfiParseStatus::NotHandled, std::ptr::null()),
@@ -6841,24 +6904,24 @@ pub unsafe extern "C" fn rust_parse_entire_css_primitive_from_source(
     let Some(source) = source.units() else {
         return std::ptr::null();
     };
-    let Ok(values) = component_values_from_source(source) else {
-        return std::ptr::null();
-    };
-    let Some((parsed, consumed)) = parse_css_primitive_values(context, value_type, &values, range_min, range_max)
-    else {
-        return std::ptr::null();
-    };
-    if values[consumed..].iter().all(ComponentValue::is_whitespace) {
-        crate::css::style_value_arc::StyleValueArc::into_raw(crate::css::style_value_arc::StyleValueArc::new(parsed))
-            .cast()
-    } else {
-        std::ptr::null()
-    }
+    parse_entire_css_primitive_from_source(context, value_type, source, range_min, range_max)
+        .map_or(std::ptr::null(), |parsed| StyleValueArc::into_raw(parsed).cast())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_is_valid_animation_name_custom_ident(source: FfiUtf16View) -> bool {
-    source.units().is_some_and(is_valid_animation_name)
+/// Parses all of `source`, but for whitespace around it, as one value of the primitive CSS value type `value_type`.
+pub(crate) fn parse_entire_css_primitive_from_source(
+    context: &ParseContext,
+    value_type: u8,
+    source: TokenizerInput<'_>,
+    range_min: f64,
+    range_max: f64,
+) -> Option<StyleValueArc> {
+    let values = component_values_from_source(source).ok()?;
+    let (parsed, consumed) = parse_css_primitive_values(context, value_type, &values, range_min, range_max)?;
+    values[consumed..]
+        .iter()
+        .all(ComponentValue::is_whitespace)
+        .then(|| StyleValueArc::new(parsed))
 }
 
 pub(crate) fn is_valid_animation_name(source: TokenizerInput<'_>) -> bool {

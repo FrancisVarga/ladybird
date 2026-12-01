@@ -47,8 +47,13 @@
         "swresample",
         "dav1d",
         "opus",
+        "vpx",
         "zlib",
         "ladybird-components",
+        {
+          "name": "vaapi",
+          "platform": "linux"
+        },
         {
           "name": "vulkan",
           "platform": "linux"
@@ -100,6 +105,7 @@
         "simd"
       ]
     },
+    "libyuv",
     "llvm-libc",
     {
       "name": "mman",
@@ -256,7 +262,6 @@
       "name": "vulkan-memory-allocator",
       "platform": "linux | bsd | android"
     },
-    "woff2",
     "wuffs",
     "zlib",
     "zmij"
@@ -408,6 +413,10 @@
       "version": "1.6.0#3"
     },
     {
+      "name": "libyuv",
+      "version": "1916#0"
+    },
+    {
       "name": "llvm-libc",
       "version": "e54169423e7ee5d8b41c2f1b6f7a59000c901ee0#0"
     },
@@ -470,7 +479,7 @@
     },
     {
       "name": "skia",
-      "version": "148#0"
+      "version": "148#2"
     },
     {
       "name": "sparkle",
@@ -500,10 +509,6 @@
     {
       "name": "vulkan-memory-allocator",
       "version": "3.5.0#0"
-    },
-    {
-      "name": "woff2",
-      "version": "1.0.2#5"
     },
     {
       "name": "wuffs",

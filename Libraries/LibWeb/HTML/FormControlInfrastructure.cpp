@@ -4,367 +4,196 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Random.h>
-#include <AK/StringBuilder.h>
-#include <AK/Utf16StringBuilder.h>
-#include <AK/Utf8View.h>
 #include <LibJS/HostClassBuilder.h>
-#include <LibTextCodec/Encoder.h>
+#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/HTML/FormControlInfrastructure.h>
 #include <LibWeb/HTML/FormDataEvent.h>
-#include <LibWeb/HTML/HTMLButtonElement.h>
-#include <LibWeb/HTML/HTMLDataListElement.h>
+#include <LibWeb/HTML/HTMLFormControlsCollection.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLOptionElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
+#include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/RadioNodeList.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/XHR/FormData.h>
 
 namespace Web::HTML {
 
 extern "C" {
 
-// Defined in Bindings/Rust/src/xhr/exports.rs.
-XHR::FormDataEntryABI web_html_create_an_entry(JSVM*, FlatPtr name, FileAPI::Blob* blob, FlatPtr string);
-}
+// Called by Bindings/Rust/src/html/html_form_element.rs.
+void web_html_form_element_submittable_elements(JSObject* form, void* elements, void (*on_element)(void*, DOM::Element*));
 
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#create-an-entry
-XHR::FormDataEntry create_entry(Utf16View name, Variant<GC::Ref<FileAPI::Blob>, Utf16String> const& value)
-{
-    auto* blob = value.visit([](GC::Ref<FileAPI::Blob> blob) { return blob.ptr(); }, [](Utf16String const&) -> FileAPI::Blob* { return nullptr; });
-    auto string = value.visit([](GC::Ref<FileAPI::Blob>) { return Utf16String {}; }, [](Utf16String const& string) { return string; });
-    return XHR::form_data_entry_from_abi(web_html_create_an_entry(JS::HostABI::vm_to_abi(JS::VM::the()), Utf16String::from_utf16(name).into_raw(), blob, move(string).into_raw()));
-}
-
-// https://html.spec.whatwg.org/multipage/custom-elements.html#face-entry-construction
-static void construct_face_entry(GC::Ref<HTMLElement const> form_associated_custom_element, GC::RootVector<XHR::FormDataEntry>& entry_list)
-{
-    // 1. If element's submission value is a list of entries, then append each item of element's submission value to
-    //    entry list, and return.
-    // NOTE: In this case, user agent does not refer to the name content attribute value. An implementation of
-    //       form-associated custom element is responsible to decide names of entries. They can be the name
-    //       content attribute value, they can be strings based on the name content attribute value, or they
-    //       can be unrelated to the name content attribute.
-    auto const& submission_value = form_associated_custom_element->face_submission_value();
-    if (auto const* form_data_entries = submission_value.get_pointer<GC::RootVector<XHR::FormDataEntry>>()) {
-        entry_list.extend(*form_data_entries);
-        return;
-    }
-
-    // 2. If the element does not have a name attribute specified, or its name attribute's value is the empty string, then return.
-    if (!form_associated_custom_element->name().has_value() || form_associated_custom_element->name()->is_empty())
-        return;
-
-    // 3. If the element's submission value is not null, create an entry with the name attribute value and the submission value, and append it to entry list.
-    if (submission_value.has<Empty>())
-        return;
-
-    auto name = form_associated_custom_element->name().value();
-    auto entry_submission_value = submission_value.visit(
-        [](GC::Ref<FileAPI::File> file) -> Variant<GC::Ref<FileAPI::Blob>, Utf16String> {
-            return GC::Ref<FileAPI::Blob> { file };
-        },
-        [](Utf16String const& string) -> Variant<GC::Ref<FileAPI::Blob>, Utf16String> {
-            return string;
-        },
-        [](auto&) -> Variant<GC::Ref<FileAPI::Blob>, Utf16String> {
-            // The other types were handled above.
-            VERIFY_NOT_REACHED();
-        });
-
-    auto entry = create_entry(name.view(), entry_submission_value);
-    entry_list.append(entry);
+// Defined in Bindings/Rust/src/html/form_submission.rs.
+void web_html_entry_list_append_entry(void* list, XHR::FormDataEntryABI entry);
+void web_html_entry_list_take(void* list, void* context, void (*on_entry)(void*, XHR::FormDataEntryABI));
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set
-Optional<GC::RootVector<XHR::FormDataEntry>> construct_entry_list(HTMLFormElement& form, GC::Ptr<HTMLElement> submitter, Optional<Utf16String> encoding)
+void fire_formdata_event(HTMLFormElement& form, XHR::FormData& form_data)
 {
-    // 1. If form's constructing entry list is true, then return null.
-    if (form.constructing_entry_list())
-        return OptionalNone {};
-
-    // 2. Set form's constructing entry list to true.
-    form.set_constructing_entry_list(true);
-
-    // 3. Let controls be a list of all the submittable elements whose form owner is form, in tree order.
-    auto controls = form.get_submittable_elements();
-
-    // 4. Let entry list be a new empty entry list.
-    GC::RootVector<XHR::FormDataEntry> entry_list;
-
-    // 5. For each element field in controls, in tree order:
-    for (auto const& control : controls) {
-        auto const& control_as_form_associated_element = as<FormAssociatedElement>(*control);
-
-        // 1. If any of the following is true, then continue:
-        // - The field element has a datalist element ancestor.
-        if (control->first_ancestor_of_type<HTML::HTMLDataListElement>())
-            continue;
-        // - The field element is disabled.
-        if (control->is_actually_disabled())
-            continue;
-        // - The field element is a button but it is not submitter.
-        if (control_as_form_associated_element.is_button() && control.ptr() != submitter.ptr())
-            continue;
-        // - The field element is an input element whose type attribute is in the Checkbox state and whose checkedness is false.
-        // - The field element is an input element whose type attribute is in the Radio Button state and whose checkedness is false.
-        if (auto* input_element = as_if<HTMLInputElement>(*control)) {
-            if ((input_element->type_state() == HTMLInputElement::TypeAttributeState::Checkbox || input_element->type_state() == HTMLInputElement::TypeAttributeState::RadioButton) && !input_element->checked())
-                continue;
-        }
-
-        // 2. If the field element is an input element whose type attribute is in the Image Button state, then:
-        if (auto* input_element = as_if<HTML::HTMLInputElement>(*control); input_element && input_element->type_state() == HTMLInputElement::TypeAttributeState::ImageButton) {
-            // 1. If the field element is not submitter, then continue.
-            if (input_element != submitter.ptr())
-                continue;
-
-            // 2. If the field element has a name attribute specified and its value is not the empty string, let name be
-            //    that value followed by U+002E (.). Otherwise, let name be the empty string.
-            Utf16String name;
-            if (auto value = input_element->get_attribute(AttributeNames::name); value.has_value() && !value->is_empty())
-                name = Utf16String::formatted("{}.", *value);
-
-            // 3. Let namex be the concatenation of name and U+0078 (x).
-            auto name_x = Utf16String::formatted("{}x", name);
-
-            // 4. Let namey be the concatenation of name and U+0079 (y).
-            auto name_y = Utf16String::formatted("{}y", name);
-
-            // 5. Let (x, y) be the selected coordinate.
-            auto [x, y] = input_element->selected_coordinate();
-
-            // 6. Create an entry with namex and x, and append it to entry list.
-            entry_list.append(create_entry(name_x.utf16_view(), Utf16String::number(x)));
-
-            // 7. Create an entry with namey and y, and append it to entry list.
-            entry_list.append(create_entry(name_y.utf16_view(), Utf16String::number(y)));
-
-            // 8. Continue.
-            continue;
-        }
-
-        // 3. If the field is a form-associated custom element, then perform the entry construction algorithm given field and entry list, then continue.
-        if (control_as_form_associated_element.form_associated_element_to_html_element().is_form_associated_custom_element()) {
-            construct_face_entry(control_as_form_associated_element.form_associated_element_to_html_element(), entry_list);
-            continue;
-        }
-
-        // 4. If either the field element does not have a name attribute specified, or its name attribute's value is the empty string, then continue.
-        if (!control->name().has_value() || control->name()->is_empty())
-            continue;
-
-        // 5. Let name be the value of the field element's name attribute.
-        auto name = control->name().value();
-
-        // 6. If the field element is a select element, then for each option element in the select element's list of options whose selectedness is true and that is not disabled, create an entry with name and the value of the option element, and append it to entry list.
-        if (auto* select_element = as_if<HTMLSelectElement>(*control)) {
-            for (auto const& option_element : select_element->list_of_options()) {
-                if (option_element->selected() && !option_element->disabled()) {
-                    entry_list.append(create_entry(name.view(), option_element->value()));
-                }
-            }
-        }
-        // 7. Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
-        else if (auto* checkbox_or_radio_element = as_if<HTMLInputElement>(*control); checkbox_or_radio_element && (checkbox_or_radio_element->type_state() == HTMLInputElement::TypeAttributeState::Checkbox || checkbox_or_radio_element->type_state() == HTMLInputElement::TypeAttributeState::RadioButton) && checkbox_or_radio_element->checked()) {
-            //  1. If the field element has a value attribute specified, then let value be the value of that attribute; otherwise, let value be the string "on".
-            auto value = checkbox_or_radio_element->value();
-            if (value.is_empty())
-                value = "on"_utf16;
-
-            // 2. Create an entry with name and value, and append it to entry list.
-            auto checkbox_or_radio_element_name = checkbox_or_radio_element->name();
-            entry_list.append(create_entry(checkbox_or_radio_element_name->view(), value));
-        }
-        // 8. Otherwise, if the field element is an input element whose type attribute is in the File Upload state, then:
-        else if (auto* file_element = as_if<HTMLInputElement>(*control); file_element && file_element->type_state() == HTMLInputElement::TypeAttributeState::FileUpload) {
-            // 1. If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
-            if (file_element->files()->length() == 0) {
-                auto file = FileAPI::File::create({}, {}, "application/octet-stream"_utf16);
-                entry_list.append(create_entry(name.view(), Variant<GC::Ref<FileAPI::Blob>, Utf16String> { GC::Ref<FileAPI::Blob> { file } }));
-            }
-            // 2. Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
-            else {
-                for (size_t i = 0; i < file_element->files()->length(); i++) {
-                    auto file = GC::Ref { *file_element->files()->item(i) };
-                    entry_list.append(create_entry(name.view(), Variant<GC::Ref<FileAPI::Blob>, Utf16String> { GC::Ref<FileAPI::Blob> { file } }));
-                }
-            }
-        }
-        // 9. Otherwise, if the field element is an input element whose type attribute is in the Hidden state and name is an ASCII case-insensitive match for "_charset_":
-        else if (auto* hidden_input = as_if<HTMLInputElement>(*control); hidden_input && hidden_input->type_state() == HTMLInputElement::TypeAttributeState::Hidden && name.equals_ignoring_ascii_case(u"_charset_"sv)) {
-            // 1. Let charset be the name of encoding if encoding is given, and "UTF-8" otherwise.
-            auto charset = encoding.value_or("UTF-8"_utf16);
-
-            // 2. Create an entry with name and charset, and append it to entry list.
-            entry_list.append(create_entry(name.view(), charset));
-        }
-        // 10. Otherwise, create an entry with name and the value of the field element, and append it to entry list.
-        else {
-            entry_list.append(create_entry(name.view(), control_as_form_associated_element.form_value()));
-        }
-
-        // 11. If the element has a dirname attribute, that attribute's value is not the empty string, and the element is an auto-directionality form-associated element:
-        if (auto attribute = control->get_attribute(HTML::AttributeNames::dirname); attribute.has_value() && !attribute.value().is_empty() && control->is_auto_directionality_form_associated_element()) {
-            // 1. Let dirname be the value of the element's dirname attribute.
-            auto dirname = attribute.value();
-
-            // 2. Let dir be the string "ltr" if the directionality of the element is 'ltr', and "rtl" otherwise (i.e., when the directionality of the element is 'rtl').
-            Utf16String dir = control->directionality() == DOM::Element::Directionality::Ltr ? "ltr"_utf16 : "rtl"_utf16;
-
-            // 3. Create an entry with dirname and dir, and append it to entry list.
-            entry_list.append(create_entry(dirname.utf16_view(), dir));
-        }
-    }
-    // 6. Let form data be a new FormData object associated with entry list.
-    auto form_data = XHR::FormData::create(move(entry_list));
-
-    // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data and the bubbles attribute initialized to true.
-    auto form_data_event = create_form_data_event(relevant_realm(form), HTML::EventNames::formdata, { .bubbles = true }, *form_data);
+    // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data
+    //    and the bubbles attribute initialized to true.
+    auto form_data_event = create_form_data_event(relevant_realm(form), HTML::EventNames::formdata, { .bubbles = true }, form_data);
     form.dispatch_event(form_data_event);
-
-    // 8. Set form's constructing entry list to false.
-    form.set_constructing_entry_list(false);
-
-    // 9. Return a clone of entry list.
-    return form_data->entry_list();
 }
 
-ErrorOr<Utf16String> normalize_line_breaks(Utf16View value)
+// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
+// NB: The entries of a submission value that is a list of entries are appended to entry_list here.
+DOM::RustFFI::FaceSubmissionValue face_submission_value(HTMLElement const& element, void* entry_list)
 {
-    // Replace every occurrence of U+000D (CR) not followed by U+000A (LF), and every occurrence of U+000A (LF) not
-    // preceded by U+000D (CR) by a string consisting of a U+000D (CR) and U+000A (LF).
-    Utf16StringBuilder builder { value.length_in_code_units() };
-    size_t chunk_start = 0;
-    for (size_t i = 0; i < value.length_in_code_units();) {
-        auto code_unit = value.code_unit_at(i);
-        if (code_unit != '\r' && code_unit != '\n') {
-            ++i;
-            continue;
-        }
+    using Kind = DOM::RustFFI::FaceSubmissionValueKind;
+    DOM::RustFFI::FaceSubmissionValue result { .kind = Kind::Null, .file = nullptr, .string = 0 };
+    element.face_submission_value().visit(
+        [&](GC::Ref<FileAPI::File> file) {
+            result.kind = Kind::File;
+            result.file = file.ptr();
+        },
+        [&](Utf16String const& string) {
+            result.kind = Kind::String;
+            result.string = Utf16String { string }.into_raw();
+        },
+        [&](GC::RootVector<XHR::FormDataEntry> const& entries) {
+            result.kind = Kind::Entries;
+            for (auto const& entry : entries)
+                web_html_entry_list_append_entry(entry_list, XHR::form_data_entry_to_abi(entry));
+        },
+        [](Empty) { });
+    return result;
+}
 
-        builder.append(value.substring_view(chunk_start, i - chunk_start));
-        if ((code_unit == '\r' && (i + 1 == value.length_in_code_units() || value.code_unit_at(i + 1) != '\n')) || code_unit == '\n') {
-            builder.append("\r\n"_utf16);
-            ++i;
-        } else {
-            builder.append(value.substring_view(i, 2));
-            i += 2;
-        }
-        chunk_start = i;
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
+DOM::RustFFI::ChosenNavigable choose_a_navigable_for_form(HTMLFormElement& form, DOM::Document& form_document, size_t form_target, void const* rust_url)
+{
+    URL::URL parsed_action;
+    URL::URL::set_from_rust_callback(&parsed_action, static_cast<URL::FFI::RustUrl const*>(rust_url));
+    Optional<Utf16String> form_target_string;
+    if (form_target)
+        form_target_string = Utf16String::from_raw(form_target);
+
+    // 20. Let target be the result of getting an element's target given submitter's form owner and formTarget.
+    auto target = form.get_an_elements_target(move(form_target_string));
+
+    // 21. Let noopener be the result of getting an element's noopener with form, parsed action, and target.
+    auto no_opener = form.get_an_elements_noopener(parsed_action, target);
+
+    // 22. Let targetNavigable be the first return value of applying the rules for choosing a navigable given target,
+    //     form's node navigable, and noopener.
+    auto target_navigable = form_document.navigable()->choose_a_navigable(target, no_opener).navigable;
+    if (!target_navigable)
+        return { .navigable = nullptr, .active_document_is_form_document = false };
+    return { .navigable = target_navigable.ptr(), .active_document_is_form_document = target_navigable->active_document_is(form_document) };
+}
+
+// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#plan-to-navigate
+// NB: libweb_rust takes the other steps, see Rust/src/html/form_submission.rs.
+u64 plan_form_navigation(HTMLFormElement& form, DOM::RustFFI::FormNavigation const& navigation, HTMLElement& submitter_element)
+{
+    URL::URL url;
+    URL::URL::set_from_rust_callback(&url, static_cast<URL::FFI::RustUrl const*>(navigation.url));
+    GC::Ref target_navigable = *static_cast<Navigable*>(navigation.target_navigable);
+    GC::Ref submitter = submitter_element;
+    auto history_handling = navigation.replace ? NavigationHistoryBehavior::Replace : NavigationHistoryBehavior::Auto;
+    auto referrer_policy = navigation.no_referrer ? ReferrerPolicy::ReferrerPolicy::NoReferrer : ReferrerPolicy::ReferrerPolicy::EmptyString;
+    auto user_involvement = static_cast<UserNavigationInvolvement>(navigation.user_involvement);
+
+    DocumentResource post_resource = Empty {};
+    if (auto const* resource = navigation.post_resource) {
+        Vector<POSTResource::Directive> directives;
+        if (resource->boundary)
+            directives.empend("boundary"_utf16, Utf16String::from_raw(resource->boundary));
+        post_resource = POSTResource {
+            .request_body = MUST(ByteBuffer::copy(ReadonlyBytes { resource->request_body, resource->request_body_length })),
+            .request_content_type = static_cast<POSTResource::RequestContentType>(resource->request_content_type),
+            .request_content_type_directives = move(directives),
+        };
     }
-    builder.append(value.substring_view(chunk_start));
-    return builder.to_string();
-}
 
-// https://encoding.spec.whatwg.org/#encode
-ErrorOr<ByteBuffer> encode(Utf16View input, StringView encoding)
-{
-    // 1. Let encoder be the result of getting an encoder from encoding.
-    auto encoder = TextCodec::encoder_for(encoding);
-    VERIFY(encoder.has_value());
+    GC::RootVector<XHR::FormDataEntry> entry_list;
+    web_html_entry_list_take(navigation.entry_list, &entry_list, [](void* context, XHR::FormDataEntryABI entry) {
+        static_cast<GC::RootVector<XHR::FormDataEntry>*>(context)->append(XHR::form_data_entry_from_abi(entry));
+    });
 
-    // 2. Process a queue with encoder, ioQueue, output, and "html".
-    auto input_utf8 = TRY(input.to_utf8());
-    StringBuilder output;
-    TRY(encoder->process(Utf8View { input_utf8 }, [&](ReadonlyBytes bytes) { return output.try_append(bytes); }, [&](u32 code_point) { return output.try_appendff("&#{};", code_point); }));
-
-    // 3. Return output.
-    return output.to_byte_buffer();
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart/form-data-encoding-algorithm
-ErrorOr<SerializedFormData> serialize_to_multipart_form_data(GC::RootVector<XHR::FormDataEntry> const& entry_list, StringView encoding)
-{
-    // For field names and filenames for file fields, the result of the encoding in the previous bullet point must be
-    // escaped by replacing any 0x0A (LF) bytes with the byte sequence `%0A`, 0x0D (CR) with `%0D` and 0x22 (") with `%22`.
-    // The user agent must not perform any other escapes.
-    auto escape_line_feed_carriage_return_double_quote = [](ReadonlyBytes value) -> ErrorOr<ByteBuffer> {
-        StringBuilder builder { value.size() };
-        size_t chunk_start = 0;
-        for (size_t i = 0; i < value.size(); ++i) {
-            auto byte = value[i];
-            if (byte != '\r' && byte != '\n' && byte != '"')
-                continue;
-
-            TRY(builder.try_append(value.slice(chunk_start, i - chunk_start)));
-            switch (byte) {
-            case '\r':
-                TRY(builder.try_append("%0D"sv));
-                break;
-            case '\n':
-                TRY(builder.try_append("%0A"sv));
-                break;
-            case '"':
-                TRY(builder.try_append("%22"sv));
-                break;
-            default:
-                VERIFY_NOT_REACHED();
-            }
-            chunk_start = i + 1;
-        }
-        TRY(builder.try_append(value.slice(chunk_start)));
-        return builder.to_byte_buffer();
-    };
-
-    // The boundary used by the user agent in generating the return value of this algorithm is the multipart/form-data boundary string.
-    auto boundary = Utf16String::formatted("---------------------------{}", get_random<u64>());
-    auto boundary_utf8 = boundary.to_utf8();
-    StringBuilder builder;
-    // 1. For each entry of entry list:
-    for (auto const& entry : entry_list) {
-        TRY(builder.try_append(TRY(String::formatted("--{}\r\n", boundary_utf8))));
-
-        // Replace every occurrence of U+000D (CR) not followed by U+000A (LF), and every occurrence of U+000A (LF) not preceded by U+000D (CR) by a string consisting of a U+000D (CR) and U+000A (LF).
-        auto normalized_name = TRY(normalize_line_breaks(entry.name.utf16_view()));
-        // Field names, field values for non-file fields, and filenames for file fields, in the generated multipart/form-data
-        // resource must be set to the result of encoding the corresponding entry's name or value with encoding, converted to a byte sequence.
-        auto encoded_name = TRY(encode(normalized_name.utf16_view(), encoding));
-        auto escaped_name = TRY(escape_line_feed_carriage_return_double_quote(encoded_name));
-        TRY(builder.try_append("Content-Disposition: form-data; name=\""sv));
-        TRY(builder.try_append(escaped_name));
-        TRY(builder.try_append('"'));
-
-        TRY(entry.value.visit(
-            [&](GC::Ref<FileAPI::File> file) -> ErrorOr<void> {
-                auto file_name = file->name();
-                auto encoded_filename = TRY(encode(file_name.utf16_view(), encoding));
-                auto escaped_filename = TRY(escape_line_feed_carriage_return_double_quote(encoded_filename));
-                TRY(builder.try_append("; filename=\""sv));
-                TRY(builder.try_append(escaped_filename));
-                TRY(builder.try_append("\"\r\n"sv));
-                // The parts of the generated multipart/form-data resource that correspond to file fields must have a `Content-Type` header specified.
-                // RFC7578: If the contents of a file are to be sent, the file data SHOULD be labeled with an appropriate media type, if known, or
-                //          "application/octet-stream".
-                if (!file->type().is_empty()) {
-                    auto type = file->type().to_utf8();
-                    TRY(builder.try_append(TRY(String::formatted("Content-Type: {}\r\n\r\n", type))));
-                } else {
-                    TRY(builder.try_append("Content-Type: application/octet-stream\r\n\r\n"sv));
-                }
-                TRY(builder.try_append(file->raw_bytes()));
-                TRY(builder.try_append("\r\n"sv));
-                return {};
-            },
-            [&](Utf16String const& string) -> ErrorOr<void> {
-                // Replace every occurrence of U+000D (CR) not followed by U+000A (LF), and every occurrence of U+000A (LF) not preceded by U+000D (CR) by a string consisting of a U+000D (CR) and U+000A (LF).
-                auto normalized_value = TRY(normalize_line_breaks(string.utf16_view()));
-                TRY(builder.try_append("\r\n\r\n"sv));
-                TRY(builder.try_append(TRY(encode(normalized_value.utf16_view(), encoding))));
-                TRY(builder.try_append("\r\n"sv));
-                return {};
-            }));
+    // AD-HOC: Cancel the target navigable's queued javascript: URL navigations so that this navigation takes precedence
+    //         over them, as Chrome and Firefox do. See https://github.com/whatwg/html/issues/12120 and
+    //         https://github.com/whatwg/html/issues/12607.
+    if (url.scheme() != "javascript"sv) {
+        if (auto* local_target_navigable = as_if<LocalNavigable>(*target_navigable))
+            local_target_navigable->cancel_queued_javascript_url_navigations();
     }
-    TRY(builder.try_append(TRY(String::formatted("--{}--\r\n", boundary_utf8))));
 
-    // 2. Return the byte sequence resulting from encoding the entry list using the rules described by RFC 7578, Returning Values from Forms: multipart/form-data, given the following conditions: [RFC7578]
-    auto serialized_data = TRY(builder.to_byte_buffer());
-    return SerializedFormData {
-        .boundary = move(boundary),
-        .serialized_data = move(serialized_data)
-    };
+    // 4. Queue an element task on the DOM manipulation task source given the form element and the following steps:
+    auto task_id = form.queue_an_element_task(Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(form, url, move(post_resource), move(static_cast<Vector<XHR::FormDataEntry>&>(entry_list)), target_navigable, history_handling, referrer_policy, user_involvement, submitter), [](auto& self, auto& url, auto& post_resource, auto& entry_list, auto& target_navigable, auto& history_handling, auto& referrer_policy, auto& user_involvement, auto& submitter) {
+        // 1. Set the form's planned navigation to null.
+        DOM::RustFFI::rust_html_form_set_planned_navigation(&self, 0);
+
+        // 2. Navigate targetNavigable to url using the form element's node document, with historyHandling set to historyHandling,
+        //    userInvolvement set to userInvolvement, sourceElement set to submitter, referrerPolicy set to referrerPolicy,
+        //    documentResource set to postResource, and formDataEntryList set to entry list.
+        MUST(target_navigable->navigate({ .url = url, .source_document = self.document(), .document_resource = post_resource, .response = nullptr, .exceptions_enabled = false, .history_handling = history_handling, .form_data_entry_list = GC::RootVector<XHR::FormDataEntry> { move(entry_list) }, .referrer_policy = referrer_policy, .user_involvement = user_involvement, .source_element = submitter }));
+    }));
+    return task_id.value();
+}
+
+// https://html.spec.whatwg.org/multipage/forms.html#category-submit
+GC::RootVector<GC::Ref<DOM::Element>> form_submittable_elements(HTMLFormElement const& form)
+{
+    GC::RootVector<GC::Ref<DOM::Element>> submittable_elements;
+    for (auto const& node : form_associated_elements_in_tree_order(form)) {
+        auto& element = as<HTMLElement>(*node);
+        if (element.is_submittable())
+            submittable_elements.append(element);
+    }
+    return submittable_elements;
+}
+
+bool form_has_invalid_associated_element(HTMLFormElement const& form)
+{
+    for (auto const& node : form_associated_elements_in_tree_order(form)) {
+        auto const& element = as<HTMLElement>(*node);
+        if (element.is_candidate_for_constraint_validation() && !element.satisfies_its_constraints())
+            return true;
+    }
+    return false;
+}
+
+// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
+// NB: libweb_rust finds the candidates and keeps the past names map, see Rust/src/html/form.rs, and this builds the live
+//     RadioNodeList of step 4 where there is more than one.
+Variant<Empty, GC::Ref<DOM::Node>, GC::Ref<RadioNodeList>> form_named_item_or_radio_node_list(HTMLFormElement const& form, Utf16FlyString const& name)
+{
+    u8 many = 0;
+    if (auto const* node = DOM::RustFFI::rust_html_form_named_item(&form, name.raw_identity(), &many))
+        return GC::Ref { const_cast<DOM::Node&>(*node) };
+    if (!many)
+        return Empty {};
+    bool images = many == 2;
+    auto& root = as<DOM::ParentNode>(const_cast<HTMLFormElement&>(form).root());
+    auto filter = GC::create_function(GC::Heap::the(), GC::captures(form, name, images), [](HTMLFormElement const& form, Utf16FlyString const& name, bool images, DOM::Node const& node) {
+        return DOM::RustFFI::rust_html_form_is_named_item_candidate(&form, &node, name.raw_identity(), images);
+    });
+    if (images)
+        return RadioNodeList::create(root, DOM::LiveNodeList::Scope::Descendants, filter);
+    return RadioNodeList::create(root, DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::FormControls);
+}
+
+GC::Ref<HTMLFormControlsCollection> create_form_controls_collection(HTMLFormElement& form)
+{
+    // The elements IDL attribute must return an HTMLFormControlsCollection rooted at the form element's root, whose
+    // filter matches listed elements whose form owner is the form element, with the exception of input elements whose
+    // type attribute is in the Image Button state, which must, for historical reasons, be excluded from this particular
+    // collection.
+    auto& root = as<DOM::ParentNode>(form.root());
+    return HTMLFormControlsCollection::create(root, DOM::HTMLCollection::Scope::Descendants, form, GC::create_function(GC::Heap::the(), GC::captures(form), [](HTMLFormElement const& form, DOM::Element const& element) {
+        return DOM::RustFFI::rust_html_form_is_form_control(&form, &element);
+    }));
+}
+
+void web_html_form_element_submittable_elements(JSObject* form, void* elements, void (*on_element)(void*, DOM::Element*))
+{
+    auto& form_element = as<HTMLFormElement>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(form)));
+    for (auto& element : form_submittable_elements(form_element))
+        on_element(elements, element.ptr());
 }
 
 }

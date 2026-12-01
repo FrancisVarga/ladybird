@@ -24,6 +24,7 @@ ladybird_allocator = { path = "../../../RustAllocator", optional = true }
 libcompositing_rust = { path = "../../../LibCompositing/Rust" }
 libcompress_rust = { path = "../../../LibCompress/Rust" }
 libcrypto_rust = { path = "../../../LibCrypto/Rust" }
+libgc_api = { path = "../../../LibGC/RustAPI" }
 libgfx_rust = { path = "../../../LibGfx/Rust", default-features = false }
 libhttp_rust = { path = "../../../LibHTTP/Rust" }
 libipc_rust = { path = "../../../LibIPC/Rust" }
@@ -42,6 +43,7 @@ smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 
 [dev-dependencies]
+libgfx_rust = { path = "../../../LibGfx/Rust", default-features = false, features = ["link-harfbuzz"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 
 [lints]

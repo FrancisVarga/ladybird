@@ -8,7 +8,6 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Bindings/DOMPointReadOnly.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -24,8 +23,8 @@
 
 namespace Web::SVG {
 
-SVGGeometryElement::SVGGeometryElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGGeometryElement::SVGGeometryElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -33,11 +32,6 @@ void SVGGeometryElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_path_length);
-}
-
-CSS::ElementBoxKind SVGGeometryElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgGeometry;
 }
 
 // The style of an element outside the document, where no rule reaches it: the style engine cascades its own
@@ -50,8 +44,8 @@ static CSS::InstalledStyle declared_only_style(Layout::BegunRead const& read, CS
     for (auto const& hint : hints) {
         declarations.unchecked_append({
             .property_id = to_underlying(hint.property_id),
-            .important = hint.important == CSS::Important::Yes,
-            .value = hint.value->rust_style_value_data(),
+            .important = false,
+            .value = hint.value.data(),
             .name = {},
         });
     }

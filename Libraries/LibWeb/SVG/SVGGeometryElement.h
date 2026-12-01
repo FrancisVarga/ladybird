@@ -17,10 +17,6 @@ class SVGGeometryElement : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGGeometryElement, SVGGraphicsElement);
 
 public:
-    virtual bool is_svg_geometry_element() const final { return true; }
-
-    virtual CSS::ElementBoxKind box_kind() const override;
-
     // https://svgwg.org/svg2-draft/paths.html#TermEquivalentPath
     Vector<PathVertex> equivalent_path_vertices();
 
@@ -35,7 +31,7 @@ public:
     Optional<float> author_path_length() const;
 
 protected:
-    SVGGeometryElement(DOM::Document& document, DOM::QualifiedName qualified_name);
+    explicit SVGGeometryElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
@@ -44,12 +40,5 @@ private:
 
     GC::Ptr<SVGAnimatedNumber> m_path_length;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGGeometryElement>() const { return is_svg_geometry_element(); }
 
 }

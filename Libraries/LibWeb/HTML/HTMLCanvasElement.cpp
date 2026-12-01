@@ -15,14 +15,9 @@
 #include <LibWeb/Bindings/WebGLRenderingContextBase.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/HTML/Canvas/SerializeBitmap.h>
@@ -37,6 +32,8 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Layout/Box.h>
+#include <LibWeb/MediaCapture/CanvasCaptureMediaStreamTrack.h>
+#include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -49,16 +46,14 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLCanvasElement);
-
 static HashMap<Compositing::CanvasId, UniqueNodeID>& placeholder_canvas_elements()
 {
     static NeverDestroyed<HashMap<Compositing::CanvasId, UniqueNodeID>> elements;
     return *elements;
 }
 
-HTMLCanvasElement::HTMLCanvasElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLCanvasElement::HTMLCanvasElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -88,41 +83,6 @@ void HTMLCanvasElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_context);
-}
-
-bool HTMLCanvasElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    return first_is_one_of(name,
-        HTML::AttributeNames::width,
-        HTML::AttributeNames::height);
-}
-
-void HTMLCanvasElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-    // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-    // The width and height attributes map to the aspect-ratio property on canvas elements.
-
-    // FIXME: Multiple elements have aspect-ratio presentational hints, make this into a helper function
-
-    // https://html.spec.whatwg.org/multipage/rendering.html#map-to-the-aspect-ratio-property
-    // if element has both attributes w and h, and parsing those attributes' values using the rules for parsing non-negative integers doesn't generate an error for either
-    auto w = parse_non_negative_integer(attribute(HTML::AttributeNames::width).value_or({}));
-    auto h = parse_non_negative_integer(attribute(HTML::AttributeNames::height).value_or({}));
-
-    // then the user agent is expected to use the parsed integers as a presentational hint for the 'aspect-ratio' property of the form auto w / h.
-    if (w.has_value() && h.has_value()) {
-        auto aspect_ratio = CSS::StyleValueList::create(
-            CSS::StyleValueVector {
-                CSS::KeywordStyleValue::create(CSS::Keyword::Auto),
-                CSS::RatioStyleValue::create(CSS::NumberStyleValue::create(w.value()), CSS::NumberStyleValue::create(h.value())),
-            },
-            CSS::StyleValueList::Separator::Space);
-        properties.append({ .property_id = CSS::PropertyID::AspectRatio, .value = aspect_ratio });
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-width
@@ -212,9 +172,44 @@ GC::Ptr<Bindings::Wrappable> HTMLCanvasElement::canvas_relevant_global_impl() co
     return document().window();
 }
 
+// https://w3c.github.io/mediacapture-fromelement/#dom-htmlcanvaselement-capturestream
+WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> HTMLCanvasElement::capture_stream(Optional<double> frame_request_rate)
+{
+    // If frameRequestRate is negative, then the User Agent MUST throw a NotSupportedError.
+    if (frame_request_rate.has_value() && (*frame_request_rate < 0 || isnan(*frame_request_rate)))
+        return WebIDL::NotSupportedError::create(HTML::relevant_realm(*this), "The frame rate can't be negative"_utf16);
+
+    // If the origin-clean flag of the canvas is false, then the User Agent MUST throw a SecurityError.
+    if (!is_origin_clean())
+        return WebIDL::SecurityError::create(HTML::relevant_realm(*this), "Canvas is not origin-clean"_utf16);
+
+    // The resulting media stream has a single video CanvasCaptureMediaStreamTrack that matches the dimensions of
+    // the canvas element.
+    m_capture_sources.remove_all_matching([](auto const& source) { return !source->has_tracks(); });
+    auto source = MediaCapture::CanvasCaptureSource::create(*this, frame_request_rate);
+    m_capture_sources.append(source);
+    auto track = MediaCapture::CanvasCaptureMediaStreamTrack::create(*this, source);
+    auto stream = MediaCapture::MediaStream::create();
+    stream->add_track(track);
+
+    // A new frame is captured when the stream is created, so that it shows the canvas as it is.
+    source->request_frame();
+    return stream;
+}
+
+void HTMLCanvasElement::notify_capture_sources_about_changed_content()
+{
+    if (m_capture_sources.is_empty())
+        return;
+    m_capture_sources.remove_all_matching([](auto const& source) { return !source->has_tracks(); });
+    for (auto const& source : m_capture_sources)
+        source->canvas_content_changed();
+}
+
 void HTMLCanvasElement::did_change_canvas_content()
 {
     set_canvas_content_dirty();
+    notify_capture_sources_about_changed_content();
 
     // NB: The output bitmap of an ImageBitmapRenderingContext reaches the Compositor in the paint facts of the canvas,
     //     so the display list has to record the canvas again.
@@ -349,11 +344,6 @@ void HTMLCanvasElement::attribute_changed(Utf16FlyString const& local_name, Opti
         reset_context_to_default_state();
         set_needs_layout_update(DOM::SetNeedsLayoutReason::HTMLCanvasElementWidthOrHeightChange);
     }
-}
-
-CSS::ElementBoxKind HTMLCanvasElement::box_kind() const
-{
-    return CSS::ElementBoxKind::Canvas;
 }
 
 HTMLCanvasElement::HasOrCreatedContext HTMLCanvasElement::create_2d_context(CanvasRenderingContext2DSettings context_attributes)
@@ -656,6 +646,7 @@ void HTMLCanvasElement::placeholder_frame_committed(Compositing::CanvasId canvas
 void HTMLCanvasElement::did_commit_placeholder_frame(Gfx::IntSize size, bool origin_clean)
 {
     m_placeholder_frame_is_origin_clean = origin_clean;
+    notify_capture_sources_about_changed_content();
 
     queue_an_element_task(Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(*this, size.width(), size.height()), [](auto& self, auto& width, auto& height) {
         if (self.width() != static_cast<WebIDL::UnsignedLong>(width))

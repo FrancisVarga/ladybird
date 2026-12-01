@@ -9,6 +9,7 @@
 #include <AK/NeverDestroyed.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/DemuxerRegistry.h>
+#include <LibMedia/LiveDemuxer.h>
 #include <LibMedia/MonotonicMediaClock.h>
 #include <LibMedia/PlaybackStates/EndedStateHandler.h>
 #include <LibMedia/PlaybackStates/StartingStateHandler.h>
@@ -90,6 +91,8 @@ DecoderErrorOr<void> PlaybackManager::prepare_playback_from_demuxer(WeakPlayback
 
     main_thread_event_loop.deferred_invoke([self, demuxer, video_tracks = move(supported_video_tracks), video_track_datas = move(supported_video_track_datas), preferred_video_track, audio_tracks = move(supported_audio_tracks), audio_track_datas = move(supported_audio_track_datas), preferred_audio_track, duration, start_time_realtime, earliest_possible_position, promise = move(promise)] mutable {
         if (!self)
+            return;
+        if (!self->finish_media_source_addition(*promise))
             return;
 
         for (auto const& existing_track : self->m_video_tracks) {
@@ -218,8 +221,15 @@ void PlaybackManager::reject_media_source(WeakPlaybackManager self, NonnullRefPt
     main_thread_event_loop.deferred_invoke([self = move(self), promise = move(promise), error = move(error)] mutable {
         if (!self)
             return;
+        if (!self->finish_media_source_addition(*promise))
+            return;
         promise->reject(move(error));
     });
+}
+
+bool PlaybackManager::finish_media_source_addition(AddMediaSourcePromise const& promise)
+{
+    return m_media_sources_being_added.remove_first_matching([&](auto const& source) { return source.promise == &promise; });
 }
 
 NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media_source(NonnullRefPtr<MediaStream> const& stream)
@@ -227,6 +237,7 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     auto self = weak();
     auto& main_thread_event_loop = Core::EventLoop::current();
     auto promise = AddMediaSourcePromise::construct();
+    m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = nullptr });
 
     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
     auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), stream, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
@@ -251,6 +262,7 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     auto self = weak();
     auto& main_thread_event_loop = Core::EventLoop::current();
     auto promise = AddMediaSourcePromise::construct();
+    m_media_sources_being_added.append({ .promise = promise.ptr(), .demuxer = demuxer });
 
     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
     auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), demuxer, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
@@ -262,6 +274,55 @@ NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_media
     thread->start();
     thread->detach();
     return promise;
+}
+
+void PlaybackManager::remove_media_source(Demuxer const& demuxer)
+{
+    m_live_sources.remove_all_matching([&](auto const& live_source) { return live_source.ptr() == &demuxer; });
+
+    auto was_being_added = m_media_sources_being_added.remove_first_matching([&](auto const& source) { return source.demuxer.ptr() == &demuxer; });
+    if (was_being_added)
+        return;
+
+    auto demuxer_index = m_demuxers.find_first_index_if([&](auto const& added_demuxer) { return added_demuxer.ptr() == &demuxer; });
+    if (!demuxer_index.has_value())
+        return;
+
+    for (auto const& track_data : m_audio_track_datas) {
+        if (track_data.demuxer.ptr() == &demuxer && track_data.enabled)
+            disable_an_audio_track(track_data.track);
+    }
+    for (auto const& track_data : m_video_track_datas) {
+        if (track_data.demuxer.ptr() == &demuxer && track_data.handle.has_value())
+            disable_video_sink_by_handle(track_data.handle.value());
+    }
+
+    auto remove_track = [&](auto& tracks, auto& preferred_track, auto const& track_data) {
+        track_data.producer->set_error_handler(nullptr);
+        track_data.producer->set_read_unblocked_handler(nullptr);
+        tracks.remove_first_matching([&](auto const& track) { return track == track_data.track; });
+        if (preferred_track == track_data.track)
+            preferred_track = {};
+    };
+    m_audio_track_datas.remove_all_matching([&](auto const& track_data) {
+        if (track_data.demuxer.ptr() != &demuxer)
+            return false;
+        remove_track(m_audio_tracks, m_preferred_audio_track, track_data);
+        return true;
+    });
+    m_video_track_datas.remove_all_matching([&](auto const& track_data) {
+        if (track_data.demuxer.ptr() != &demuxer)
+            return false;
+        remove_track(m_video_tracks, m_preferred_video_track, track_data);
+        return true;
+    });
+
+    m_demuxers[demuxer_index.value()]->set_scan_state_change_handler(nullptr);
+    m_demuxers.remove(demuxer_index.value());
+
+    update_duration_from_scan_states();
+    update_pipeline_state();
+    dispatch_buffered_ranges_change();
 }
 
 WeakPlaybackManager PlaybackManager::weak()
@@ -505,6 +566,8 @@ void PlaybackManager::set_clock(NonnullRefPtr<MediaClock> const& clock)
     m_time_reader = clock->time_reader();
     if (m_host_hooks.on_clock_changed)
         m_host_hooks.on_clock_changed(m_time_reader);
+    for (auto& live_source : m_live_sources)
+        live_source->set_time_reader(m_time_reader);
     for (auto& track_data : m_video_track_datas) {
         if (!track_data.video_sink)
             continue;
@@ -567,6 +630,37 @@ void PlaybackManager::reserve_video_sink_handle(Track const& track, VideoSinkHan
     apply_track_change_to_ended_state(resume_ended_playback);
     update_pipeline_state();
     dispatch_buffered_ranges_change();
+}
+
+NonnullRefPtr<PlaybackManager::AddMediaSourcePromise> PlaybackManager::add_live_source(NonnullRefPtr<LiveDemuxer> const& live_source)
+{
+    live_source->set_time_reader(m_time_reader);
+    m_live_sources.append(live_source);
+    return add_media_source(NonnullRefPtr<Demuxer> { live_source });
+}
+
+AK::Duration PlaybackManager::live_edge() const
+{
+    // Align incoming video with the end of the audio that has arrived.
+    auto live_edge = m_time_reader.current_time();
+    for (auto const& live_source : m_live_sources) {
+        auto const& track = live_source->track();
+        if (track.type() != TrackType::Audio)
+            continue;
+        // A source's track is unknown until the source has been added.
+        if (!m_audio_tracks.contains_slow(track) || !track_is_enabled(track))
+            continue;
+        live_edge = max(live_edge, live_source->audio_end_time());
+    }
+    return live_edge;
+}
+
+void PlaybackManager::add_to_live_video_source(LiveDemuxer& live_source, CodecID codec_id, FrameFlags flags, AK::Duration source_timestamp, FixedArray<u8> data)
+{
+    // Source timestamps cannot pace frames while the playback clock is stopped.
+    auto clock_is_advancing = m_time_reader.time_state(MonotonicTime::now()).is_advancing;
+    auto pacing = clock_is_advancing ? LiveDemuxer::VideoPacing::FromSource : LiveDemuxer::VideoPacing::OnArrival;
+    live_source.push_video_frame(codec_id, flags, source_timestamp, move(data), live_edge(), pacing);
 }
 
 void PlaybackManager::set_host_hooks(HostHooks hooks)

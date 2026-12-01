@@ -1110,6 +1110,14 @@
                             </select>
                         </div>
                         <div class="card-group inline-container control-row">
+                            <label for="show-all-tabs-button">Show tab search button</label>
+                            <input id="show-all-tabs-button" type="checkbox" switch />
+                        </div>
+                        <div id="show-sidebar-button-group" class="card-group inline-container control-row hidden">
+                            <label for="show-sidebar-button">Show sidebar button</label>
+                            <input id="show-sidebar-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
                             <label for="always-show-scrollbars">Always show scrollbars</label>
                             <input id="always-show-scrollbars" type="checkbox" switch />
                         </div>
@@ -1132,6 +1140,7 @@
                                 <option value="always">Always</option>
                                 <option value="never">Never</option>
                                 <option value="onHover">Only when hovering the navigation toolbar</option>
+                                <option value="onNewTabPage">Only on the new tab page</option>
                             </select>
                         </div>
                         <div class="card-group inline-container control-row">
@@ -1310,6 +1319,23 @@
                     </div>
                 </div>
 
+                <h3 class="card-title">Passkeys</h3>
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container control-row">
+                            <label for="passkeys-show">
+                                Passkeys in Ladybird
+                                <p id="passkeys-description" class="description">
+                                    Ladybird keeps the passkeys that you create with it on this device. Passkeys on a
+                                    security key are not listed here.
+                                </p>
+                            </label>
+                            <button id="passkeys-show" class="secondary-button">Show…</button>
+                        </div>
+                        <div id="passkeys-list"></div>
+                    </div>
+                </div>
+
                 <h3 class="card-title">Automatic connections</h3>
                 <p class="description">
                     Services are automatic connections Ladybird makes for browser features in the background. These
@@ -1368,6 +1394,16 @@
                                     <option value="block-audio-and-video">Block audio and video</option>
                                 </select>
                                 <button id="autoplay-settings" class="secondary-button row-action">Exceptions…</button>
+                            </div>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="camera-policy">
+                                Camera
+                                <p class="description">Sites can ask to use your camera.</p>
+                            </label>
+                            <div class="setting-controls">
+                                <input id="camera-policy" type="checkbox" switch />
+                                <button id="camera-settings" class="secondary-button row-action">Exceptions…</button>
                             </div>
                         </div>
                         <div class="card-group inline-container control-row">

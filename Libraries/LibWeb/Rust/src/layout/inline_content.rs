@@ -40,6 +40,13 @@ pub struct InlineContent {
 #[derive(Default)]
 pub struct GlyphInkOfLines(std::sync::OnceLock<Box<[CssPixelRect]>>);
 
+impl GlyphInkOfLines {
+    /// The bytes the ink holds on the heap, if it was found.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0.get().map_or(0, |ink| size_of_val(&**ink))
+    }
+}
+
 impl Clone for GlyphInkOfLines {
     fn clone(&self) -> Self {
         Self::default()
@@ -58,6 +65,17 @@ impl PartialEq for GlyphInkOfLines {
 pub struct TextFragmentIndex {
     fragments: std::sync::OnceLock<InlineBoxIndex>,
     fragmentless_break_lines: std::sync::OnceLock<Box<InlineBoxIndex>>,
+}
+
+impl TextFragmentIndex {
+    /// The bytes the indices built so far hold on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.fragments.get().map_or(0, InlineBoxIndex::heap_bytes)
+            + self
+                .fragmentless_break_lines
+                .get()
+                .map_or(0, |index| size_of::<InlineBoxIndex>() + index.heap_bytes())
+    }
 }
 
 // NB: The index follows from the fragments, so a copy builds its own, and it does not tell two contents apart.
@@ -80,6 +98,13 @@ pub struct InlineBoxIndex {
     /// Sorted by box.
     boxes: Vec<InlineBoxPieces>,
     piece_indices: Vec<u32>,
+}
+
+impl InlineBoxIndex {
+    /// The bytes the index holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::heap_size::vec_bytes(&self.boxes) + crate::heap_size::vec_bytes(&self.piece_indices)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -226,7 +251,7 @@ pub struct GlyphRunRecord {
     pub ascent: CssPixels,
     pub descent: CssPixels,
     /// Built the first time a caret, selection or hit-testing query asks.
-    pub cluster_geometry: std::sync::OnceLock<ClusterGeometry>,
+    pub cluster_geometry: std::sync::OnceLock<Box<ClusterGeometry>>,
 }
 
 impl GlyphRunRecord {
@@ -250,7 +275,18 @@ impl GlyphRunRecord {
     }
 
     pub fn cluster_geometry(&self) -> &ClusterGeometry {
-        self.cluster_geometry.get_or_init(|| ClusterGeometry::of(self))
+        self.cluster_geometry
+            .get_or_init(|| Box::new(ClusterGeometry::of(self)))
+    }
+
+    /// Calls `callback` with the run's geometry, without keeping it for later queries when no query has built it yet.
+    /// For a query that visits every run of a document once, the way the accessibility tree reads where each character
+    /// is: the geometry of each run would otherwise stay alive with the run, at nearly one extent per character.
+    pub fn with_cluster_geometry<R>(&self, callback: impl FnOnce(&ClusterGeometry) -> R) -> R {
+        match self.cluster_geometry.get() {
+            Some(geometry) => callback(geometry),
+            None => callback(&ClusterGeometry::of(self)),
+        }
     }
 }
 
@@ -259,20 +295,31 @@ impl GlyphRunRecord {
 #[derive(Default)]
 pub struct ClusterGeometry {
     clusters: Vec<ClusterExtent>,
+    advances_in_text_order: bool,
 }
 
 #[derive(Clone, Copy)]
 struct ClusterExtent {
-    start: usize,
-    end: usize,
+    // NB: Offsets into one glyph run's text, so 32 bits are plenty, and the geometry of a run holds one extent per
+    //     cluster: nearly one per character.
+    start: u32,
+    end: u32,
     left: f32,
     right: f32,
     is_rtl: bool,
 }
 
 impl ClusterExtent {
+    fn start(&self) -> usize {
+        self.start as usize
+    }
+
+    fn end(&self) -> usize {
+        self.end as usize
+    }
+
     fn x_at(&self, offset: usize) -> f32 {
-        let advance = (self.right - self.left) * (offset - self.start) as f32 / (self.end - self.start) as f32;
+        let advance = (self.right - self.left) * (offset - self.start()) as f32 / (self.end() - self.start()) as f32;
         if self.is_rtl {
             self.right - advance
         } else {
@@ -282,6 +329,11 @@ impl ClusterExtent {
 }
 
 impl ClusterGeometry {
+    /// The bytes the geometry holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::heap_size::vec_bytes(&self.clusters)
+    }
+
     fn of(run: &GlyphRunRecord) -> Self {
         let mut clusters: Vec<ClusterExtent> = Vec::new();
         let mut pen = 0.0f32;
@@ -294,8 +346,8 @@ impl ClusterGeometry {
             if length > 0 {
                 let start = placed.cluster_start as usize;
                 clusters.push(ClusterExtent {
-                    start,
-                    end: start + length,
+                    start: start as u32,
+                    end: (start + length) as u32,
                     left,
                     right,
                     is_rtl: placed.is_rtl,
@@ -307,16 +359,22 @@ impl ClusterGeometry {
             }
         }
         clusters.sort_by_key(|cluster| cluster.start);
-        Self { clusters }
+        let advances_in_text_order = clusters
+            .windows(2)
+            .all(|pair| pair[0].end <= pair[1].start && pair[0].left <= pair[1].left);
+        Self {
+            clusters,
+            advances_in_text_order,
+        }
     }
 
     /// The inline coordinate of the caret at `offset`. Where one cluster ends and another starts, `downstream` picks
     /// the one that starts there.
     pub fn x_for_offset(&self, offset: usize, downstream: bool) -> Option<f32> {
         let mut fallback = None;
-        for cluster in self.clusters.iter().filter(|c| (c.start..=c.end).contains(&offset)) {
+        for cluster in self.clusters.iter().filter(|c| (c.start()..=c.end()).contains(&offset)) {
             let x = cluster.x_at(offset);
-            if offset != if downstream { cluster.end } else { cluster.start } {
+            if offset != if downstream { cluster.end() } else { cluster.start() } {
                 return Some(x);
             }
             fallback = Some(x);
@@ -328,16 +386,36 @@ impl ClusterGeometry {
     /// for each piece of the line they are drawn in: a cluster of other code units between two of theirs, as in text
     /// that mixes directions, starts a new piece. Clusters that do not advance are left out.
     pub fn range_extents(&self, start: usize, end: usize, length: usize) -> Vec<(f32, f32)> {
+        // OPTIMIZATION: Clusters that advance in the order of their text draw a range of it in one piece, and are
+        //               found without sorting them.
+        if self.advances_in_text_order {
+            let end = end.min(length);
+            let first = self.clusters.partition_point(|cluster| cluster.end() <= start);
+            let mut extent: Option<(f32, f32)> = None;
+            for cluster in self.clusters[first..]
+                .iter()
+                .take_while(|cluster| cluster.start() < end)
+            {
+                let (from, to) = (start.max(cluster.start()), end.min(cluster.end()));
+                if cluster.right <= cluster.left || from >= to {
+                    continue;
+                }
+                let (a, b) = (cluster.x_at(from), cluster.x_at(to));
+                let (left, right) = extent.unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
+                extent = Some((left.min(a.min(b)), right.max(a.max(b))));
+            }
+            return extent.into_iter().collect();
+        }
         let mut clusters_left_to_right: Vec<&ClusterExtent> = self
             .clusters
             .iter()
-            .filter(|cluster| cluster.right > cluster.left && cluster.start < length)
+            .filter(|cluster| cluster.right > cluster.left && cluster.start() < length)
             .collect();
         clusters_left_to_right.sort_by(|a, b| a.left.total_cmp(&b.left));
         let mut extents: Vec<(f32, f32)> = Vec::new();
         let mut extends_last_piece = false;
         for cluster in clusters_left_to_right {
-            let (from, to) = (start.max(cluster.start), end.min(cluster.end).min(length));
+            let (from, to) = (start.max(cluster.start()), end.min(cluster.end()).min(length));
             if from >= to {
                 extends_last_piece = false;
                 continue;
@@ -378,9 +456,9 @@ impl ClusterGeometry {
         next_grapheme_boundary: impl Fn(usize) -> Option<usize>,
     ) -> usize {
         let mut nearest = (0, f32::INFINITY);
-        for cluster in self.clusters.iter().filter(|cluster| cluster.start < length) {
-            let end = cluster.end.min(length);
-            let mut grapheme_start = cluster.start;
+        for cluster in self.clusters.iter().filter(|cluster| cluster.start() < length) {
+            let end = cluster.end().min(length);
+            let mut grapheme_start = cluster.start();
             while grapheme_start < end {
                 let grapheme_end = next_grapheme_boundary(grapheme_start)
                     .filter(|&next| next > grapheme_start)
@@ -421,7 +499,7 @@ impl ClusterGeometry {
                 }
             })?;
         let at_end = left == edge.is_rtl;
-        Some((if at_end { edge.end } else { edge.start }, at_end))
+        Some((if at_end { edge.end() } else { edge.start() }, at_end))
     }
 }
 
@@ -456,11 +534,13 @@ pub struct FragmentRecord {
     pub glyph_run: Option<std::sync::Arc<GlyphRunRecord>>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InlineBoxPieceRecord {
     pub node: NodeSlotId,
     pub first_fragment_index: u32,
     pub fragment_count: u32,
+    /// The exact logical ranges when a visual piece's fragments are not consecutive in logical order.
+    pub(crate) sparse_fragment_ranges: Option<std::sync::Arc<[std::ops::Range<u32>]>>,
     pub line_index: u32,
     pub border_box_rect: used_values::FfiCssPixelRect,
     pub relpos_delta: used_values::FfiCssPixelPoint,
@@ -468,6 +548,22 @@ pub struct InlineBoxPieceRecord {
     pub accumulated_vertical_shift: CssPixels,
     pub present_edges: u8,
     pub is_geometry_only_placeholder: bool,
+}
+
+impl InlineBoxPieceRecord {
+    pub(crate) fn fragment_ranges(&self) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+        let contiguous = (self.sparse_fragment_ranges.is_none() && self.fragment_count != 0)
+            .then(|| self.first_fragment_index..self.first_fragment_index + self.fragment_count);
+        contiguous.into_iter().chain(
+            self.sparse_fragment_ranges
+                .iter()
+                .flat_map(|ranges| ranges.iter().cloned()),
+        )
+    }
+
+    pub(crate) fn fragment_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.fragment_ranges().flatten()
+    }
 }
 
 fn pieces_only_moved<'a>(
@@ -541,7 +637,10 @@ impl InlineContent {
                 if fragment.is_fully_truncated {
                     continue;
                 }
-                fragment.record.glyph_run = fragment.glyphs.take().map(|glyph_data| {
+                fragment.record.glyph_run = fragment.glyphs.take().map(|mut glyph_data| {
+                    // OPTIMIZATION: A run merged from several keeps room for more, which the content holds for as
+                    //               long as it is committed.
+                    glyph_data.glyphs.shrink_to_fit();
                     let bounding_box = libgfx_rust::FloatRect::from_array(
                         libgfx_rust::text_layout::glyph_run_bounding_box(&glyph_data.font, &glyph_data.glyphs, 1.0),
                     );
@@ -825,9 +924,15 @@ impl InlineContent {
             }));
         self.inline_box_pieces
             .extend(content.inline_box_pieces.iter().map(|piece| {
-                let mut piece = *piece;
+                let mut piece = piece.clone();
                 piece.line_index += line_offset;
                 piece.first_fragment_index += fragment_offset;
+                if let Some(ranges) = &mut piece.sparse_fragment_ranges {
+                    for range in std::sync::Arc::make_mut(ranges) {
+                        range.start += fragment_offset;
+                        range.end += fragment_offset;
+                    }
+                }
                 piece.border_box_rect.x += offset.x;
                 piece.border_box_rect.y += offset.y;
                 piece.baseline += offset.y;

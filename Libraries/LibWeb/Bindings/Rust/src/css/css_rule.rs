@@ -43,10 +43,10 @@ use super::css_supports_rule::CSSSupportsRule;
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, Wrappable, cell_from_abi, cell_into_abi, wrap};
+use crate::bindings::services::web_bindings_wrap_wrappable;
 use crate::bindings::{CallContext, WebIdlResult};
 
 unsafe extern "C" {
-    fn web_css_wrap_object(realm: *mut c_void, cell: *mut c_void) -> *mut c_void;
     fn web_css_rule_create_declarations(rule: *mut c_void) -> *mut c_void;
     fn web_css_declarations_serialized(declarations: *mut c_void) -> usize;
     fn web_css_declaration_owner(declaration: *mut c_void) -> *mut c_void;
@@ -57,7 +57,7 @@ unsafe extern "C" {
 /// The wrapper of the object of an interface implemented in C++ in the world of the call.
 pub(crate) fn wrap_cpp_cell(cx: &CallContext, cell: &CppCell) -> CppInterface {
     // SAFETY: The realm is live, and the cell is that of an object of an interface implemented in C++.
-    let wrapper = unsafe { web_css_wrap_object(cx.realm().as_ptr().cast(), cell.as_ptr()) };
+    let wrapper = unsafe { web_bindings_wrap_wrappable(cx.realm().as_ptr().cast(), cell.as_ptr()) };
     let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the object");
     // SAFETY: LibWeb returns a live wrapper of the object.
     unsafe { CppInterface::from_wrapper(Gc::from_non_null(wrapper)) }
@@ -99,7 +99,6 @@ pub(crate) use impl_rule_wrappable;
 
 /// A rule's part of every rule, which the attributes of CSSRule run on.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CSSRule {
     /// The rule of the sheet that the object represents.
     #[gc(untraced)]
@@ -222,7 +221,6 @@ impl CSSRule {
 
 /// The object of a CSSRule, of an interface that inherits from it.
 #[derive(Clone, Copy, Trace)]
-#[gc(crate = libjs_rust)]
 #[expect(clippy::enum_variant_names, reason = "the variants are named after the interfaces")]
 #[expect(
     dead_code,

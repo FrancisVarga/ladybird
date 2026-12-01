@@ -36,13 +36,16 @@ class KeyboardEvent final : public UIEvent {
 
 public:
     [[nodiscard]] static GC::Ref<KeyboardEvent> create(Utf16FlyString const& event_name, KeyboardEventInit const&, HighResolutionTime::DOMHighResTimeStamp);
-    [[nodiscard]] static GC::Ref<KeyboardEvent> create_from_platform_event(JS::Object const& relevant_global_object, FlyString const& event_name, KeyCode, unsigned modifiers, u32 code_point, bool repeat);
-    [[nodiscard]] static GC::Ref<KeyboardEvent> create_from_platform_event(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, KeyCode, unsigned modifiers, u32 code_point, bool repeat);
+    [[nodiscard]] static GC::Ref<KeyboardEvent> create_from_platform_event(JS::Object const& relevant_global_object, FlyString const& event_name, KeyCode, unsigned modifiers, u32 code_point, bool repeat, KeyCode physical_key = KeyCode::Key_Invalid);
+    [[nodiscard]] static GC::Ref<KeyboardEvent> create_from_platform_event(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, KeyCode, unsigned modifiers, u32 code_point, bool repeat, KeyCode physical_key = KeyCode::Key_Invalid);
+
+    static bool produces_keypress(u32 code_point);
 
     virtual ~KeyboardEvent() override;
 
     u32 key_code() const { return m_key_code; }
     void set_key_code(u32 key_code) { m_key_code = key_code; }
+    void set_is_composing(bool is_composing) { m_is_composing = is_composing; }
     u32 char_code() const { return m_char_code; }
 
     Utf16String const& key() const { return m_key; }

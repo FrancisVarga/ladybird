@@ -11,12 +11,12 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use ak::waiter_list::{self, AsyncWaiter, AtomicWaitResult};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::embedding::async_wait::AsyncWaitHooks;
 use crate::gc::heap_function::HeapFunction;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
@@ -51,9 +51,10 @@ pub(crate) struct TimeoutJob {
 // SAFETY: The resolver and buffer are reachable while the realm is. The sweep callback removes waits whose realm
 // died, before any of their cells can be freed. The native waiter never dereferences a GC pointer.
 unsafe impl Trace for PendingWait {
-    fn trace(&self, visitor: &mut Visitor) {
-        visitor.visit_ephemeron(self.realm, &Value::from_object(self.resolve));
-        visitor.visit_ephemeron(self.realm, &Value::from_object(self.buffer));
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // NB: The cells are visited by value, as the fields hold them in no value slot.
+        visitor.visit_ephemeron_cell(self.realm, self.resolve);
+        visitor.visit_ephemeron_cell(self.realm, self.buffer);
     }
 }
 

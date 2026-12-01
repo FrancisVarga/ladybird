@@ -158,6 +158,17 @@ void ControlConnectionFromClient::designate_request_adopter(u64 designation_id, 
     async_request_adopter_designated(designation_id);
 }
 
+void ControlConnectionFromClient::set_top_level_site(Utf16String top_level_site)
+{
+    // The site decides which requests and cache entries the process's clients may use, so it can't change once set,
+    // or arrive after a client that would have run without it.
+    if (process_top_level_site().has_value() || !m_connections.is_empty()) {
+        did_misbehave("set_top_level_site: the site must be set once, before any client connects");
+        return;
+    }
+    set_process_top_level_site(move(top_level_site));
+}
+
 void ControlConnectionFromClient::set_disk_cache_settings(HTTP::DiskCacheSettings disk_cache_settings)
 {
     if (m_disk_cache.has_value())
@@ -333,6 +344,14 @@ void ControlConnectionFromClient::retrieved_http_cookie(int client_id, u64 reque
 
         if (request.has_value() && !(*request)->notify_retrieved_http_cookie({}, cookie_request_id, cookie))
             did_misbehave("Duplicate or unexpected HTTP cookie response");
+    }
+}
+
+void ControlConnectionFromClient::looked_up_known_hsts_host(int client_id, u64 lookup_id, bool is_known)
+{
+    if (auto connection = m_connections.get(client_id); connection.has_value()) {
+        if (!(*connection)->looked_up_known_hsts_host({}, lookup_id, is_known))
+            did_misbehave("Duplicate or unexpected HSTS lookup response");
     }
 }
 

@@ -29,6 +29,7 @@ public:
     void allow_socket_pairs();
     void broker_unix_socket_connections();
     void allow_pulseaudio_client_file_operations();
+    void refuse_writable_file_opens();
     void allow_network();
     void allow_datagram_network();
     void allow_binding_sockets();
@@ -58,6 +59,7 @@ private:
 
     Vector<sock_filter> m_filter;
     bool m_sends_paths_to_file_broker { false };
+    bool m_emulates_tkill { false };
 };
 
 }

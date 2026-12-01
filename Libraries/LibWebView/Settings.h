@@ -11,6 +11,7 @@
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
+#include <AK/Platform.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibGfx/Point.h>
@@ -36,6 +37,7 @@ enum class ShowBookmarksBar : u8 {
     Always,
     Never,
     OnHover,
+    OnNewTabPage,
 };
 
 // Whether something follows the system's light or dark appearance, or always uses one of them.
@@ -65,8 +67,14 @@ enum class ColorTheme : u8 {
 };
 
 struct Appearance {
+    bool show_all_tabs_button { true };
+    bool show_sidebar_button { true };
     bool show_menu_bar { false };
+#if defined(AK_OS_MACOS)
     bool always_show_scrollbars { false };
+#else
+    bool always_show_scrollbars { true };
+#endif
     ShowBookmarksBar show_bookmarks_bar { ShowBookmarksBar::Never };
     ThemePreference interface_theme { ThemePreference::System };
     ThemePreference website_color_scheme { ThemePreference::System };

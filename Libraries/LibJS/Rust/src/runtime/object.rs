@@ -9,18 +9,17 @@ use core::ops::ControlFlow;
 use std::collections::HashSet;
 
 use ak::{Utf16FlyString, Utf16String};
+use libgc_api::Trace;
 use libjs_abi::{Builtin, PutKind};
-use libjs_runtime_macros::Trace;
 
 use crate::bytecode::executable::PropertyLookupCache;
 use crate::bytecode::property_access::{Strict, put_by_property_key};
 use crate::embedding::abi_types::JSRealm;
-use crate::gc::class::{Class, Extends, ExternalMemorySize, GcCell, cast_ref, class_at, define_cell};
+use crate::gc::class::{Class, Extends, GcCell, cast_ref, class_at, define_cell};
 use crate::gc::defer_gc::DeferGc;
-use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::heap::{Heap, RuntimeClassAllocator, SizeClassAllocator};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellKind, CellState, Gc};
 use crate::layout::execution_context::ExecutionContext;
@@ -42,7 +41,7 @@ use crate::runtime::ecmascript_function_object::{ECMASCRIPT_FUNCTION_OBJECT_METH
 use crate::runtime::error::{ErrorKind, error_data_of_error};
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::indexed_properties::{GenericIndexedPropertyStorage, ValueAndAttributes};
+use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
 use crate::runtime::iterator::BuiltinIteratorNext;
 use crate::runtime::native_function::{NativeFunction, NativeFunctionMethods, RawNativeFunction};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
@@ -57,7 +56,7 @@ use crate::runtime::shape::{AssignCopy, Shape};
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::symbol::Symbol;
 use crate::runtime::value::{PreferredType, is_strictly_equal, same_value};
-use crate::runtime::value_storage::{self, ValueStorageKind};
+use crate::runtime::value_storage;
 use crate::utf16::to_utf16_fly_string;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,32 +297,14 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     preserve_identity: None,
 };
 
-define_cell!(
-    Object,
-    Object,
-    methods: ORDINARY_OBJECT_METHODS,
-    external_memory_size: external_memory_size
-);
-
-// Object::external_memory_size(): the heap-allocated named and indexed property storage.
-impl ExternalMemorySize for Object {
-    fn external_memory_size(&self) -> usize {
-        self.named_storage_external_memory_size() + self.indexed_storage_external_memory_size()
-    }
-}
+define_cell!(Object, Object, methods: ORDINARY_OBJECT_METHODS);
 
 // SAFETY: Visits the shape, the named properties the shape describes and the indexed properties, which are all the
 // cells an object reaches.
 unsafe impl Trace for Object {
-    fn trace(&self, visitor: &mut Visitor) {
-        // NB: The VM keeps the intrinsic accessors and unimplemented properties of objects by their address, and
-        //     compiled code depends on the slots of global objects by theirs, so such objects stay where they are.
-        if self.flags.get()
-            & (object_flag::HAS_INTRINSIC_ACCESSORS
-                | object_flag::HAS_UNIMPLEMENTED_PROPERTIES
-                | object_flag::IS_GLOBAL_OBJECT)
-            != 0
-        {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // NB: Compiled code depends on the slots of global objects by their address, so they stay where they are.
+        if self.has_flag(object_flag::IS_GLOBAL_OBJECT) {
             visitor.pin(self.as_gc());
         }
         self.shape.trace(visitor);
@@ -334,23 +315,16 @@ unsafe impl Trace for Object {
             // SAFETY: The storage holds at least one slot per property of the shape, and nothing writes it during
             // a collection.
             let values = unsafe { ak::slice_from_raw_parts(named_properties, property_count) };
-            if self.has_flag(object_flag::HAS_MALLOC_NAMED_STORAGE) {
-                // SAFETY: Malloc storage is the object's own, which only the object's own methods change, and only its
-                //         destructor frees.
-                unsafe { visitor.visit_owned_values(values) };
-            } else {
-                visitor.visit_values(values);
-            }
+            visitor.visit_values(values);
         }
         // NB: The pointers to the storage are visited as slots, so that a collection that moves the object or its
         //     storage cell keeps them pointing into it.
         if !named_properties.is_null() {
             if self.named_storage_is_inline() {
                 visitor.visit_self_pointer(&self.named_properties);
-            } else if let Some(storage) =
+            } else {
                 // SAFETY: Out-of-line named storage is storage value_storage::allocate() returned.
-                unsafe { value_storage::cell(named_properties) }
-            {
+                let storage = unsafe { value_storage::cell(named_properties) };
                 visitor.visit_interior_pointer(&self.named_properties, storage);
             }
         }
@@ -362,69 +336,24 @@ unsafe impl Trace for Object {
                 self.indexed_array_like_size().min(self.indexed_elements_capacity()),
                 visitor,
             ),
-            IndexedStorageKind::Dictionary => {
-                // NB: The VM keeps the indexed dictionaries of ECMAScript function objects by the address of the
-                //     function, so such a function stays where it is.
-                if self.is_ecmascript_function_object() {
-                    visitor.pin(self.as_gc());
-                }
-                self.indexed_dictionary().trace(visitor);
-            }
+            IndexedStorageKind::Dictionary => visitor.visit(self.indexed_dictionary()),
         }
         let indexed_elements = self.indexed_elements.get();
         if matches!(
             self.indexed_storage_kind(),
             IndexedStorageKind::Packed | IndexedStorageKind::Holey
         ) && !indexed_elements.is_null()
-            // SAFETY: Packed and holey indexed storage is storage value_storage::allocate() returned.
-            && let Some(storage) = unsafe { value_storage::cell(indexed_elements) }
         {
+            // SAFETY: Packed and holey indexed storage is storage value_storage::allocate() returned.
+            let storage = unsafe { value_storage::cell(indexed_elements) };
             visitor.visit_interior_pointer(&self.indexed_elements, storage);
         }
     }
 }
 
-pub(crate) type IndexedDictionary = GcRefCell<GenericIndexedPropertyStorage>;
-
-/// Object::~Object(), which LibGC runs as it sweeps the object, rather than in a finalizer every dead object would
-/// have to visit while the world is stopped. Property storage in ValueStorage cells is collected with the object, and
-/// may be swept before it, so only the flags tell what else the object owns.
-impl Drop for Object {
-    fn drop(&mut self) {
-        // OPTIMIZATION: Most objects own nothing outside the GC heap.
-        if self.owns_nothing_outside_the_heap() {
-            return;
-        }
-        self.free_storage_outside_the_heap();
-    }
-}
-
-impl Object {
-    /// Whether the object has no malloc storage or dictionary elements, which the object frees.
-    pub(crate) fn owns_nothing_outside_the_heap(&self) -> bool {
-        self.flags.get() & (object_flag::HAS_MALLOC_NAMED_STORAGE | object_flag::HAS_MALLOC_INDEXED_STORAGE) == 0
-            && self.indexed_storage_kind() != IndexedStorageKind::Dictionary
-    }
-
-    #[cold]
-    fn free_storage_outside_the_heap(&mut self) {
-        let flags = self.flags.get();
-        if flags & object_flag::HAS_MALLOC_NAMED_STORAGE != 0 {
-            // SAFETY: The object owns its malloc storage, and is dead.
-            unsafe { value_storage::deallocate(self.named_properties.get()) };
-        }
-        match self.indexed_storage_kind() {
-            IndexedStorageKind::Dictionary => self.free_indexed_elements_dictionary(),
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey
-                if flags & object_flag::HAS_MALLOC_INDEXED_STORAGE != 0 =>
-            {
-                // SAFETY: The object owns its malloc storage, and is dead.
-                unsafe { value_storage::deallocate(self.indexed_elements.get()) };
-            }
-            _ => {}
-        }
-    }
-}
+// NB: Everything an object owns is in GC memory (its property storage and its dictionary are cells), so the sweep frees
+//     dead objects by their allocated bits alone, without reading them.
+const _: () = assert!(!core::mem::needs_drop::<Object>());
 
 /// Defines the class of an object type that extends `$parent` and overrides Cell::initialize() and the internal methods
 /// in `methods`, as most built-in prototypes do. The type keeps its parent in a field named `base` and derefs to it.
@@ -483,7 +412,7 @@ fn find_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey)
     }
 
     let mut intrinsic_accessors = vm.intrinsic_accessors().borrow_mut();
-    let intrinsics = intrinsic_accessors.get_mut(&(core::ptr::from_ref(object) as usize))?;
+    let intrinsics = intrinsic_accessors.get_mut(&Gc::from_ref(object))?;
     intrinsics.remove(property_key.as_string())
 }
 
@@ -497,11 +426,7 @@ fn attributes_for(value: Value, mut attributes: PropertyAttributes) -> PropertyA
 }
 
 fn remove_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey) {
-    if let Some(intrinsics) = vm
-        .intrinsic_accessors()
-        .borrow_mut()
-        .get_mut(&(core::ptr::from_ref(object) as usize))
-    {
+    if let Some(intrinsics) = vm.intrinsic_accessors().borrow_mut().get_mut(&Gc::from_ref(object)) {
         intrinsics.remove(property_key.as_string());
     }
 }
@@ -3101,7 +3026,7 @@ impl Object {
                 for index in indices {
                     let mut enumerable = true;
                     if self.indexed_storage_kind() == IndexedStorageKind::Dictionary
-                        && let Some(result) = self.indexed_dictionary().borrow().get(index)
+                        && let Some(result) = self.indexed_dictionary().get(index)
                     {
                         enumerable = result.attributes.is_enumerable();
                     }
@@ -3275,7 +3200,7 @@ impl Object {
         self.set_has_intrinsic_accessors();
         vm.intrinsic_accessors()
             .borrow_mut()
-            .entry(core::ptr::from_ref(self) as usize)
+            .entry(Gc::from_ref(self))
             .or_default()
             .insert(property_key.as_string().clone(), accessor);
     }
@@ -3393,7 +3318,7 @@ impl Object {
         self.set_flag(object_flag::HAS_UNIMPLEMENTED_PROPERTIES);
         vm.unimplemented_properties()
             .borrow_mut()
-            .entry(core::ptr::from_ref(self) as usize)
+            .entry(Gc::from_ref(self))
             .or_default()
             .insert(property_name);
     }
@@ -3404,7 +3329,7 @@ impl Object {
         }
         vm.unimplemented_properties()
             .borrow()
-            .get(&(core::ptr::from_ref(self) as usize))
+            .get(&Gc::from_ref(self))
             .is_some_and(|properties| properties.contains(property_key.as_string()))
     }
 
@@ -3797,7 +3722,7 @@ impl Object {
         self.write_direct(index, value);
     }
 
-    fn inline_named_storage_pointer(&self) -> *mut Value {
+    pub(crate) fn inline_named_storage_pointer(&self) -> *mut Value {
         // Cell<Value> is a transparent UnsafeCell, so the inline storage may be written through this pointer.
         core::ptr::from_ref(&self.inline_named_storage)
             .cast::<Value>()
@@ -3845,31 +3770,6 @@ impl Object {
         core::ptr::eq(self.named_properties.get(), self.indexed_elements.as_ptr().cast())
     }
 
-    fn named_storage_external_memory_size(&self) -> usize {
-        if self.named_properties.get().is_null() || self.named_storage_is_inline() {
-            return 0;
-        }
-        // SAFETY: Out-of-line named storage is storage value_storage::allocate() returned.
-        unsafe { value_storage::external_memory_size_of(self.named_properties.get()) }
-    }
-
-    fn indexed_storage_external_memory_size(&self) -> usize {
-        match self.indexed_storage_kind() {
-            IndexedStorageKind::None => 0,
-            IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
-                let elements = self.indexed_elements.get();
-                if elements.is_null() {
-                    return 0;
-                }
-                // SAFETY: Packed and holey indexed storage is storage value_storage::allocate() returned.
-                unsafe { value_storage::external_memory_size_of(elements) }
-            }
-            IndexedStorageKind::Dictionary => {
-                size_of::<GenericIndexedPropertyStorage>() + self.indexed_dictionary().borrow().external_memory_size()
-            }
-        }
-    }
-
     // Capacity of the current named-property storage in Values. Heap storage keeps its capacity in a
     // u32 just before the first element (see value_storage); inline storage is fixed.
     fn named_storage_capacity(&self) -> u32 {
@@ -3883,24 +3783,6 @@ impl Object {
     /// The VM whose heap the object lives in, for operations that allocate storage without being handed the VM.
     fn vm(&self) -> &Vm {
         Vm::of_cell(self)
-    }
-
-    /// Replaces the named or indexed storage `storage` points at with `new_storage`, and frees the old storage if it is
-    /// malloc storage. `malloc_flag` tells a dead object's destructor that it owns malloc storage.
-    fn replace_storage(&self, storage: &Cell<*mut Value>, malloc_flag: u16, new_storage: *mut Value) {
-        let old_storage = storage.get();
-        let old_storage_is_malloc = self.has_flag(malloc_flag);
-        storage.set(new_storage);
-        // SAFETY: Callers pass storage value_storage::allocate() returned.
-        if unsafe { value_storage::kind(new_storage) } == ValueStorageKind::Malloc {
-            self.set_flag(malloc_flag);
-        } else {
-            self.clear_flag(malloc_flag);
-        }
-        if old_storage_is_malloc {
-            // SAFETY: The object owned the old storage, which it no longer points at.
-            unsafe { value_storage::deallocate(old_storage) };
-        }
     }
 
     #[inline(always)]
@@ -3926,11 +3808,7 @@ impl Object {
         unsafe {
             core::ptr::copy_nonoverlapping(self.named_properties.get(), new_storage, old_capacity as usize);
         }
-        self.replace_storage(
-            &self.named_properties,
-            object_flag::HAS_MALLOC_NAMED_STORAGE,
-            new_storage,
-        );
+        self.named_properties.set(new_storage);
         if overlapped_indexed_elements {
             self.indexed_elements.set(core::ptr::null_mut());
         }
@@ -3960,14 +3838,8 @@ impl Object {
         self.indexed_array_like_size.get()
     }
 
-    fn indexed_dictionary(&self) -> &IndexedDictionary {
+    fn indexed_dictionary(&self) -> Gc<IndexedDictionary> {
         assert!(self.indexed_storage_kind() == IndexedStorageKind::Dictionary);
-        // SAFETY: In dictionary mode the pointer is the boxed storage, which the object owns until it leaves dictionary
-        // mode.
-        unsafe { &*self.indexed_dictionary_pointer() }
-    }
-
-    fn indexed_dictionary_pointer(&self) -> *mut IndexedDictionary {
         if self.is_ecmascript_function_object() {
             // NB: Marker threads read the dictionaries of functions while they trace them, all at once, so this reads
             //     the map without touching its borrow count.
@@ -3976,21 +3848,27 @@ impl Object {
             let dictionaries = unsafe { self.vm().function_indexed_dictionaries.try_borrow_unguarded() }
                 .expect("the indexed dictionaries of functions are not being changed");
             return *dictionaries
-                .get(&core::ptr::from_ref(self).addr())
+                .get(&Gc::from_ref(self))
                 .expect("a function in dictionary mode has a dictionary");
         }
-        self.indexed_elements.get().cast()
+        let dictionary = self.indexed_elements.get().cast::<IndexedDictionary>();
+        // SAFETY: In dictionary mode the pointer is the object's dictionary cell, which the object traces.
+        unsafe {
+            Gc::from_non_null(
+                core::ptr::NonNull::new(dictionary).expect("an object in dictionary mode has a dictionary"),
+            )
+        }
     }
 
-    fn set_indexed_dictionary_pointer(&self, dictionary: *mut IndexedDictionary) {
+    fn set_indexed_dictionary(&self, dictionary: Gc<IndexedDictionary>) {
         if self.is_ecmascript_function_object() {
             self.vm()
                 .function_indexed_dictionaries
                 .borrow_mut()
-                .insert(core::ptr::from_ref(self).addr(), dictionary);
+                .insert(Gc::from_ref(self), dictionary);
         } else {
             self.make_room_for_indexed_storage();
-            self.indexed_elements.set(dictionary.cast());
+            self.indexed_elements.set(dictionary.as_ptr().cast());
         }
     }
 
@@ -4045,13 +3923,7 @@ impl Object {
         }
         // SAFETY: The count is within the elements buffer, and nothing writes it during a collection.
         let values = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
-        if self.has_flag(object_flag::HAS_MALLOC_INDEXED_STORAGE) {
-            // SAFETY: Malloc storage is the object's own, which only the object's own methods change, and only its
-            //         destructor frees.
-            unsafe { visitor.visit_owned_values(values) };
-        } else {
-            visitor.visit_values(values);
-        }
+        visitor.visit_values(values);
     }
 
     /// Storage for at least `capacity` elements, all empty.
@@ -4062,12 +3934,8 @@ impl Object {
     fn adopt_indexed_elements(&self, elements: *mut Value) {
         assert!(!self.is_ecmascript_function_object());
         self.make_room_for_indexed_storage();
-        debug_assert!(self.indexed_elements.get().is_null() && !self.has_flag(object_flag::HAS_MALLOC_INDEXED_STORAGE));
-        self.replace_storage(
-            &self.indexed_elements,
-            object_flag::HAS_MALLOC_INDEXED_STORAGE,
-            elements,
-        );
+        debug_assert!(self.indexed_elements.get().is_null());
+        self.indexed_elements.set(elements);
     }
 
     fn free_indexed_elements(&self) {
@@ -4077,21 +3945,10 @@ impl Object {
         }
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
             self.free_indexed_elements_dictionary();
-        } else {
-            self.release_indexed_elements();
         }
         self.indexed_elements.set(core::ptr::null_mut());
         self.indexed_storage_kind.set(IndexedStorageKind::None);
         self.indexed_array_like_size.set(0);
-    }
-
-    /// Frees the packed or holey element storage if it is malloc storage, which the object owns.
-    fn release_indexed_elements(&self) {
-        if self.has_flag(object_flag::HAS_MALLOC_INDEXED_STORAGE) {
-            // SAFETY: The object owns the malloc storage, which the caller stops pointing at.
-            unsafe { value_storage::deallocate(self.indexed_elements.get()) };
-            self.clear_flag(object_flag::HAS_MALLOC_INDEXED_STORAGE);
-        }
     }
 
     /// Makes room for `capacity` elements in packed or holey indexed storage up front, so that filling them in does not
@@ -4130,16 +3987,12 @@ impl Object {
             unsafe { core::ptr::copy_nonoverlapping(old_elements, new_elements, copy_count as usize) };
         }
 
-        self.replace_storage(
-            &self.indexed_elements,
-            object_flag::HAS_MALLOC_INDEXED_STORAGE,
-            new_elements,
-        );
+        self.indexed_elements.set(new_elements);
     }
 
     fn transition_to_dictionary(&self) {
         DeferGc::scope(self.vm(), |_| {
-            let mut dictionary = GenericIndexedPropertyStorage::default();
+            let dictionary = IndexedDictionary::create(self.vm());
 
             let kind = self.indexed_storage_kind();
             if kind == IndexedStorageKind::Packed || kind == IndexedStorageKind::Holey {
@@ -4148,16 +4001,16 @@ impl Object {
                 for index in 0..count {
                     let value = self.indexed_element(index);
                     if !value.is_empty() {
-                        dictionary.put(index, value, DEFAULT_ATTRIBUTES);
+                        dictionary.put(self.vm(), index, value, DEFAULT_ATTRIBUTES);
                     }
                 }
-                self.release_indexed_elements();
+                self.indexed_elements.set(core::ptr::null_mut());
             }
 
             // Set the array_like_size on the dictionary
             dictionary.set_array_like_size(self.indexed_array_like_size() as usize);
 
-            self.set_indexed_dictionary_pointer(Box::into_raw(Box::new(GcRefCell::new(dictionary))));
+            self.set_indexed_dictionary(dictionary);
             self.indexed_storage_kind.set(IndexedStorageKind::Dictionary);
         });
     }
@@ -4166,30 +4019,26 @@ impl Object {
     fn transition_to_dense(&self, kind: IndexedStorageKind) {
         assert!(matches!(kind, IndexedStorageKind::Packed | IndexedStorageKind::Holey));
         let elements = self.allocate_indexed_elements(self.indexed_array_like_size());
-        for (&index, element) in self.indexed_dictionary().borrow().sparse_elements() {
+        self.indexed_dictionary().for_each(|index, element| {
             // SAFETY: Every index of the dictionary is below its array-like size, the size of the new buffer.
             unsafe { elements.add(index as usize).write(element.value) };
-        }
+        });
 
         self.free_indexed_elements_dictionary();
         self.adopt_indexed_elements(elements);
         self.indexed_storage_kind.set(kind);
     }
 
+    /// Forgets the object's dictionary, which is collected once nothing else holds it.
     fn free_indexed_elements_dictionary(&self) {
-        let dictionary = if self.is_ecmascript_function_object() {
+        if self.is_ecmascript_function_object() {
             self.vm()
                 .function_indexed_dictionaries
                 .borrow_mut()
-                .remove(&core::ptr::from_ref(self).addr())
-                .unwrap_or(core::ptr::null_mut())
-        } else {
-            self.indexed_elements.replace(core::ptr::null_mut()).cast()
-        };
-        if !dictionary.is_null() {
-            // SAFETY: The pointer came from Box::into_raw in transition_to_dictionary(), and is gone from the object.
-            drop(unsafe { Box::from_raw(dictionary) });
+                .remove(&Gc::from_ref(self));
+            return;
         }
+        self.indexed_elements.set(core::ptr::null_mut());
     }
 
     pub fn indexed_get(&self, index: u32) -> Option<ValueAndAttributes> {
@@ -4214,16 +4063,16 @@ impl Object {
                 }
                 Some(ValueAndAttributes::new(value, DEFAULT_ATTRIBUTES))
             }
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().borrow().get(index),
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().get(index),
         }
     }
 
     #[cold]
     fn indexed_put_into_dictionary(&self, index: u32, value: Value, attributes: PropertyAttributes) {
         let promote = {
-            let mut dictionary = self.indexed_dictionary().borrow_mut(self.vm());
+            let dictionary = self.indexed_dictionary();
             let old_size = dictionary.size();
-            dictionary.put(index, value, attributes);
+            dictionary.put(self.vm(), index, value, attributes);
             let length = dictionary.array_like_size();
             self.indexed_array_like_size.set(length as u32);
             // NB: Promote once the elements are dense enough. Only scan
@@ -4234,10 +4083,7 @@ impl Object {
             let becoming_packed = old_size < length && dictionary.size() == length;
             if !self.is_ecmascript_function_object()
                 && (becoming_dense || becoming_packed)
-                && dictionary
-                    .sparse_elements()
-                    .values()
-                    .all(|element| element.attributes == DEFAULT_ATTRIBUTES)
+                && dictionary.all_have_default_attributes()
             {
                 Some(if dictionary.size() == length {
                     IndexedStorageKind::Packed
@@ -4298,8 +4144,8 @@ impl Object {
     }
 
     fn indexed_put_dictionary_and_update_size(&self, index: u32, value: Value, attributes: PropertyAttributes) {
-        let mut dictionary = self.indexed_dictionary().borrow_mut(self.vm());
-        dictionary.put(index, value, attributes);
+        let dictionary = self.indexed_dictionary();
+        dictionary.put(self.vm(), index, value, attributes);
         self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
     }
 
@@ -4397,7 +4243,7 @@ impl Object {
                     && index < self.indexed_elements_capacity()
                     && !self.indexed_element(index).is_empty()
             }
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().borrow().has_index(index),
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().has_index(index),
         }
     }
 
@@ -4419,7 +4265,7 @@ impl Object {
                 }
                 self.set_indexed_element(index, Value::EMPTY);
             }
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().borrow_mut(self.vm()).remove(index),
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().remove(index),
         }
     }
 
@@ -4429,7 +4275,7 @@ impl Object {
         }
 
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
-            let mut dictionary = self.indexed_dictionary().borrow_mut(self.vm());
+            let dictionary = self.indexed_dictionary();
             let result = dictionary.set_array_like_size(new_size);
             self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
             return result;
@@ -4530,8 +4376,8 @@ impl Object {
 
     pub fn indexed_take_first(&self) -> ValueAndAttributes {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
-            let mut dictionary = self.indexed_dictionary().borrow_mut(self.vm());
-            let result = dictionary.take_first();
+            let dictionary = self.indexed_dictionary();
+            let result = dictionary.take_first(self.vm());
             self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
             return result;
         }
@@ -4565,7 +4411,7 @@ impl Object {
 
     pub fn indexed_take_last(&self) -> ValueAndAttributes {
         if self.indexed_storage_kind() == IndexedStorageKind::Dictionary {
-            let mut dictionary = self.indexed_dictionary().borrow_mut(self.vm());
+            let dictionary = self.indexed_dictionary();
             let result = dictionary.take_last();
             self.indexed_array_like_size.set(dictionary.array_like_size() as u32);
             return result;
@@ -4597,7 +4443,7 @@ impl Object {
             IndexedStorageKind::Holey => (0..self.indexed_packed_element_count())
                 .filter(|index| !self.indexed_element(*index).is_empty())
                 .count(),
-            IndexedStorageKind::Dictionary => self.indexed_dictionary().borrow().size(),
+            IndexedStorageKind::Dictionary => self.indexed_dictionary().size(),
         }
     }
 
@@ -4609,21 +4455,16 @@ impl Object {
                 .filter(|index| !self.indexed_element(*index).is_empty())
                 .collect(),
             IndexedStorageKind::Dictionary => {
-                let mut indices: Vec<u32> = self
-                    .indexed_dictionary()
-                    .borrow()
-                    .sparse_elements()
-                    .keys()
-                    .copied()
-                    .collect();
+                let mut indices = Vec::with_capacity(self.indexed_dictionary().size());
+                self.indexed_dictionary().for_each(|index, _| indices.push(index));
                 indices.sort_unstable();
                 indices
             }
         }
     }
 
-    /// Calls `callback` with the value of every element, in index order unless the storage is a dictionary. A
-    /// dictionary stays borrowed meanwhile, so the callback must not change the object's indexed properties.
+    /// Calls `callback` with the value of every element, in index order unless the storage is a dictionary. The callback
+    /// must not change the object's indexed properties, or it may see some elements twice and others not at all.
     pub fn indexed_for_each_value(&self, mut callback: impl FnMut(Value)) {
         match self.indexed_storage_kind() {
             IndexedStorageKind::None => {}
@@ -4641,9 +4482,7 @@ impl Object {
                 }
             }
             IndexedStorageKind::Dictionary => {
-                for element in self.indexed_dictionary().borrow().sparse_elements().values() {
-                    callback(element.value);
-                }
+                self.indexed_dictionary().for_each(|_, element| callback(element.value));
             }
         }
     }

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ak::waiter_list::AgentWaiter;
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
+use libgc_api::capi::{self, GCVisitor};
 
 use super::dispatch_tables::VmDispatchTables;
 use super::interpreter_stack::InterpreterStackMemory;
@@ -31,15 +32,15 @@ use crate::bytecode::property_access::Strict;
 use crate::debugger::Debugger;
 use crate::embedding::hooks::Embedder;
 use crate::embedding::host::registry::HostClassRegistry;
-use crate::gc::capi::{self, GCVisitor};
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
+use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::heap::Heap;
 use crate::gc::heap_function::HeapFunction;
 use crate::gc::root::{MarkedVec, Root, RootSet};
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::gc::weak_container::WeakContainer;
 use crate::jit::code::INLINED_CALL_SITE_BIT;
 use crate::jit::options::Options as JitOptions;
@@ -74,6 +75,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_prototype::NativeFunctionSourceSyntax;
+use crate::runtime::indexed_properties::IndexedDictionary;
 use crate::runtime::job_callback::{JobCallback, call_job_callback, make_job_callback};
 use crate::runtime::json_object::JsonStringifyCache;
 use crate::runtime::json_text_parser::JsonParseCache;
@@ -81,7 +83,7 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{IndexedDictionary, IntrinsicAccessor};
+use crate::runtime::object::IntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
 use crate::runtime::property_key::PropertyKey;
@@ -116,16 +118,104 @@ pub enum CompilationType {
     Timer,
 }
 
+/// Backing memory for `Vm`'s native function table, mapped anonymously on Unix so unused entries do not fault in pages.
+struct NativeFunctionTableMemory {
+    #[cfg(not(windows))]
+    entries: NonNull<NativeFunctionTableEntry>,
+    #[cfg(windows)]
+    entries: Box<[NativeFunctionTableEntry]>,
+}
+
+impl NativeFunctionTableMemory {
+    #[cfg(not(windows))]
+    const BYTE_SIZE: usize = NATIVE_FUNCTION_TABLE_CAPACITY * size_of::<NativeFunctionTableEntry>();
+
+    fn allocate() -> Self {
+        #[cfg(not(windows))]
+        {
+            // SAFETY: An anonymous private mapping is zero-initialized by the OS, which is a valid
+            // NativeFunctionTableEntry (no function and the first function type).
+            let memory = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    Self::BYTE_SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert!(memory != libc::MAP_FAILED, "mapping the native function table failed");
+            Self {
+                entries: NonNull::new(memory.cast()).expect("mapped native function table is non-null"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
+            let entries = unsafe {
+                Box::<[NativeFunctionTableEntry]>::new_zeroed_slice(NATIVE_FUNCTION_TABLE_CAPACITY).assume_init()
+            };
+            Self { entries }
+        }
+    }
+
+    fn as_ptr(&self) -> *const NativeFunctionTableEntry {
+        #[cfg(not(windows))]
+        {
+            self.entries.as_ptr()
+        }
+        #[cfg(windows)]
+        {
+            self.entries.as_ptr()
+        }
+    }
+
+    fn as_slice(&self) -> &[NativeFunctionTableEntry] {
+        #[cfg(not(windows))]
+        // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries for the life of `self`.
+        unsafe {
+            ak::slice_from_raw_parts(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+        }
+        #[cfg(windows)]
+        {
+            &self.entries
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [NativeFunctionTableEntry] {
+        #[cfg(not(windows))]
+        // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries and `&mut self` is exclusive.
+        unsafe {
+            ak::slice_from_raw_parts_mut(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+        }
+        #[cfg(windows)]
+        {
+            &mut self.entries
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for NativeFunctionTableMemory {
+    fn drop(&mut self) {
+        // SAFETY: `entries` was mapped with `mmap` of `Self::BYTE_SIZE` bytes in `allocate()`.
+        unsafe {
+            libc::munmap(self.entries.as_ptr().cast(), Self::BYTE_SIZE);
+        }
+    }
+}
+
 /// The intrinsic accessors of each object that still has any, by the object's address.
 pub type IntrinsicAccessorMap = HashMap<
-    usize,
+    Gc<Object>,
     HashMap<Utf16FlyString, IntrinsicAccessor, foldhash::fast::RandomState>,
     foldhash::fast::RandomState,
 >;
 
 /// The properties defined with Object::define_unimplemented_property, by the address of their object.
 pub type UnimplementedPropertyMap =
-    HashMap<usize, HashSet<Utf16FlyString, foldhash::fast::RandomState>, foldhash::fast::RandomState>;
+    HashMap<Gc<Object>, HashSet<Utf16FlyString, foldhash::fast::RandomState>, foldhash::fast::RandomState>;
 
 /// HostEnsureCanAddPrivateElement, which hosts that are web browsers may override.
 pub type HostEnsureCanAddPrivateElement = fn(&Vm, &Object) -> ThrowCompletionOr<()>;
@@ -510,7 +600,6 @@ fn key_concatenation_cache_index(lhs: u64, rhs: u64) -> usize {
     (((lhs >> 4) ^ (rhs >> 4).wrapping_mul(33)) as usize) & (KEY_CONCATENATION_CACHE_SIZE - 1)
 }
 
-#[derive(Trace)]
 pub struct NumericStringCacheEntry {
     pub number: Cell<u64>,
     pub string: Cell<Option<Gc<PrimitiveString>>>,
@@ -581,15 +670,15 @@ pub struct Vm {
     execution_context_stack_storage: RefCell<Vec<ExecutionContextStackEntry>>,
     /// All NATIVE_FUNCTION_TABLE_CAPACITY entries, of which the first native_function_count are registered. The rest
     /// have no function.
-    native_function_table: RefCell<Box<[NativeFunctionTableEntry]>>,
+    native_function_table: RefCell<NativeFunctionTableMemory>,
     native_function_count: Cell<u32>,
     /// The index of each function in the native function table, by its address and type.
     native_function_indices: RefCell<HashMap<(usize, u32), u32>>,
-    /// The indexed property dictionaries of the ECMAScript function objects that have one, by address. Those objects
-    /// have no pointer to their indexed elements (see `EcmascriptFunctionFields`), and hardly any of them has indexed
-    /// properties. The objects trace and free their dictionaries.
+    /// The indexed property dictionaries of the ECMAScript function objects that have one. Those objects have no
+    /// pointer to their indexed elements (see `EcmascriptFunctionFields`), and hardly any of them has indexed
+    /// properties. The objects trace their dictionary cells.
     pub(crate) function_indexed_dictionaries:
-        RefCell<HashMap<usize, *mut IndexedDictionary, foldhash::fast::RandomState>>,
+        RefCell<HashMap<Gc<Object>, Gc<IndexedDictionary>, foldhash::fast::RandomState>>,
     roots: RootSet,
 
     pub names: CommonPropertyNames,
@@ -729,10 +818,7 @@ impl Vm {
         let heap_region_base = capi::gc_heap_region_base();
         let primitive_storage_cage_base = crate::runtime::array_buffer::primitive_storage_cage_base();
         let interpreter_stack_memory = InterpreterStackMemory::allocate();
-        // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
-        let native_function_table = unsafe {
-            Box::<[NativeFunctionTableEntry]>::new_zeroed_slice(NATIVE_FUNCTION_TABLE_CAPACITY).assume_init()
-        };
+        let native_function_table = NativeFunctionTableMemory::allocate();
         #[cfg_attr(
             ladybird_gc_lints,
             expect(
@@ -961,6 +1047,7 @@ impl Vm {
         &self.head.interpreter_stack
     }
 
+    #[inline]
     pub fn running_execution_context(&self) -> Option<NonNull<ExecutionContext>> {
         NonNull::new(self.head.running_execution_context.get())
     }
@@ -1335,15 +1422,25 @@ impl Vm {
         &self.roots
     }
 
-    fn gather_roots(&self, visitor: &mut Visitor) {
+    fn gather_roots<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.code_flushing.begin_pass(self);
         self.jit.trace(visitor);
         self.trace_embedded_cells_of_running_jit_code(visitor);
+        // SAFETY: The execution contexts stay where they are until the collection is over: no code runs during it.
+        let outlives_the_collection = |context: &ExecutionContext| unsafe { &*core::ptr::from_ref(context) };
         self.for_each_execution_context_top_to_bottom(|context| {
-            context.trace(visitor);
+            outlives_the_collection(context).trace(visitor);
             ControlFlow::Continue(())
         });
-        for saved_stack in self.saved_execution_context_stacks.borrow().iter() {
+        // SAFETY: Nothing writes the saved stacks, the debugger or the last throw while a collection traces them.
+        let (saved_execution_context_stacks, debugger, last_throw) = unsafe {
+            (
+                ref_cell_for_trace(&self.saved_execution_context_stacks),
+                ref_cell_for_trace(&self.debugger),
+                ref_cell_for_trace(&self.last_throw),
+            )
+        };
+        for saved_stack in saved_execution_context_stacks {
             for_each_execution_context_top_to_bottom_of(
                 saved_stack.length,
                 |index| {
@@ -1355,7 +1452,7 @@ impl Vm {
                 },
                 saved_stack.running_execution_context,
                 |context| {
-                    context.trace(visitor);
+                    outlives_the_collection(context).trace(visitor);
                     ControlFlow::Continue(())
                 },
             );
@@ -1365,8 +1462,6 @@ impl Vm {
         self.empty_string.trace(visitor);
         self.empty_realm.trace(visitor);
         self.single_ascii_character_strings.trace(visitor);
-        self.numeric_string_cache.trace(visitor);
-        self.large_numeric_string_cache.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
         self.cached_strings.trace(visitor);
@@ -1377,10 +1472,10 @@ impl Vm {
         self.job_queues.trace(visitor);
         self.loaded_modules.trace(visitor);
         self.finalization_registries_with_dead_cells.trace(visitor);
-        if let Some(debugger) = self.debugger.borrow().as_ref() {
+        if let Some(debugger) = debugger {
             debugger.trace(visitor);
         }
-        if let Some(throw_site) = self.last_throw.borrow().as_ref() {
+        if let Some(throw_site) = last_throw {
             throw_site.value.trace(visitor);
         }
     }
@@ -1476,20 +1571,34 @@ impl Vm {
         }
     }
 
-    /// Forgets the intrinsic accessors and unimplemented properties of objects that died in this collection.
+    /// Forgets the intrinsic accessors and unimplemented properties of objects that died in this collection. The maps
+    /// are keyed by the identity of the objects, which moves do not change, and a collection that moves an object
+    /// rewrites its key.
     fn remove_dead_objects_from_intrinsic_accessors_and_unimplemented_properties(&self, sweep: &Sweep<'_>) {
-        let is_live = |object: usize| {
-            // SAFETY: The maps only hold objects that were live when their entries were added, and a dead object is
-            //         intact until the sweep that follows this callback.
-            let object = unsafe { Gc::from_non_null(NonNull::new_unchecked(object as *mut Object)) };
-            !sweep.is_dead(object)
-        };
-        self.intrinsic_accessors
-            .borrow_mut()
-            .retain(|&object, _| is_live(object));
-        self.unimplemented_properties
-            .borrow_mut()
-            .retain(|&object, _| is_live(object));
+        let mut intrinsic_accessors = self.intrinsic_accessors.borrow_mut();
+        let mut unimplemented_properties = self.unimplemented_properties.borrow_mut();
+        intrinsic_accessors.retain(|object, _| !sweep.is_dead(*object));
+        unimplemented_properties.retain(|object, _| !sweep.is_dead(*object));
+        if sweep.moves_cells() {
+            for object in intrinsic_accessors.keys().chain(unimplemented_properties.keys()) {
+                // SAFETY: Only defining and reading the properties of objects changes the maps, which nothing does
+                //         until the collection is over.
+                unsafe { sweep.record_slot(object) };
+            }
+        }
+    }
+
+    /// Forgets the indexed dictionaries of functions that died in this collection. The map is keyed by the identity of
+    /// the functions, which moves do not change, and a collection that moves a function rewrites its key.
+    fn remove_dead_functions_from_indexed_dictionaries(&self, sweep: &Sweep<'_>) {
+        let mut dictionaries = self.function_indexed_dictionaries.borrow_mut();
+        dictionaries.retain(|function, _| !sweep.is_dead(*function));
+        if sweep.moves_cells() {
+            for function in dictionaries.keys() {
+                // SAFETY: Only the functions change the map, which nothing runs until the collection is over.
+                unsafe { sweep.record_slot(function) };
+            }
+        }
     }
 
     pub fn intrinsic_accessors(&self) -> &RefCell<IntrinsicAccessorMap> {
@@ -1745,6 +1854,22 @@ impl Vm {
             }
         }
         drop(interned_strings);
+        // NB: The numeric string caches hold their strings weakly, rather than as roots, which would keep every string
+        //     they ever made where it is.
+        let moves_cells = sweep.moves_cells();
+        let slots = self
+            .numeric_string_cache
+            .iter()
+            .chain(self.large_numeric_string_cache.iter().map(|entry| &entry.string));
+        for slot in slots {
+            if slot.get().is_some_and(|string| sweep.is_dead(string)) {
+                slot.set(None);
+            } else if moves_cells {
+                // SAFETY: Only making a numeric string changes the caches, which nothing does until the collection is
+                //         over.
+                unsafe { sweep.record_optional_slot(slot) };
+            }
+        }
         self.characters_to_atom_cache
             .borrow_mut()
             .fill_with(CharactersToAtomCacheEntry::default);
@@ -1768,12 +1893,30 @@ impl Vm {
             idle_collection_count.set(idle_collection_count.get().saturating_add(1));
             true
         });
+        // NB: The list and the JIT entry table keep the executables by address, without visiting them, so a collection
+        //     that moves executables rewrites the addresses of those that survived.
+        if sweep.moves_cells() {
+            for executable in self.executables.borrow().iter() {
+                // SAFETY: Only creating an executable changes the list, which nothing does until the collection is
+                //         over, and the executable survived.
+                unsafe { sweep.record_slot(executable) };
+                executable.record_jit_entry_slot_owner(self, sweep);
+            }
+        }
         self.static_property_lookup_caches.remove_dead_entries(sweep);
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
         self.construct_shape_cache.remove_dead_entries(sweep);
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
+    }
+
+    /// Calls `f` with every executable of the VM, which must not make or drop any meanwhile.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn for_each_executable(&self, mut f: impl FnMut(Gc<Executable>)) {
+        for executable in self.executables.borrow().iter() {
+            f(*executable);
+        }
     }
 
     /// Has the JIT code that idled long enough in this collection flushed once the collection is over.
@@ -2246,7 +2389,7 @@ impl Vm {
             (index as usize) < NATIVE_FUNCTION_TABLE_CAPACITY,
             "the native function table is full"
         );
-        self.native_function_table.borrow_mut()[index as usize] = entry;
+        self.native_function_table.borrow_mut().as_mut_slice()[index as usize] = entry;
         self.native_function_count.set(index + 1);
         self.native_function_indices.borrow_mut().insert(key, index);
         index
@@ -2254,7 +2397,7 @@ impl Vm {
 
     pub fn native_function(&self, index: u32, expected_type: NativeFunctionType) -> RawNativeFunctionPointer {
         let table = self.native_function_table.borrow();
-        let entry = &table[(index & NATIVE_FUNCTION_TABLE_INDEX_MASK) as usize];
+        let entry = &table.as_slice()[(index & NATIVE_FUNCTION_TABLE_INDEX_MASK) as usize];
         assert!(entry.function_type == expected_type);
         assert!(entry.function.is_some());
         entry.function
@@ -2323,6 +2466,7 @@ impl Vm {
         unsafe { &*capi::gc_cell_heap_context(core::ptr::from_ref(cell).cast()).cast::<Vm>() }
     }
 
+    #[inline]
     pub(crate) fn running_execution_context_ref(&self) -> &ExecutionContext {
         self.running_execution_context_if_any()
             .expect("there is a running execution context")
@@ -2332,6 +2476,7 @@ impl Vm {
     ///
     /// NB: Callers that deallocate the running frame keep using running_execution_context(), since the reference
     ///     would outlive the frame.
+    #[inline]
     pub(crate) fn running_execution_context_if_any(&self) -> Option<&ExecutionContext> {
         // SAFETY: The running execution context is live while it runs, which outlasts any use of this reference by
         // the code running in it.
@@ -2340,14 +2485,17 @@ impl Vm {
     }
 
     /// The number of arguments the running execution context has slots for.
+    #[inline]
     pub fn argument_count(&self) -> usize {
         self.running_execution_context_ref().argument_count.get() as usize
     }
 
+    #[inline]
     pub fn argument(&self, index: usize) -> Value {
         self.running_execution_context_ref().argument(index)
     }
 
+    #[inline]
     pub fn this_value(&self) -> Value {
         let this_value = self.running_execution_context_ref().this_value.get();
         assert!(!this_value.is_empty(), "the running execution context has a this value");
@@ -2543,7 +2691,7 @@ impl Drop for Vm {
 // SAFETY: gather_roots() visits the VM's roots. The caches it skips are weak, and the VM clears them of dead cells after
 // each collection.
 unsafe impl Trace for Vm {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.gather_roots(visitor);
     }
 }
@@ -2576,6 +2724,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     vm.remove_dead_cells_from_property_lookup_caches(&sweep);
     vm.clear_idle_collection_counts_of_running_executables();
     vm.remove_dead_objects_from_intrinsic_accessors_and_unimplemented_properties(&sweep);
+    vm.remove_dead_functions_from_indexed_dictionaries(&sweep);
     if let Some(debugger) = vm.debugger() {
         debugger.remove_dead_executables(&sweep);
     }

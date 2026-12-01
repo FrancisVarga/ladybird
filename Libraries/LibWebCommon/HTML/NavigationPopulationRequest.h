@@ -58,6 +58,8 @@ struct NavigationPopulationRequest {
     Bindings::NavigationHistoryBehavior history_handling;
     UserNavigationInvolvement user_involvement;
     Utf16String navigation_id;
+    // navTimingType: "navigate" for a navigation, and what step 12.8.1 of apply the history step chose for a traversal.
+    Bindings::NavigationTimingType navigation_timing_type;
 };
 
 // The result of running population through step 4. The UI process applies the redirect
@@ -72,6 +74,8 @@ struct NavigationPopulationResult {
     Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status {};
     // The origin the UI process gives a document created for inline content in place of the response.
     Optional<URL::Origin> inline_content_origin {};
+    // The origin the UI process gives the PDF viewer, if the process creating the document shows the response in it.
+    Optional<URL::Origin> pdf_viewer_origin {};
     Optional<CrossProcessId> document_id {};
 };
 

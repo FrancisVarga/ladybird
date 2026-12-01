@@ -35,6 +35,12 @@ static Media::CodedFrame coded_frame_at(u64 seconds, Optional<ReadonlyBytes> new
 
 // Frames at 60 fps whose timestamps are rounded to whole milliseconds while their duration isn't, as in a WebM stream,
 // with a keyframe every 120 frames.
+// A reader always seeks before its first read.
+static void seek_to_start(NonnullRefPtr<Media::MediaSourceExtensions::SourceBufferDemuxer> const& demuxer, Media::Track const& track)
+{
+    MUST(demuxer->seek_to_most_recent_keyframe(track, AK::Duration::zero(), Media::DemuxerSeekOptions::None));
+}
+
 static AK::Duration rounded_frame_start(i64 index)
 {
     return AK::Duration::from_milliseconds((index * 1000 + 30) / 60);
@@ -86,6 +92,7 @@ TEST_CASE(crossing_into_a_run_with_an_unchanged_configuration_does_not_resend_it
     demuxer->add_coded_frame(track, coded_frame_at(4));
     demuxer->add_coded_frame(track, coded_frame_at(5));
 
+    seek_to_start(demuxer, track);
     auto first = MUST(demuxer->get_next_sample_for_track(track));
     EXPECT_EQ(first.presentation_timestamp(), AK::Duration::zero());
     EXPECT_EQ(first.new_codec_configuration(), initial_configuration.span());
@@ -109,6 +116,7 @@ TEST_CASE(crossing_into_a_run_with_a_changed_configuration_sends_it)
     demuxer->add_coded_frame(track, coded_frame_at(4, changed_configuration.span()));
     demuxer->add_coded_frame(track, coded_frame_at(5));
 
+    seek_to_start(demuxer, track);
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).new_codec_configuration(), initial_configuration.span());
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).presentation_timestamp(), AK::Duration::from_seconds(1));
 
@@ -127,6 +135,7 @@ TEST_CASE(seeking_within_one_configuration_does_not_resend_it)
     for (u64 second = 1; second < 4; second++)
         demuxer->add_coded_frame(track, coded_frame_at(second));
 
+    seek_to_start(demuxer, track);
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).new_codec_configuration(), initial_configuration.span());
 
     MUST(demuxer->seek_to_most_recent_keyframe(track, AK::Duration::from_milliseconds(2'500), Media::DemuxerSeekOptions::None));
@@ -146,6 +155,7 @@ TEST_CASE(seeking_onto_a_run_head_does_not_resend_its_configuration)
     demuxer->add_coded_frame(track, coded_frame_at(4));
     demuxer->add_coded_frame(track, coded_frame_at(5));
 
+    seek_to_start(demuxer, track);
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).new_codec_configuration(), initial_configuration.span());
 
     MUST(demuxer->seek_to_most_recent_keyframe(track, AK::Duration::from_milliseconds(4'500), Media::DemuxerSeekOptions::None));
@@ -181,6 +191,7 @@ TEST_CASE(seeking_with_need_codec_configuration_resends_an_unchanged_configurati
     for (u64 second = 1; second < 4; second++)
         demuxer->add_coded_frame(track, coded_frame_at(second));
 
+    seek_to_start(demuxer, track);
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).new_codec_configuration(), initial_configuration.span());
 
     MUST(demuxer->seek_to_most_recent_keyframe(track, AK::Duration::from_milliseconds(2'500), Media::DemuxerSeekOptions::NeedCodecConfiguration));
@@ -201,6 +212,7 @@ TEST_CASE(evicting_the_first_frame_of_a_run_preserves_its_configuration)
 
     demuxer->take_earliest_groups(track, 1);
 
+    seek_to_start(demuxer, track);
     auto sample = MUST(demuxer->get_next_sample_for_track(track));
     EXPECT_EQ(sample.presentation_timestamp(), AK::Duration::from_seconds(1));
     EXPECT_EQ(sample.new_codec_configuration(), initial_configuration.span());
@@ -253,6 +265,71 @@ TEST_CASE(evictable_bytes_leave_out_the_configuration_that_eviction_moves_forwar
     EXPECT_EQ(demuxer->take_earliest_groups(track, evictable_groups.size()), evictable_bytes);
 }
 
+// The renderer relies on a count made at an earlier position never exceeding what eviction can free at a later one.
+TEST_CASE(evictable_bytes_never_shrink_as_the_position_advances)
+{
+    Media::Track track { Media::TrackType::Video, 1, Media::Track::Kind::Main, {}, {} };
+    Array<u8, 100> initial_configuration {};
+    Array<u8, 50> changed_configuration {};
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+
+    demuxer->add_coded_frame(track, coded_frame_at(0, initial_configuration.span()));
+    for (u64 seconds = 1; seconds <= 5; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+    demuxer->add_coded_frame(track, coded_frame_at(10, changed_configuration.span()));
+    for (u64 seconds = 11; seconds <= 13; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+
+    size_t previous_evictable_bytes = 0;
+    for (i64 milliseconds = 0; milliseconds <= 15'000; milliseconds += 250) {
+        auto evictable_bytes = demuxer->evictable_bytes_when_taking_all_earliest_frames(track, AK::Duration::from_milliseconds(milliseconds));
+        EXPECT(evictable_bytes >= previous_evictable_bytes);
+        previous_evictable_bytes = evictable_bytes;
+    }
+    EXPECT(previous_evictable_bytes > 0);
+}
+
+TEST_CASE(a_reader_seeking_to_the_position_leaves_the_evictable_bytes_unchanged)
+{
+    Media::Track track { Media::TrackType::Video, 1, Media::Track::Kind::Main, {}, {} };
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+    for (u64 seconds = 0; seconds <= 3; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+    for (u64 seconds = 5; seconds <= 7; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+
+    // The position lies in a hole narrow enough that a seek to it plays from the frame at 3 seconds, before the hole.
+    auto current_time = AK::Duration::from_milliseconds(4'500);
+    auto evictable_bytes_without_a_reader = demuxer->evictable_bytes_when_taking_all_earliest_frames(track, current_time);
+    EXPECT_EQ(evictable_bytes_without_a_reader, 3 * (frame_storage + 1));
+
+    MUST(demuxer->seek_to_most_recent_keyframe(track, current_time, Media::DemuxerSeekOptions::None));
+    EXPECT_EQ(demuxer->evictable_bytes_when_taking_all_earliest_frames(track, current_time), evictable_bytes_without_a_reader);
+}
+
+TEST_CASE(a_forward_seek_within_a_hole_leaves_the_evictable_bytes_unchanged)
+{
+    Media::Track track { Media::TrackType::Video, 1, Media::Track::Kind::Main, {}, {} };
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+    for (u64 seconds = 0; seconds <= 3; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+    for (u64 seconds = 5; seconds <= 7; seconds++)
+        demuxer->add_coded_frame(track, coded_frame_at(seconds));
+
+    // The reader has already crossed the hole, so its cursor lies ahead of the position within the hole.
+    seek_to_start(demuxer, track);
+    for (u64 seconds : { 0u, 1u, 2u, 3u, 5u })
+        EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).presentation_timestamp(), AK::Duration::from_seconds(seconds));
+
+    auto evictable_bytes_before_the_seek = demuxer->evictable_bytes_when_taking_all_earliest_frames(track, AK::Duration::from_milliseconds(4'200));
+    EXPECT_EQ(evictable_bytes_before_the_seek, 3 * (frame_storage + 1));
+
+    // A seek further into the hole plays from the frame at 3 seconds again, which eviction must not have counted.
+    auto seek_target = AK::Duration::from_milliseconds(4'500);
+    MUST(demuxer->seek_to_most_recent_keyframe(track, seek_target, Media::DemuxerSeekOptions::None));
+    EXPECT_EQ(demuxer->evictable_bytes_when_taking_all_earliest_frames(track, seek_target), evictable_bytes_before_the_seek);
+}
+
 // Removing the run that the cursor sits in leaves it with no position to jump from, so a later removal that
 // would otherwise displace it must not discard that.
 TEST_CASE(a_pending_reanchor_outranks_a_later_jump)
@@ -266,6 +343,7 @@ TEST_CASE(a_pending_reanchor_outranks_a_later_jump)
     for (u64 second = 4; second < 7; second++)
         demuxer->add_coded_frame(track, coded_frame_at(second));
 
+    seek_to_start(demuxer, track);
     EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).presentation_timestamp(), AK::Duration::zero());
 
     // The cursor's own run disappears, so it has to be reanchored to where playback had reached.
@@ -314,6 +392,7 @@ TEST_CASE(a_track_stops_where_another_tracks_data_ends)
     EXPECT_EQ(buffered.size(), 1u);
     EXPECT_EQ(buffered[0].end, AK::Duration::from_seconds(3));
 
+    seek_to_start(demuxer, video_track);
     for (u64 second = 0; second < 3; second++)
         EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(video_track)).presentation_timestamp(), AK::Duration::from_seconds(second));
 
@@ -597,6 +676,7 @@ TEST_CASE(the_end_of_the_stream_lets_the_longer_track_play_out)
     EXPECT_EQ(buffered.size(), 1u);
     EXPECT_EQ(buffered[0].end, AK::Duration::from_seconds(6));
 
+    seek_to_start(demuxer, video_track);
     for (u64 second = 0; second < 6; second++)
         EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(video_track)).presentation_timestamp(), AK::Duration::from_seconds(second));
     auto end_of_stream = demuxer->get_next_sample_for_track(video_track);
@@ -637,6 +717,7 @@ TEST_CASE(replacing_frames_at_the_cursor_continues_reading_from_the_replacement)
 
     for (u64 second = 0; second < 10; second++)
         demuxer->add_coded_frame(track, frame_from_source_at('A', second));
+    seek_to_start(demuxer, track);
     for (u64 second = 0; second < 3; second++)
         expect_next_sample(*demuxer, track, 'A', second);
 
@@ -655,6 +736,7 @@ TEST_CASE(replacing_a_frame_in_the_cursors_group_of_pictures_reads_the_group_aga
 
     for (u64 second = 0; second < 9; second++)
         demuxer->add_coded_frame(track, frame_from_source_at('A', second, second % 3 == 0 ? Media::FrameFlags::Keyframe : Media::FrameFlags::None));
+    seek_to_start(demuxer, track);
     expect_next_sample(*demuxer, track, 'A', 0);
     expect_next_sample(*demuxer, track, 'A', 1);
 
@@ -673,6 +755,7 @@ TEST_CASE(replacing_a_later_group_of_pictures_does_not_move_the_cursor)
 
     for (u64 second = 0; second < 9; second++)
         demuxer->add_coded_frame(track, frame_from_source_at('A', second, second % 3 == 0 ? Media::FrameFlags::Keyframe : Media::FrameFlags::None));
+    seek_to_start(demuxer, track);
     expect_next_sample(*demuxer, track, 'A', 0);
     expect_next_sample(*demuxer, track, 'A', 1);
 
@@ -710,6 +793,7 @@ TEST_CASE(replacing_delivered_frames_reports_their_ranges_as_invalidated)
 
     for (u64 second = 0; second < 10; second++)
         demuxer->add_coded_frame(track, frame_from_source_at('A', second));
+    seek_to_start(demuxer, track);
     for (u64 second = 0; second < 5; second++)
         expect_next_sample(*demuxer, track, 'A', second);
 
@@ -740,6 +824,7 @@ TEST_CASE(reordered_frames_delivered_earlier_are_reported_as_invalidated)
     demuxer->add_coded_frame(track, frame(3, 1, Media::FrameFlags::None));
     demuxer->add_coded_frame(track, frame(1, 2, Media::FrameFlags::None));
     demuxer->add_coded_frame(track, frame(2, 3, Media::FrameFlags::None));
+    seek_to_start(demuxer, track);
     for (u64 presentation : { 0u, 3u, 1u })
         EXPECT_EQ(MUST(demuxer->get_next_sample_for_track(track)).presentation_timestamp(), AK::Duration::from_seconds(presentation));
 
@@ -757,6 +842,7 @@ TEST_CASE(a_seek_forgets_what_was_delivered)
 
     for (u64 second = 0; second < 10; second++)
         demuxer->add_coded_frame(track, frame_from_source_at('A', second));
+    seek_to_start(demuxer, track);
     for (u64 second = 0; second < 5; second++)
         expect_next_sample(*demuxer, track, 'A', second);
 
@@ -774,6 +860,7 @@ TEST_CASE(retracting_a_delivered_end_of_stream_reports_what_follows_as_invalidat
 
     demuxer->add_coded_frame(track, frame_from_source_at('A', 0));
     demuxer->set_reached_end_of_stream();
+    seek_to_start(demuxer, track);
     expect_next_sample(*demuxer, track, 'A', 0);
 
     // Until a read reports the end, nothing that was delivered depends on it.

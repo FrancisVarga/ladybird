@@ -10,26 +10,33 @@ from typing import Optional
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 THIS_SCRIPT = pathlib.Path(__file__).resolve().relative_to(REPO_ROOT)
 LIBRARIES_ROOT = pathlib.Path("Libraries")
-ENGINE_ROOT = LIBRARIES_ROOT / "LibWeb/Fetch/Engine"
+ENGINE_ROOT = LIBRARIES_ROOT / "LibFetch"
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 
 # The source tree directories whose headers the check follows.
 FOLLOWED_ROOTS = {"AK", "Libraries"}
-FORBIDDEN_PREFIXES = ("LibJS/", "LibGC/")
+FORBIDDEN_PREFIXES = ("LibJS/", "LibGC/", "LibWeb/")
 
-# Defines GC_HOLDS_NO_CELL_EDGES and nothing else.
+# Defines the macros that declare a type holds no cell edges, and the trait they specialize.
 ALLOWED_GC_HEADER = "LibGC/HoldsNoCellEdges.h"
 
-# The generated headers the engine reaches, which hold debug macros, export macros, a bindings enum, and IPC codec and
-# Rust FFI declarations.
+# The generated headers the engine reaches, which hold debug macros, export macros, the browser version, a bindings
+# enum, and IPC codec and Rust FFI declarations.
 GENERATED_HEADERS = {
     "AK/Debug.h",
+    "LibCore/BrowserVersion.h",
     "LibCore/Export.h",
+    "LibFetch/ContentBlockerRustFFI.h",
+    "LibHTTP/Cookie/CookieCodecs.h",
+    "LibTextCodec/Export.h",
     "LibURL/RustFFI.h",
-    "LibWeb/Export.h",
+    "LibFetch/Export.h",
+    "LibWebCommon/Bindings/PerformanceNavigationTiming.h",
     "LibWebCommon/Bindings/SecurityPolicyViolationEvent.h",
     "LibWebCommon/Export.h",
+    "LibWebCommon/MixedContent/ProhibitsMixedSecurityContextsCodecs.h",
     "LibWebCommon/UpgradeInsecureRequests/InsecureRequestsPolicyCodecs.h",
+    "LibWebCommon/WebDriver/BiDiCodecs.h",
 }
 
 CHECKED_SUFFIXES = {".cpp", ".h"}
@@ -100,7 +107,7 @@ def main() -> int:
 
     if forbidden:
         print(
-            f"{ENGINE_ROOT} must not include LibJS or LibGC, directly or through other headers, except "
+            f"{ENGINE_ROOT} must not include LibWeb, LibJS or LibGC, directly or through other headers, except "
             f"{ALLOWED_GC_HEADER}:",
             file=sys.stderr,
         )

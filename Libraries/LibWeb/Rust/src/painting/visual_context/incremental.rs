@@ -46,37 +46,85 @@ fn incremental_tree_requires_fresh_build(tree: &VisualContextTree, delta: &Visua
     delta.tombstoned_any_node && !tree.node_references_are_consistent()
 }
 
-/// Whether `slot` is inside the subtree of an SVG resource, where `known_to_be_outside` holds the boxes an earlier
-/// call found outside of every one.
-fn box_is_inside_svg_resource_subtree(
-    layout_arena: &impl PaintableRowsRead,
-    slot: NodeSlotId,
-    known_to_be_outside: &mut HashSet<NodeSlotId>,
-) -> bool {
-    let mut node = Some(slot);
-    while let Some(current) = node {
-        if known_to_be_outside.contains(&current) {
-            break;
+/// What the visual contexts take from the SVG resource a box is inside of.
+///
+/// A resource box hangs under the box that references it, and the update does not reach the content of a resource:
+/// the nodes of the referencing box are all that depend on that content.
+#[derive(Clone, Copy)]
+enum SvgResourceUser {
+    /// The box that references the resource, whose nodes are made from the content of a mask or a clip path.
+    Box(NodeSlotId),
+    /// No node is made from the content of a pattern.
+    NoNode,
+    Unknown,
+}
+
+/// Answers the user of the SVG resource a box is inside of, and remembers what the walks up from earlier boxes found.
+#[derive(Default)]
+struct SvgResourceUsers {
+    outside_every_resource: HashSet<NodeSlotId>,
+    inside_resource_of: HashMap<NodeSlotId, SvgResourceUser>,
+}
+
+impl SvgResourceUsers {
+    /// The user of the resource `slot` is inside of, or none when `slot` is inside of no resource.
+    fn of(&mut self, layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) -> Option<SvgResourceUser> {
+        let mut outermost_resource = None;
+        let mut known_user = None;
+        let mut node = Some(slot);
+        while let Some(current) = node {
+            if self.outside_every_resource.contains(&current) {
+                break;
+            }
+            if let Some(&user) = self.inside_resource_of.get(&current) {
+                known_user = Some(user);
+                break;
+            }
+            if matches!(
+                layout_arena.node_kind_if_live(current),
+                Some(NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox)
+            ) {
+                outermost_resource = Some(current);
+            }
+            node = layout_arena.node_parent_if_live(current);
         }
-        if matches!(
-            layout_arena.node_kind_if_live(current),
-            Some(NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox)
-        ) {
-            return true;
+        let end = node;
+        let user = known_user.or_else(|| outermost_resource.map(|resource| Self::user_of(layout_arena, resource)));
+        // NB: Every box from `slot` up to where the walk ended, or up to the outermost resource, has the same answer,
+        //     so a walk from a box below any of them ends there.
+        let mut node = Some(slot);
+        while node != end
+            && let Some(current) = node
+        {
+            match user {
+                Some(user) => {
+                    self.inside_resource_of.insert(current, user);
+                    if Some(current) == outermost_resource {
+                        break;
+                    }
+                }
+                None => {
+                    self.outside_every_resource.insert(current);
+                }
+            }
+            node = layout_arena.node_parent_if_live(current);
         }
-        node = layout_arena.node_parent_if_live(current);
+        user
     }
-    // NB: Every box from `slot` up to where the walk ended is outside too, so a walk from a box below any of them
-    //     ends there.
-    let end = node;
-    let mut node = Some(slot);
-    while node != end
-        && let Some(current) = node
-    {
-        known_to_be_outside.insert(current);
-        node = layout_arena.node_parent_if_live(current);
+
+    fn user_of(layout_arena: &impl PaintableRowsRead, resource: NodeSlotId) -> SvgResourceUser {
+        if layout_arena.node_kind_if_live(resource) == Some(NodeKind::SVGPatternBox) {
+            return SvgResourceUser::NoNode;
+        }
+        let mut ancestor = layout_arena.node_parent_if_live(resource);
+        while let Some(current) = ancestor {
+            if layout_arena.paintable_row_is_populated(current) {
+                return SvgResourceUser::Box(current);
+            }
+            ancestor = layout_arena.node_parent_if_live(current);
+        }
+        SvgResourceUser::Unknown
     }
-    false
 }
 
 #[derive(Default)]
@@ -92,13 +140,29 @@ fn expand_dirty_entries(
     offset_path_boxes: &crate::cow_map::CowSet<NodeSlotId>,
 ) -> Result<WorkPlan, VisualContextUpdateScope> {
     let mut work: HashMap<NodeSlotId, BoxDirtyBits> = HashMap::default();
-    let mut known_to_be_outside_svg_resources = HashSet::default();
+    let mut svg_resource_users = SvgResourceUsers::default();
+    // Whether `slot` is inside of an SVG resource, whose user is then dirty in its place.
+    let mut is_inside_svg_resource =
+        |work: &mut HashMap<NodeSlotId, BoxDirtyBits>, slot: NodeSlotId| -> Result<bool, VisualContextUpdateScope> {
+            match svg_resource_users.of(layout_arena, slot) {
+                None => Ok(false),
+                Some(SvgResourceUser::NoNode) => Ok(true),
+                Some(SvgResourceUser::Box(user)) => {
+                    work.entry(user)
+                        .or_default()
+                        .insert(VisualContextBoxDirtyKind::StyleStructuralChange);
+                    Ok(true)
+                }
+                Some(SvgResourceUser::Unknown) => Err(VisualContextUpdateScope::EveryBox),
+            }
+        };
     for (slot, bits) in dirty.boxes.iter() {
-        if !layout_arena.paintable_row_is_populated(*slot) {
+        // NB: A box that left the content of a resource changes it as much as one that stays.
+        if is_inside_svg_resource(&mut work, *slot)? {
             continue;
         }
-        if box_is_inside_svg_resource_subtree(layout_arena, *slot, &mut known_to_be_outside_svg_resources) {
-            return Err(VisualContextUpdateScope::EveryBox);
+        if !layout_arena.paintable_row_is_populated(*slot) {
+            continue;
         }
         let mut bits = *bits;
         if layout_arena.node_kind_if_live(*slot) == Some(NodeKind::SVGSVGBox) && !bits.is_value_only() {
@@ -108,6 +172,9 @@ fn expand_dirty_entries(
     }
     let mut revalidate_children_of = HashSet::default();
     for removed in &dirty.removed {
+        if is_inside_svg_resource(&mut work, removed.former_paint_parent)? {
+            continue;
+        }
         if layout_arena.paintable_row_is_populated(removed.former_paint_parent) {
             revalidate_children_of.insert(removed.former_paint_parent);
         }
@@ -437,9 +504,7 @@ fn box_keeps_no_node_whatever_its_geometry(layout_arena: &impl PaintableRowsRead
         return false;
     }
     layout_arena.with_committed_fragment_link(slot, |link| {
-        link.is_some_and(|link| {
-            link.placement.shown_as.facts.clip_decided_by_parent.is_none() && link.fragment.svg().is_none()
-        })
+        link.is_some_and(|link| link.placement.clip_decided_by_parent().is_none() && link.fragment.svg().is_none())
     })
 }
 
@@ -557,7 +622,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
 
     let viewport_output = layout_arena
         .paintable_visual_context_record(viewport)
-        .map(|record| record.output_for_descendants);
+        .map(|record| *record.output_for_descendants);
     let Some(viewport_output) = viewport_output else {
         return IncrementalUpdateResult::NeedsFullBuild(VisualContextUpdateScope::FreshTree);
     };
@@ -629,13 +694,13 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         } else {
             let record = layout_arena.paintable_visual_context_record(slot);
             let rebuild = work_bits.is_some_and(|bits| !bits.is_move_only())
-                || record.is_none_or(|record| record.inherited_input != input)
+                || record.is_none_or(|record| *record.inherited_input != input)
                 || (moved && record.is_some_and(|record| record.owns_geometry_dependent_nodes));
             // OPTIMIZATION: A relayout changes the geometry of most boxes of a document, and most of them own no node:
             //               a box like that whose style has its geometry give it none keeps what it has.
             let keeps_no_node = rebuild
                 && work_bits.is_some_and(|bits| bits.changes_geometry_only())
-                && record.is_some_and(|record| record.inherited_input == input)
+                && record.is_some_and(|record| *record.inherited_input == input)
                 && box_keeps_no_node_whatever_its_geometry(&*layout_arena, slot);
             (
                 rebuild,
@@ -658,7 +723,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
                 let existing_record = layout_arena.paintable_visual_context_record(slot);
                 (
                     existing_record.is_some(),
-                    existing_record.as_ref().map(|record| record.output_for_descendants),
+                    existing_record.as_ref().map(|record| *record.output_for_descendants),
                     existing_record.as_ref().map(|record| record.stacking_context),
                 )
             };
@@ -694,7 +759,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
                         && handles.spatial.is_empty()
                         && handles.clip_handles().next().is_none()
                         && handles.effects.is_empty()
-                        && assignment.record.output_for_descendants == record.output_for_descendants
+                        && assignment.record.output_for_descendants == *record.output_for_descendants
                         && assignment.accumulated_visual_context == data.accumulated_visual_context
                         && assignment.accumulated_visual_context_for_descendants
                             == data.accumulated_visual_context_for_descendants
@@ -798,7 +863,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         let visit_every_child = scope.rebuilds_every_box() || child_cascade.visits_every_child() || revalidate_children;
         if visit_every_child || plan.ancestors_of_work.contains(&slot) {
             let output_for_children = output_for_children.unwrap_or_else(|| {
-                layout_arena
+                *layout_arena
                     .paintable_visual_context_record(slot)
                     .expect("a box that was not rebuilt keeps its record")
                     .output_for_descendants
@@ -856,6 +921,7 @@ pub(crate) fn debug_assert_every_live_node_is_owned(
     if let Some(root_isolation_effect) = tree.root_isolation_effect {
         effect_is_owned[root_isolation_effect.0 as usize] = true;
     }
+    effect_is_owned[super::build::FIND_IN_PAGE_DIM_EFFECT.0 as usize] = true;
     fn claim(owned: &mut [bool], index: u32, kind: &str) {
         assert!(!owned[index as usize], "{kind} {index} is claimed twice");
         owned[index as usize] = true;

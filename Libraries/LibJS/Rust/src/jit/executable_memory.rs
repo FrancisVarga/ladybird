@@ -24,7 +24,7 @@ use libjs_jit::artifact::Patch;
 #[cfg(windows)]
 use ak::windows_code_memory;
 
-const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const CHUNK_SIZE: usize = 1024 * 1024;
 const ALLOCATION_ALIGNMENT: usize = 64;
 
 /// How much of the start of a chunk holds no code.
@@ -51,7 +51,9 @@ fn align_up(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// The key goes through glibc's wrappers of the protection key system calls, which musl lacks, so a musl build writes
+// JIT code with mprotect() instead.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod protection_key {
     use std::sync::OnceLock;
 
@@ -193,7 +195,7 @@ impl Chunk {
             let mut has_protection_key = false;
             // NB: With a protection key, the pages can be writable without any thread being able to write them, which
             //     makes writing code a per-thread register change instead of a page protection change.
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
             if let Some(key) = protection_key::key() {
                 // SAFETY: The chunk was just mapped with this size.
                 has_protection_key = unsafe {
@@ -251,7 +253,7 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
         }
     };
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     if chunk.has_protection_key {
         let key = protection_key::key().expect("a chunk with a protection key has one");
         protection_key::set_writable(key, true);
@@ -354,7 +356,7 @@ impl FreeBlock {
     }
 }
 
-/// A first-fit allocator over chunks that stay mapped until the allocator goes away. Free blocks are kept sorted by
+/// A first-fit allocator over chunks, which stay mapped while they hold code. Free blocks are kept sorted by
 /// address and coalesced within their chunk. Chunks that the kernel happened to map next to each other may differ in
 /// how their writes are protected (see `write_codes_in_chunk()`), so no block, and no allocation, spans two of them.
 #[derive(Default)]
@@ -390,7 +392,7 @@ impl CodeAllocator {
     fn free(&mut self, start: *mut u8, size: usize) {
         let size = align_up(size, ALLOCATION_ALIGNMENT);
         let chunk = self.chunk_index_of(start);
-        let index = self.free_blocks.partition_point(|block| block.start < start);
+        let mut index = self.free_blocks.partition_point(|block| block.start < start);
         self.free_blocks.insert(index, FreeBlock { start, size, chunk });
         let adjacent = |blocks: &[FreeBlock], first: usize| {
             blocks[first].end() == blocks[first + 1].start && blocks[first].chunk == blocks[first + 1].chunk
@@ -402,6 +404,23 @@ impl CodeAllocator {
         if index > 0 && adjacent(&self.free_blocks, index - 1) {
             self.free_blocks[index - 1].size += self.free_blocks[index].size;
             self.free_blocks.remove(index);
+            index -= 1;
+        }
+        // Unmap completely empty chunks so flushed JIT code returns memory to the OS, but keep one empty chunk mapped
+        // so code that comes and goes at the boundary between chunks does not map and unmap one each time.
+        let is_empty = |chunks: &[Chunk], block: &FreeBlock| block.size == chunks[block.chunk].size - CHUNK_HEADER_SIZE;
+        let another_chunk_is_empty = self
+            .free_blocks
+            .iter()
+            .any(|block| block.chunk != chunk && is_empty(&self.chunks, block));
+        if another_chunk_is_empty && is_empty(&self.chunks, &self.free_blocks[index]) {
+            self.free_blocks.remove(index);
+            self.chunks.remove(chunk);
+            for block in &mut self.free_blocks {
+                if block.chunk > chunk {
+                    block.chunk -= 1;
+                }
+            }
         }
     }
 
@@ -521,6 +540,6 @@ impl Drop for ExecutableMemory {
 fn write_perf_map_entry(address: *const u8, size: usize, name: &str) {
     let name = if name.is_empty() { "<anonymous>" } else { name };
     if ak::perf_map::write_perf_map_entry(address as usize, size, &format!("JIT {name}")).is_err() {
-        eprintln!("LIBJS_JIT: Unable to write /tmp/perf-{}.map", std::process::id());
+        ak::warnln!("LIBJS_JIT: Unable to write /tmp/perf-{}.map", std::process::id());
     }
 }

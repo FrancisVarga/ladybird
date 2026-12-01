@@ -1,0 +1,4 @@
+hidden value: local
+text value after reset: local
+submit value: local
+submit entry: local

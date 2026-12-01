@@ -7,8 +7,10 @@
 #include <AK/AllOf.h>
 #include <AK/IDAllocator.h>
 #include <AK/Math.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/WeakPtr.h>
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
 #include <LibHTTP/Cache/DiskCache.h>
@@ -171,17 +173,35 @@ ConnectionFromClient::~ConnectionFromClient()
     s_client_ids.deallocate(client_id());
 }
 
+// NB: The heap is shared by all connections, and requests often complete one right after another, so the collection
+//     waits until no connection has drained for a while instead of running on every drain.
+static void schedule_idle_memory_collection()
+{
+    static constexpr auto idle_memory_collection_delay = AK::Duration::from_seconds(1);
+    static NeverDestroyed<RefPtr<Core::Timer>> s_timer;
+    if (!*s_timer)
+        *s_timer = Core::Timer::create_single_shot(idle_memory_collection_delay, [] { ak_kmalloc_collect(); });
+    (*s_timer)->restart();
+}
+
 void ConnectionFromClient::request_complete(Badge<Request>, Request const& request)
 {
     if (request.has_transfer_lease())
         return;
 
-    Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id = request.request_id(), type = request.type()] {
+    remove_completed_request_later(request.request_id(), request.type());
+}
+
+void ConnectionFromClient::remove_completed_request_later(u64 request_id, RequestType type)
+{
+    Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id, type] {
         if (auto self = weak_self.strong_ref()) {
             if (type == RequestType::BackgroundRevalidation)
                 self->m_active_revalidation_requests.remove(request_id);
             else
                 self->m_active_requests.remove(request_id);
+            if (self->m_active_requests.is_empty() && self->m_active_revalidation_requests.is_empty())
+                schedule_idle_memory_collection();
         }
     });
 }
@@ -422,6 +442,7 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     }
 
     auto should_remove_after_transfer = (*request)->is_complete() && !preserve_transfer_lease;
+    auto request_type = (*request)->type();
     m_active_requests.set(target_request_id, request.release_value());
     if (preserve_transfer_lease) {
         transfer_lease->owner = *this;
@@ -430,12 +451,8 @@ void ConnectionFromClient::adopt_request(int source_client_id, u64 source_reques
     } else {
         m_request_transfer_leases.remove(lease_key);
     }
-    if (should_remove_after_transfer) {
-        Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), target_request_id] {
-            if (auto self = weak_self.strong_ref())
-                self->m_active_requests.remove(target_request_id);
-        });
-    }
+    if (should_remove_after_transfer)
+        remove_completed_request_later(target_request_id, request_type);
 }
 
 void ConnectionFromClient::release_request_transfer_lease(int source_client_id, u64 source_request_id)
@@ -453,12 +470,8 @@ void ConnectionFromClient::release_request_transfer_lease(int source_client_id, 
         return;
 
     (*request)->release_transfer_lease();
-    if ((*request)->is_complete()) {
-        Core::deferred_invoke([weak_owner = owner->make_weak_ptr<ConnectionFromClient>(), request_id] {
-            if (auto owner = weak_owner.strong_ref())
-                owner->m_active_requests.remove(request_id);
-        });
-    }
+    if ((*request)->is_complete())
+        owner->remove_completed_request_later(request_id, (*request)->type());
 }
 
 void ConnectionFromClient::start_revalidation_request(Badge<Request>, HTTP::NetworkIsolationKey network_isolation_key, ByteString method, URL::URL url, NonnullRefPtr<HTTP::HeaderList> request_headers, ByteBuffer request_body, HTTP::Cookie::IncludeCredentials include_credentials, HTTP::Cookie::SameSiteContext same_site_context)
@@ -719,6 +732,8 @@ void ConnectionFromClient::start_aia_fetch(ByteString const& url, ByteString con
     set_option(CURLOPT_WRITEFUNCTION, aia_write_body);
     set_option(CURLOPT_WRITEDATA, fetch.ptr());
     set_option(CURLOPT_PROXY, proxy.has_value() ? proxy->to_curl_url().characters() : "");
+    if (auto result = configure_tls_handshake(easy_handle); result != CURLE_OK)
+        dbgln("RequestServer: AIA fetch failed to configure its TLS handshake: {}", curl_easy_strerror(result));
 
     curl_slist* resolve_list = nullptr;
     for (auto const& entry : { move(resolve_entry), curl_resolve_entry_for_proxy(proxy) }) {
@@ -817,12 +832,8 @@ Messages::RequestServer::ExportRequestResponse ConnectionFromClient::export_requ
         m_request_transfer_leases.remove(*transfer_lease);
 
     // A finished transfer has nothing left to do here once its outcome is on its way.
-    if ((*request)->is_complete()) {
-        Core::deferred_invoke([weak_self = make_weak_ptr<ConnectionFromClient>(), request_id] {
-            if (auto self = weak_self.strong_ref())
-                self->m_active_requests.remove(request_id);
-        });
-    }
+    if ((*request)->is_complete())
+        remove_completed_request_later(request_id, (*request)->type());
 
     return exported.release_value();
 }
@@ -874,6 +885,31 @@ void ConnectionFromClient::resolve_host(u64 lookup_id, ByteString host)
         });
 }
 
+void ConnectionFromClient::look_up_known_hsts_host(u64 lookup_id, String host)
+{
+    if (m_pending_known_hsts_host_lookups.contains(lookup_id)) {
+        did_misbehave("reused live HSTS lookup ID");
+        return;
+    }
+
+    auto control_connection = ControlConnectionFromClient::the();
+    if (!control_connection.has_value()) {
+        async_looked_up_known_hsts_host(lookup_id, true);
+        return;
+    }
+
+    m_pending_known_hsts_host_lookups.set(lookup_id);
+    control_connection->async_look_up_known_hsts_host(client_id(), lookup_id, host);
+}
+
+bool ConnectionFromClient::looked_up_known_hsts_host(Badge<ControlConnectionFromClient>, u64 lookup_id, bool is_known)
+{
+    if (!m_pending_known_hsts_host_lookups.remove(lookup_id))
+        return false;
+    async_looked_up_known_hsts_host(lookup_id, is_known);
+    return true;
+}
+
 void ConnectionFromClient::ensure_connection(u64 request_id, URL::URL url, ::RequestServer::CacheLevel cache_level)
 {
     if (is_live_request_id(request_id)) {
@@ -901,7 +937,7 @@ size_t ConnectionFromClient::total_websocket_count() const
     return count;
 }
 
-void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context)
+void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString origin, Vector<ByteString> protocols, Vector<ByteString> extensions, Vector<HTTP::Header> additional_request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials)
 {
     if (m_pending_websockets.contains(websocket_id) || m_websockets.contains(websocket_id)) {
         did_misbehave("reused live WebSocket ID");
@@ -946,6 +982,12 @@ void ConnectionFromClient::websocket_connect(u64 websocket_id, URL::URL url, Opt
     });
 
     m_pending_websockets.set(websocket_id);
+
+    // NB: A WebSocket of the browser itself can be to a service that must not learn who the user is.
+    if (include_credentials == HTTP::Cookie::IncludeCredentials::No) {
+        connect_websocket(websocket_id, originating_page_id, move(url), move(origin), move(protocols), move(extensions), move(additional_request_headers));
+        return;
+    }
 
     auto control_connection = ControlConnectionFromClient::the();
     if (!control_connection.has_value()) {

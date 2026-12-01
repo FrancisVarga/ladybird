@@ -16,6 +16,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/ThreadEventQueue.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
 #include <LibGC/CellAllocator.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
@@ -45,11 +46,9 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/KeywordSources.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
+#include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
@@ -85,6 +84,8 @@
 #include <LibWeb/WebAssembly/WebAssembly.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/ExceptionOrUtils.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
 namespace Web::Bindings {
@@ -186,11 +187,9 @@ static void install_async_wait_hooks(JS::VM& vm)
     hooks.wake = [](void* context, JS::AsyncWaitQueue const* queue) {
         auto reference = make<AsyncWaitQueueReference>(queue);
         auto& weak_loop = static_cast<AsyncWaitEventLoop*>(context)->loop;
-        if (auto loop = weak_loop->take()) {
-            loop->deferred_invoke([reference = move(reference)] {
-                JS::VM::dispatch_async_wait_queue(reference->queue);
-            });
-        }
+        weak_loop->deferred_invoke([reference = move(reference)] {
+            JS::VM::dispatch_async_wait_queue(reference->queue);
+        });
     };
     hooks.destroy = [](void* context) {
         delete static_cast<AsyncWaitEventLoop*>(context);
@@ -242,6 +241,7 @@ void initialize_agent(HTML::AgentType type)
     if (type == HTML::AgentType::SimilarOriginWindow) {
         VERIFY(!main_thread_vm_ptr());
         main_thread_vm_ptr() = new_vm;
+        DOM::register_rust_rooted_node_lists();
     } else {
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();

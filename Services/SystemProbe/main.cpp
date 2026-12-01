@@ -6,12 +6,14 @@
 
 #include <LibCore/ArgsParser.h>
 #include <LibCore/File.h>
+#include <LibCore/System.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibMain/Main.h>
 #include <LibPlatformFeatures/Build.h>
 #include <LibPlatformFeatures/SystemFacts.h>
 #include <SystemProbe/FFmpegDescription.h>
 #include <SystemProbe/OpenSSLDescription.h>
+#include <SystemProbe/VAAPIDescription.h>
 #include <SystemProbe/VulkanDescription.h>
 
 // Describes the system for the Browser's feature blocklist and its warnings about the system, and exits. It takes
@@ -20,6 +22,10 @@
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     StringView gpu_device;
 
     Core::ArgsParser args_parser;
@@ -34,12 +40,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 
     PlatformFeatures::SystemFacts facts;
+    Optional<Gfx::DrmRenderNode> render_node;
     if constexpr (PlatformFeatures::this_build.paints_through_vulkan)
-        facts.gpu = describe_gpu_through_vulkan(preferred_device);
+        facts.gpu = describe_gpu_through_vulkan(preferred_device, render_node);
     if constexpr (PlatformFeatures::this_build.decodes_video_through_vulkan()) {
         facts.bundled_ffmpeg = describe_bundled_ffmpeg();
         if (facts.bundled_ffmpeg.has_value())
             facts.system_ffmpeg = describe_system_ffmpeg();
+    }
+    if constexpr (PlatformFeatures::this_build.decodes_video_through_vaapi()) {
+        // VA-API decodes on the GPU that presents, which is the one described above.
+        if (render_node.has_value())
+            facts.vaapi = describe_vaapi(*render_node);
     }
     facts.openssl = describe_openssl();
 

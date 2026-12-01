@@ -11,7 +11,8 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use super::capi::{self, GCRoot};
+use libgc_api::capi::{self, GCRoot};
+
 use super::gc_ref_cell::{GcRefCell, GcRefMut};
 use super::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
@@ -40,7 +41,7 @@ impl RootSet {
         self.free_slots.borrow_mut().push(slot);
     }
 
-    pub fn trace(&self, visitor: &mut Visitor) {
+    pub fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         for value in self.entries.borrow().iter().flatten() {
             // SAFETY: A registered value stays alive until its root unregisters it.
             unsafe { &**value }.trace(visitor);

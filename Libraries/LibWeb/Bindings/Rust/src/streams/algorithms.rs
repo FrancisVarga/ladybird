@@ -15,6 +15,7 @@ use crate::bindings::conversions::to_unrestricted_double;
 use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::promise::{WebIdlPromise, create_rejected_promise, create_resolved_promise};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::file_system::file_system_writable_file_stream::{FileSystemWritableFileStream, write_a_chunk};
 use crate::html::message_port::MessagePort;
 use crate::streams::cpp::{CppPromiseAlgorithm, CppPromiseAlgorithmWithArgument};
 use crate::streams::cross_realm_transform::{
@@ -73,7 +74,6 @@ impl StartAlgorithm {
 
 /// The pullAlgorithm of a readable stream's controller, https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-pullalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum PullAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -147,7 +147,6 @@ impl PullAlgorithm {
 /// The cancelAlgorithm of a readable stream's controller or of a TransformStreamDefaultController,
 /// https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-cancelalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum CancelAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -220,7 +219,6 @@ impl CancelAlgorithm {
 
 /// The strategySizeAlgorithm of a controller, https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-strategysizealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum SizeAlgorithm {
     /// An algorithm that returns 1.
     ReturnsOne,
@@ -242,7 +240,6 @@ impl SizeAlgorithm {
 
 /// The writeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-writealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum WriteAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -259,6 +256,8 @@ pub(crate) enum WriteAlgorithm {
     CrossRealm(Gc<EmbedderCell<CrossRealmWritableState>>),
     /// The writeAlgorithm of setting up a WritableStream, given by C++.
     CppWrapper(CppPromiseAlgorithmWithArgument),
+    /// The writeAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
 impl WriteAlgorithm {
@@ -277,13 +276,13 @@ impl WriteAlgorithm {
             Self::TransformStream(stream) => transform_stream_default_sink_write_algorithm(cx, *stream, chunk),
             Self::CrossRealm(state) => CrossRealmWritableState::write_algorithm(*state, cx, chunk),
             Self::CppWrapper(write_algorithm) => write_algorithm.call(chunk),
+            Self::FileSystemWritableFileStream(stream) => write_a_chunk(cx, *stream, chunk),
         }
     }
 }
 
 /// The closeAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-closealgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum CloseAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -297,6 +296,8 @@ pub(crate) enum CloseAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The closeAlgorithm of SetUpCrossRealmTransformWritable.
     CrossRealm(Ref<MessagePort>),
+    /// The closeAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
 impl CloseAlgorithm {
@@ -307,13 +308,13 @@ impl CloseAlgorithm {
             Self::Callback { close, underlying_sink } => close.invoke(Some(*underlying_sink), &[]),
             Self::TransformStream(stream) => transform_stream_default_sink_close_algorithm(cx, *stream),
             Self::CrossRealm(port) => cross_realm_transform_close_algorithm(cx, *port),
+            Self::FileSystemWritableFileStream(stream) => FileSystemWritableFileStream::close_algorithm(*stream, cx),
         }
     }
 }
 
 /// The abortAlgorithm of a WritableStreamDefaultController, https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum AbortAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,
@@ -327,6 +328,8 @@ pub(crate) enum AbortAlgorithm {
     TransformStream(Ref<TransformStream>),
     /// The abortAlgorithm of SetUpCrossRealmTransformWritable.
     CrossRealm(Ref<MessagePort>),
+    /// The abortAlgorithm of creating a new FileSystemWritableFileStream.
+    FileSystemWritableFileStream(Ref<FileSystemWritableFileStream>),
 }
 
 impl AbortAlgorithm {
@@ -337,13 +340,13 @@ impl AbortAlgorithm {
             Self::Callback { abort, underlying_sink } => abort.invoke(Some(*underlying_sink), &[reason]),
             Self::TransformStream(stream) => transform_stream_default_sink_abort_algorithm(cx, *stream, reason),
             Self::CrossRealm(port) => cross_realm_transform_abort_algorithm(cx, *port, reason),
+            Self::FileSystemWritableFileStream(stream) => FileSystemWritableFileStream::abort_algorithm(*stream, cx),
         }
     }
 }
 
 /// The transformAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-transformalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum TransformAlgorithm {
     /// An algorithm that takes an argument chunk and returns the result of invoking `transform` with argument list
     /// « chunk, controller » and callback this value `transformer`.
@@ -396,7 +399,6 @@ impl TransformAlgorithm {
 
 /// The flushAlgorithm of a TransformStreamDefaultController, https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) enum FlushAlgorithm {
     /// An algorithm that returns a promise resolved with undefined.
     ReturnsResolvedUndefined,

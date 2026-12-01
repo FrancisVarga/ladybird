@@ -23,9 +23,10 @@
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
+use libgc_api::Trace;
 use libjs_abi::register;
 use libjs_jit::code::{CALLEE_SLOT, Repr, ResumeMode, SiteKind, ValueLocation, VirtualObjectDescriptorKind};
-use libjs_runtime_macros::Trace;
+use libjs_jit::snapshot::CellId;
 
 use super::allocation::{clone_function, sample_in};
 use super::code::{
@@ -44,6 +45,7 @@ use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
+use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{create_mapped_arguments_object, create_unmapped_arguments_object};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -107,9 +109,20 @@ impl RegisterDump {
 }
 
 /// Reads a value that is not an object the code never created, with the compiled function's frame at `root`.
-fn read_location(location: ValueLocation, dump: &RegisterDump, root: NonNull<ExecutionContext>) -> Value {
+fn read_location(
+    vm: &Vm,
+    code: &JitCode,
+    location: ValueLocation,
+    dump: &RegisterDump,
+    root: NonNull<ExecutionContext>,
+) -> Value {
     let (bits, repr) = match location {
         ValueLocation::Constant(bits) => return Value::from_bits(bits),
+        ValueLocation::Cell { cell, tag } => {
+            assert_ne!(tag, 0, "only virtual closures have cell addresses in frame states");
+            let cell = CellId::from_address(code.embedded_cell(cell).as_ptr() as u64);
+            return Value::from_bits(super::cell_encoding(vm).value_of(cell, tag));
+        }
         // NB: Nothing writes such a slot, so it still holds the value while frames are written.
         ValueLocation::Frame(slot) => return frame_of(root).slots()[slot as usize].get(),
         _ => read_bits(location, dump),
@@ -125,10 +138,12 @@ fn read_location(location: ValueLocation, dump: &RegisterDump, root: NonNull<Exe
 
 /// Reads the cell address at `location`, null or the address of a live cell, which only the environments of a closure
 /// the code never created are (see `libjs_jit::code::VirtualObjectDescriptorKind::Closure`).
-fn read_cell_address<T>(location: ValueLocation, dump: &RegisterDump) -> Option<Gc<T>> {
+fn read_cell_address<T>(code: &JitCode, location: ValueLocation, dump: &RegisterDump) -> Option<Gc<T>> {
     // NB: Closures that inlined callees create have the environments of the callee, which the code embeds.
     let bits = match location {
-        ValueLocation::Constant(bits) => bits,
+        ValueLocation::Constant(0) => 0,
+        ValueLocation::Cell { cell, tag: 0 } => code.embedded_cell(cell).as_ptr() as u64,
+        ValueLocation::Constant(_) | ValueLocation::Cell { .. } => unreachable!("environments are cell addresses"),
         _ => {
             let (bits, repr) = read_bits(location, dump);
             assert_eq!(repr, Repr::Pointer);
@@ -156,7 +171,7 @@ fn read_bits(location: ValueLocation, dump: &RegisterDump) -> (u64, Repr) {
             // SAFETY: The JIT frame of the site is still on the stack, and the slot holds the value.
             (unsafe { address.read() }, repr)
         }
-        ValueLocation::Constant(_) | ValueLocation::Frame(_) => {
+        ValueLocation::Constant(_) | ValueLocation::Cell { .. } | ValueLocation::Frame(_) => {
             unreachable!("only registers and stack slots hold bits")
         }
         ValueLocation::ArgumentsObject { .. } | ValueLocation::VirtualObject(_) => {
@@ -206,7 +221,7 @@ impl<'a> SiteValues<'a> {
 
     fn value(&mut self, location: ValueLocation) -> Value {
         let ValueLocation::VirtualObject(index) = location else {
-            return read_location(location, self.dump, self.root);
+            return read_location(self.vm, self.code, location, self.dump, self.root);
         };
         if let Some(object) = self.created.get(&index) {
             return Value::from_object(*object);
@@ -228,8 +243,16 @@ impl<'a> SiteValues<'a> {
                 let closure = clone_function(
                     self.vm,
                     sample_in(sample_slot),
-                    read_cell_address(description.property(0).expect("a closure has environments"), self.dump),
-                    read_cell_address(description.property(1).expect("a closure has environments"), self.dump),
+                    read_cell_address(
+                        self.code,
+                        description.property(0).expect("a closure has environments"),
+                        self.dump,
+                    ),
+                    read_cell_address(
+                        self.code,
+                        description.property(1).expect("a closure has environments"),
+                        self.dump,
+                    ),
                 )
                 .upcast::<Object>();
                 self.created.insert(index, closure);
@@ -240,8 +263,11 @@ impl<'a> SiteValues<'a> {
                 return Value::from_object(closure);
             }
         };
-        // SAFETY: The code embeds the shape, which keeps it alive.
-        let shape = unsafe { Gc::from_non_null(NonNull::new(shape.0 as *mut _).expect("a shape")) };
+        let shape = self
+            .code
+            .embedded_cell(shape)
+            .downcast::<Shape>()
+            .expect("objects the code never created have shapes");
         let object = Object::create_with_premade_shape(self.vm, shape);
         // NB: The object exists before its properties, which may refer to it.
         self.created.insert(index, object);
@@ -507,7 +533,7 @@ pub(super) fn create_arguments_object(vm: &Vm, frame: &ExecutionContext, mapped:
     Value::from_object(create_mapped_arguments_object(
         vm,
         function,
-        ecmascript_function.mapped_argument_names(),
+        ecmascript_function.shared_data(),
         passed_arguments,
         frame.variable_environment().expect("a function runs in an environment"),
     ))
@@ -712,7 +738,7 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
         // NB: The code is identified by its executable and how often that executable's code was discarded before.
         let stress = if is_stress_exit { " (stress)" } else { "" };
         if executable == compiled_executable {
-            eprintln!(
+            ak::warnln!(
                 "JIT exit: {} pc {} {:?}{stress}, code {:p}/{}",
                 super::describe_executable(&executable),
                 frame_state.pc(),
@@ -721,7 +747,7 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
                 compiled_executable.jit_discard_count()
             );
         } else {
-            eprintln!(
+            ak::warnln!(
                 "JIT exit: {} pc {} {:?}{stress}, inlined into {}, code {:p}/{}",
                 super::describe_executable(&executable),
                 frame_state.pc(),
@@ -763,7 +789,7 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
     ) {
         false
     } else if matches!(snapshot_executable.function, Some(InlinedFunction::Builtin(_))) {
-        let index = compiled_executable.add_jit_builtin_exit_site((executable.as_ptr() as u64, frame_state.pc(), kind));
+        let index = compiled_executable.add_jit_builtin_exit_site((executable, frame_state.pc(), kind));
         index >= code.snapshot_executable(0).known_builtin_exit_sites
     } else {
         // NB: Sites in inlined callees are their executables', but the compiled code learns from them too.
@@ -1001,9 +1027,10 @@ pub fn call_site_frames<'vm>(
         // NB: Frames of inlined closures run the closure that was called. Walks create no objects, and the closure
         //     never is one the code did not create.
         let closure = frame_state.callee().and_then(|location| match location {
-            ValueLocation::Stack(..) | ValueLocation::Constant(_) | ValueLocation::Frame(_) => {
-                Some(read_location(location, &dump, NonNull::from(frame)))
-            }
+            ValueLocation::Stack(..)
+            | ValueLocation::Constant(_)
+            | ValueLocation::Cell { .. }
+            | ValueLocation::Frame(_) => Some(read_location(vm, code, location, &dump, NonNull::from(frame))),
             _ => None,
         });
         let function = match closure {
@@ -1145,7 +1172,7 @@ fn note_legacy_arguments_read(vm: &Vm, root: &ExecutionContext, code: &JitCode, 
         compiled_executable.note_learned_jit_exit_site();
     }
     if vm.jit.options.log_exits && !code.is_invalidated() {
-        eprintln!(
+        ak::warnln!(
             "JIT invalidate: {}, legacy arguments of {} read at pc {}",
             super::describe_executable(&compiled_executable),
             super::describe_executable(&executable),

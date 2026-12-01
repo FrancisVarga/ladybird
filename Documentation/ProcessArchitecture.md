@@ -14,29 +14,32 @@ Ladybird uses a multi-process architecture to improve stability and security in 
  Compositor  WebContent         RequestServer    ImageDecoder
              (renderer)         (per site)       (per site)
                  |
-     +-----------+-----------+
-     |           |           |
- WebRTCClient  MediaServer  AudioServer
+     +-----------+-----------+------------+
+     |           |           |            |
+ WebRTCClient  MediaServer  AudioServer  CameraServer
                  |
          VideoDecoderServer
 ```
 
 **RequestServer** and **ImageDecoder** are shared by the renderers of a site, while the processes below the renderers each work for a single renderer. **Hub** launches all of them, because the sandboxes keep the others from spawning anything. It then connects them directly to each other, so that a renderer talks to its **RequestServer** or **ImageDecoder** without going through **Hub**.
 
-| Process | How many | Launched |
-| --- | --- | --- |
-| **UI** | One | By the user |
-| **Hub** | One | By **UI**, as it starts |
-| **Compositor** | One | At startup, and again if it crashes |
-| **WebContent** | One per set of documents that must share a process, see [site isolation](#site-isolation) | When a document needs one, with a spare kept ready for the next tab |
-| **RequestServer** | One per browsing session and top-level site, plus one per session with no site | The default session's one with no site at startup, the others on first use |
-| **ImageDecoder** | One per browsing session and site, or one for a single process | When a renderer first has an image to decode |
-| **MediaServer** | One per renderer | When the renderer first needs one |
-| **AudioServer** | One per renderer | When the renderer first needs one |
-| **VideoDecoderServer** | One per MediaServer | When its **MediaServer** asks for one |
-| **WebRTCClient** | One per **WebContent** process | When the renderer first needs one |
+| Process | Executable | How many | Launched |
+| --- | --- | --- | --- |
+| **UI** | `ladybird` | One | By the user |
+| **Hub** | `ladybird-hub` | One | By **UI**, as it starts |
+| **Compositor** | `ladybird-gpu` | One | At startup, and again if it crashes |
+| **WebContent** | `ladybird-render` | One per set of documents that must share a process, see [site isolation](#site-isolation) | When a document needs one, with a spare kept ready for the next tab |
+| **RequestServer** | `ladybird-net` | One per browsing session and top-level site, plus one per session with no site | The default session's one with no site at startup, the others on first use |
+| **ImageDecoder** | `ladybird-image` | One per browsing session and site, or one for a single process | When a renderer first has an image to decode |
+| **MediaServer** | `ladybird-media` | One per renderer | When the renderer first needs one |
+| **AudioServer** | `ladybird-audio` | One per renderer | When the renderer first needs one |
+| **CameraServer** | `ladybird-camera` | One per renderer | When a page of the renderer first looks for a camera |
+| **VideoDecoderServer** | `ladybird-video` | One per MediaServer | When its **MediaServer** asks for one |
+| **WebRTCClient** | `ladybird-webrtc` | One per **WebContent** process | When the renderer first needs one |
 
-On macOS, the kernel does not end a process when its parent dies, so a small **ProcessReaper** helper ends the others when **Hub** is gone.
+On macOS, the kernel does not end a process when its parent dies, so a small **ProcessReaper** helper ends the others when **Hub** is gone; its executable is `ladybird-reaper`.
+
+The executables share the `ladybird` prefix, so that `pgrep -l ladybird` lists all of them. Each name fits in the 15 characters that Linux keeps of a process name.
 
 ### Process: UI
 
@@ -86,13 +89,17 @@ A decoder sees the images of every process it serves, so a malicious image that 
 
 **MediaServer** plays the media of a renderer. Its video decoders run in a **VideoDecoderServer**, which **Hub** launches on its request. **AudioServer** talks to the audio devices of the system, for both a renderer's **MediaServer** and its WebAudio output.
 
+### Process: CameraServer
+
+**CameraServer** opens the cameras of the system for a renderer, which reads their pictures out of memory the two share. The renderer learns what the cameras are called only once **Hub** says its tab holds the camera permission, and **Hub** rules on every stream before a camera is opened for it. On Linux the cameras are those of PipeWire, whose socket the sandbox lets the process reach through **Hub** alone. A headless instance has one synthetic camera instead.
+
 ### Process: WebRTCClient
 
 This process runs the WebRTC connections of a **WebContent** process, outside of the renderer. It exits once that renderer's connection to it is gone.
 
 ## Site isolation
 
-A renderer may be taken over by a page it hosts, so documents of different sites, cross-site frames included, are kept in different processes. The Memory section of `about:settings` chooses whether tabs of one origin or one site share a process. `--debug-process WebContent` turns isolation off, so that every document of a tab stays in the process a debugger is attached to.
+A renderer may be taken over by a page it hosts, so documents of different sites, cross-site frames included, are kept in different processes. The Memory section of `about:settings` chooses whether tabs of one origin or one site share a process. `--debug-process ladybird-render` turns isolation off, so that every document of a tab stays in the process a debugger is attached to.
 
 Documents that can script each other synchronously belong to one agent, and an agent runs in one process. A document with an opaque origin goes with the document that created it. Local file content and WebUI documents are kept in processes of their own, because those processes hold privileges that a website must not get.
 
@@ -110,9 +117,13 @@ A renderer that needs a helper it does not have yet asks **Hub** for a connectio
 
 Every process in the table above except **UI** and **Hub** applies a sandbox to itself early in its startup, unless **Hub** was started with `--disable-sandbox`. Each one's sandbox allows only what that process needs, and can be found in the `Sandbox` files in its directory under `Services`. The one of **WebContent** is in `Services/RendererSandbox.h`.
 
-On Linux, sandboxes are built from seccomp and Landlock. On kernels without Landlock, seccomp traps every system call that takes a path, and a broker process forked from the helper carries out the ones that the helper's path list permits. On macOS, they use the Seatbelt sandbox. Windows has no sandbox yet.
+On Linux, sandboxes are built from seccomp and Landlock. On kernels without Landlock, a broker process forked from the helper carries out path-based filesystem calls permitted by the helper's path rules. Helpers with an allowed path on eCryptfs also use the broker and keep Landlock active. The seccomp filter installed in a brokered helper returns `EACCES` for `execve()` and `execveat()`, even when Landlock allows executing the file.
+
+On macOS, sandboxes use Seatbelt. Windows has no sandbox yet.
 
 A system call that a Linux sandbox kills the process for is always logged. Most refusals only make the call fail, though, and the process may never say so. To see those too, start Ladybird with `LADYBIRD_SANDBOX_DEBUG=1`. Every helper then logs each system call that its seccomp policy refuses without killing it, and confines its files with the broker even where Landlock exists, so that it can log each path that it refuses. The broker decides by path where Landlock decides by file, and it does not scope signals or abstract sockets, so a refusal that only Landlock causes does not happen in this mode.
+
+On macOS, Seatbelt refuses quietly by default. With `LADYBIRD_SANDBOX_DEBUG=1`, each refusal is logged instead, and `sandboxd` writes a violation report with a backtrace of the helper to the system log, which `log stream --predicate 'process == "sandboxd"'` shows.
 
 ## Class overview
 

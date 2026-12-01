@@ -7,10 +7,11 @@
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect};
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::{
-    formatting_context, grid_formatting_context, svg_formatting_context, table_formatting_context, used_values,
+    RenderedText, formatting_context, grid_formatting_context, svg_formatting_context, table_formatting_context,
+    used_values,
 };
 use crate::painting::node_painting;
-use crate::painting::paint_read::GeometryRead;
+use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 
 pub(crate) fn committed_offset(arena: &impl GeometryRead, slot: NodeSlotId) -> used_values::FfiCssPixelPoint {
@@ -40,7 +41,7 @@ pub(crate) fn committed_content_size(arena: &impl GeometryRead, slot: NodeSlotId
 
 pub(crate) fn committed_margin(arena: &impl GeometryRead, slot: NodeSlotId) -> FfiPixelBox {
     arena.with_committed_fragment_link(slot, |link| {
-        link.map_or_else(FfiPixelBox::default, |link| link.placement.shown_as.margins.into())
+        link.map_or_else(FfiPixelBox::default, |link| link.placement.margins().into())
     })
 }
 
@@ -58,7 +59,7 @@ pub(crate) fn committed_padding(arena: &impl GeometryRead, slot: NodeSlotId) -> 
 
 pub(crate) fn committed_inset(arena: &impl GeometryRead, slot: NodeSlotId) -> FfiPixelBox {
     arena.with_committed_fragment_link(slot, |link| {
-        link.map_or_else(FfiPixelBox::default, |link| link.placement.insets.into())
+        link.map_or_else(FfiPixelBox::default, |link| link.placement.insets().into())
     })
 }
 
@@ -72,7 +73,7 @@ pub(crate) fn committed_uses_collapsing_borders_model(arena: &impl GeometryRead,
 /// along with the columns (CSS 2.2 §17.5.5).
 pub(crate) fn committed_hidden_by_collapsed_columns(arena: &impl GeometryRead, slot: NodeSlotId) -> bool {
     arena.with_committed_fragment_link(slot, |link| {
-        link.is_some_and(|link| link.placement.shown_as.facts.hidden_by_collapsed_columns)
+        link.is_some_and(|link| link.placement.hidden_by_collapsed_columns())
     })
 }
 
@@ -81,10 +82,8 @@ pub(crate) fn committed_hidden_by_collapsed_columns(arena: &impl GeometryRead, s
 pub(crate) fn committed_table_column_range(arena: &impl GeometryRead, slot: NodeSlotId) -> (u32, u32) {
     arena.with_committed_fragment_link(slot, |link| {
         link.map_or((0, 0), |link| {
-            (
-                link.placement.shown_as.facts.table_column_index,
-                link.placement.shown_as.facts.table_column_span,
-            )
+            let facts = link.placement.show_facts();
+            (facts.table_column_index, facts.table_column_span)
         })
     })
 }
@@ -199,6 +198,87 @@ pub(crate) fn committed_svg_text_own_character_cells(
     arena.with_committed_fragment_link(slot, |link| {
         link.and_then(|link| link.fragment.svg()?.text_own_character_cells.clone())
     })
+}
+
+pub(crate) struct SvgTextCharacter {
+    pub text_node: NodeSlotId,
+    pub offset_in_text_node: usize,
+    pub cell: svg_formatting_context::FfiSvgTextCharacterCell,
+}
+
+pub(crate) fn committed_svg_text_characters(arena: &impl PaintRead, text_element: NodeSlotId) -> Vec<SvgTextCharacter> {
+    use crate::layout::node_data::NodeKind;
+    let Some(cells) = committed_svg_text_character_cells(arena, text_element) else {
+        return Vec::new();
+    };
+    let mut text_nodes = Vec::new();
+    arena.for_each_node_in_layout_subtree_in_pre_order_with_pruning(text_element, |node| {
+        let kind = arena.node_kind_if_live(node);
+        if kind.is_some_and(crate::layout::node_facts::kind_is_text) {
+            text_nodes.push(node);
+        }
+        matches!(kind, Some(NodeKind::SVGTextBox | NodeKind::SVGTextPathBox))
+    });
+    let (sources, mut masked_dom_ranges): (Vec<_>, Vec<_>) = text_nodes
+        .iter()
+        .map(|&node| {
+            let rendered = arena.rendered_text(node);
+            let text = rendered
+                .and_then(|rendered| rendered.svg_source_text.as_deref())
+                .unwrap_or_default();
+            let style = arena
+                .node_parent_if_live(node)
+                .and_then(|parent| arena.node_style_if_live(parent));
+            let white_space_collapse = style
+                .as_ref()
+                .map_or(crate::css::css_enums::white_space_collapse::COLLAPSE, |style| {
+                    style.white_space_collapse()
+                });
+            let is_masked = style.is_some_and(|style| {
+                style.inherited_text().text_security != crate::css::css_enums::text_security::NONE
+            });
+            let masked_dom_range = rendered.filter(|_| is_masked).map(RenderedText::dom_range);
+            ((text, white_space_collapse), masked_dom_range)
+        })
+        .unzip();
+    // A text path whose path does not resolve has no cells, but its text still takes part in white space processing.
+    let has_cells: Vec<bool> = text_nodes
+        .iter()
+        .map(|&node| {
+            let mut ancestor = arena.node_parent_if_live(node);
+            while let Some(box_node) = ancestor
+                && box_node != text_element
+            {
+                if arena.node_kind_if_live(box_node) == Some(NodeKind::SVGTextPathBox) {
+                    return committed_svg_text_character_cells(arena, box_node).is_some_and(|cells| !cells.is_empty());
+                }
+                ancestor = arena.node_parent_if_live(box_node);
+            }
+            true
+        })
+        .collect();
+    let mut code_units = Vec::with_capacity(cells.len());
+    svg_formatting_context::for_each_processed_svg_text_code_unit(&sources, |index, offset_in_text_node, _| {
+        if !has_cells[index] {
+            return;
+        }
+        match &mut masked_dom_ranges[index] {
+            Some(dom_range) => code_units.extend(dom_range.map(|offset| (text_nodes[index], offset))),
+            None => code_units.push((text_nodes[index], offset_in_text_node)),
+        }
+    });
+    if code_units.len() != cells.len() {
+        return Vec::new();
+    }
+    code_units
+        .into_iter()
+        .zip(cells.iter())
+        .map(|((text_node, offset_in_text_node), &cell)| SvgTextCharacter {
+            text_node,
+            offset_in_text_node,
+            cell,
+        })
+        .collect()
 }
 
 pub(crate) fn committed_svg_viewport_transform(
@@ -388,7 +468,7 @@ pub(crate) fn unbroken_box_model(
     );
     if let Some(last) = arena.committed_side_data(slot).box_fragments().last() {
         let fragment = &last.link.fragment;
-        margin.bottom = last.link.placement.shown_as.margins.bottom;
+        margin.bottom = last.link.placement.margins().bottom;
         padding.bottom = fragment.sides.padding.bottom;
         border.bottom = fragment.sides.border.bottom;
     }

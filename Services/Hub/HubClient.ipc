@@ -19,6 +19,7 @@
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/Translation.h>
+#include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <LibWebCommon/HTML/FileFilter.h>
@@ -51,12 +52,20 @@ struct WebView::ContentBlockingSnapshot {
 }
 
 [ExistingCpp]
+struct WebView::PermissionPromptDevice {
+    ByteString id;
+    String label;
+    bool is_default;
+}
+
+[ExistingCpp]
 struct WebView::PermissionPromptRequest {
     Web::Permissions::PermissionName name;
     URL::Origin top_level_origin;
     bool is_file;
     bool show_os_hint;
     WebView::PermissionPromptKind kind;
+    Vector<WebView::PermissionPromptDevice> devices;
 }
 
 [ExistingCpp]
@@ -159,6 +168,7 @@ struct Hub::InitialState {
     Vector<Hub::DownloadState> downloads;
     Vector<URL::URL> urls;
     Vector<ByteString> raw_urls;
+    WebView::NewWindow new_window;
     ByteString crash_report_directory;
     Optional<u16> devtools_port;
     ByteString profile_identifier;
@@ -236,6 +246,7 @@ struct Hub::ViewState {
     bool plays_audio_indicator_visible;
     bool uses_location_indicator_visible;
     bool uses_microphone_indicator_visible;
+    bool uses_camera_indicator_visible;
     Gfx::Color page_background_color;
     Optional<URL::Origin> permission_origin;
     Vector<WebView::SitePermissionRow> site_permission_rows;
@@ -247,7 +258,7 @@ endpoint HubClient
     crash_reports_changed() =|
     request_finished(u64 request_id, bool had_network_error, Optional<u32> response_code, Vector<HTTP::Header> response_headers, ByteString body) =|
     app_open_new_tab(Vector<URL::URL> urls) =|
-    app_open_new_window(Vector<URL::URL> urls) =|
+    app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) =|
     view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text) =|
     view_close_preflight_finished(u64 view_id, u64 request_id, bool may_close) =|
     view_page_dumps(u64 view_id, u64 request_id, Optional<String> dumps) =|
@@ -283,6 +294,7 @@ endpoint HubClient
     spell_checker_ignore(i64 document_tag, Utf16String word) =|
     spell_checker_learn(i64 document_tag, Utf16String word) =|
     spell_checker_suggest(u64 request_id, i64 document_tag, Utf16String text, u32 caret_offset) =|
+    spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text) =|
     app_focus_view_from_notification(u64 view_id) =|
     app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64> view_id, WebView::IsPrivate is_private) =|
     external_url_resolve_handler(u64 request_id, URL::URL url) =|
@@ -326,6 +338,12 @@ endpoint HubClient
     view_request_before_unload(u64 view_id, u64 answer_id, String source) =|
     view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) =|
     view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) =|
+    view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options) =|
+    view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code) =|
+    view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state) =|
+    view_dismiss_passkey_prompt(u64 view_id) =|
+    view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id) =|
+    view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id) =|
     view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) =|
     view_request_dictionary_lookup(u64 view_id, WebView::DictionaryLookup lookup, Gfx::IntPoint position) =|
     view_open_new_view(u64 view_id, u64 new_view_id, Hub::ViewState new_view_state, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints) =|
@@ -377,8 +395,8 @@ endpoint HubClient
     view_request_dismiss_dialog(u64 view_id) =|
     view_request_website_issue_report(u64 view_id) =|
     view_request_screenshot(u64 view_id) =|
-    view_accessibility_tree_received(u64 view_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes) =|
-    view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta) =|
+    view_accessibility_tree_received(u64 view_id, u64 sequence, WebView::EncodedAccessibilityTree tree) =|
+    view_accessibility_tree_changed(u64 view_id, u64 base_sequence, u64 sequence, WebView::EncodedAccessibilityTreeDelta delta) =|
     view_accessibility_focus_changed(u64 view_id, i64 node_id) =|
     view_restore_window(u64 view_id) =|
     view_reposition_window(u64 view_id, Gfx::IntPoint position) =|

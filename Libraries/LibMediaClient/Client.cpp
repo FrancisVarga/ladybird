@@ -315,6 +315,12 @@ void Client::playback_session_media_source_added(u64 session_id, Optional<u64> s
         playback_manager->media_source_added({}, stream_id, move(audio_tracks), move(video_tracks), move(preferred_audio_track), move(preferred_video_track), start_time_realtime, earliest_possible_position, move(scan_state));
 }
 
+void Client::playback_session_source_buffer_media_source_added(u64 session_id, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->source_buffer_media_source_added({}, source_buffer_id, move(audio_tracks), move(video_tracks), move(preferred_audio_track), move(preferred_video_track), start_time_realtime, earliest_possible_position);
+}
+
 void Client::playback_session_media_stream_source_failed(u64 session_id, u64 stream_id, Media::DecoderError error)
 {
     if (auto* playback_manager = find_playback_manager(session_id))
@@ -359,6 +365,24 @@ void Client::playback_session_video_resized(u64 session_id, Media::VideoSinkHand
 {
     if (auto* playback_manager = find_playback_manager(session_id))
         playback_manager->video_resized({}, handle, Gfx::Size<u32> { width, height });
+}
+
+void Client::playback_session_live_source_added(u64 session_id, u64 source_id, Media::Track track)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_added({}, source_id, move(track));
+}
+
+void Client::playback_session_live_source_failed(u64 session_id, u64 source_id, Media::DecoderError error)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_failed({}, source_id, move(error));
+}
+
+void Client::playback_session_live_source_key_frame_needed(u64 session_id, u64 source_id)
+{
+    if (auto* playback_manager = find_playback_manager(session_id))
+        playback_manager->live_source_key_frame_needed({}, source_id);
 }
 
 void Client::source_buffer_duration_received(u64 session_id, u64 source_buffer_id, double duration)

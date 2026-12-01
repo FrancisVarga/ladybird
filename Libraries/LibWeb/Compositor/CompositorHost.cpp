@@ -10,6 +10,7 @@
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 
 // The Paint stage keeps what the compositor keeps of the display lists sent for each context.
 extern "C" void paint_stage_forget_destroyed_compositor_context(u64 context_id);
@@ -35,6 +36,11 @@ void CompositorContextHandle::set_parent_context(Optional<Web::CompositorContext
 void CompositorContextHandle::stop_presenting_to_client()
 {
     m_host.stop_presenting_to_client(m_context_id);
+}
+
+bool CompositorContextHandle::has_compositor_connection() const
+{
+    return m_host.compositor_connection();
 }
 
 bool CompositorContextHandle::ready_for_frame()
@@ -118,10 +124,10 @@ void CompositorContextHandle::hurry_rendering_opportunity()
     m_host.hurry_rendering_opportunity(m_context_id);
 }
 
-void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback)
+void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
 {
     m_host.flush_canvas_2d_stream();
-    m_host.request_screenshot(m_context_id, move(target_bitmap), move(callback));
+    m_host.request_screenshot(m_context_id, move(target_bitmap), origin, move(callback));
 }
 
 void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Function<void()>&& callback)
@@ -212,6 +218,14 @@ bool CompositorHost::rasterize_last_recording(Layout::RustFFI::DocumentHost cons
     if (!connection)
         return false;
     return connection->rasterize_last_recording(document_host, read, move(target));
+}
+
+bool CompositorHost::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return false;
+    return connection->rasterize_element(document_host, read, viewport, inputs, element, publish, maximum_size, point_in_viewport, target, size, point_in_raster);
 }
 
 void CompositorHost::destroy_context(Web::CompositorContextId context_id)
@@ -422,10 +436,10 @@ void CompositorHost::prepare_remote_descendants_for_screenshot(Web::CompositorCo
     callback();
 }
 
-void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Function<void(ScreenshotResult)>&& callback)
+void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
 {
     if (auto* connection = compositor_connection()) {
-        connection->request_screenshot(context_id, move(target_bitmap), move(callback));
+        connection->request_screenshot(context_id, move(target_bitmap), origin, move(callback));
         return;
     }
     if (callback)

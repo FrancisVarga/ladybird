@@ -4746,11 +4746,10 @@ Optional<Utf16String> specified_command_value(GC::Ref<DOM::Element> element, Utf
     //     property, return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value
     //     "xxx-large".)
     if (is<HTML::HTMLFontElement>(*element)) {
-        auto const& font_element = static_cast<HTML::HTMLFontElement&>(*element);
-        Vector<CSS::StyleProperty> presentational_hint_properties;
-        font_element.apply_presentational_hints(presentational_hint_properties);
-        if (auto hint = presentational_hint_properties.first_matching([&](auto& it) { return it.property_id == property.value(); }); hint.has_value())
-            return hint->value->to_utf16_string(CSS::SerializationMode::Normal);
+        Vector<CSS::PresentationalHint> presentational_hints;
+        element->append_presentational_hints(presentational_hints);
+        if (auto hint = presentational_hints.first_matching([&](auto& it) { return it.property_id == property.value(); }); hint.has_value())
+            return CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_retain(hint->value.data()))->to_utf16_string(CSS::SerializationMode::Normal);
     }
 
     // 12. If element is in the following list, and property is equal to the CSS property name listed for it, return the
@@ -5539,8 +5538,16 @@ CSSPixels font_size_to_pixel_size(Utf16View const& font_size, CSSPixels medium_f
     auto keyword = CSS::keyword_from_string(font_size);
 
     // If that failed, try to interpret it as a legacy font size (e.g. 1 through 7)
-    if (!keyword.has_value())
-        keyword = HTML::HTMLFontElement::parse_legacy_font_size(font_size);
+    if (!keyword.has_value()) {
+        u16 legacy_font_size = 0;
+        CSS::ComputedValuesFFI::FfiUtf16View view {
+            .latin1 = font_size.has_latin1_storage() ? font_size.latin1_span().data() : nullptr,
+            .utf16 = font_size.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(font_size.utf16_span().data()),
+            .length = font_size.length_in_code_units(),
+        };
+        if (CSS::ComputedValuesFFI::rust_parse_legacy_font_size(view, &legacy_font_size))
+            keyword = static_cast<CSS::Keyword>(legacy_font_size);
+    }
 
     // If that also failed, give up
     auto pixel_size = medium_font_size;

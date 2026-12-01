@@ -8,7 +8,6 @@
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/Bindings/SVGImageElement.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
@@ -25,10 +24,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGImageElement);
-
-SVGImageElement::SVGImageElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGImageElement::SVGImageElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -207,11 +204,6 @@ void SVGImageElement::fetch_the_document(URL::URL const& url)
         request->set_client(document().relevant_settings_object().address());
         resource_request->fetch_resource(request);
     }
-}
-
-CSS::ElementBoxKind SVGImageElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgImage;
 }
 
 GC::Ptr<HTML::DecodedImageData> SVGImageElement::decoded_image_data() const

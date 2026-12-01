@@ -1843,6 +1843,7 @@ name = "ladybird_webrtc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "audiopus",
  "base64",
  "bytes",
@@ -1916,6 +1917,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "libgc_api"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libgc_api_macros",
+]
+
+[[package]]
+name = "libgc_api_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "libgc_api_test"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libgc_api",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "libgc_rust"
 version = "0.1.0"
 dependencies = [
@@ -1937,6 +1965,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "ladybird_allocator",
+ "libcompress_rust",
  "libipc_rust",
  "png",
  "rustc-demangle",
@@ -1972,6 +2001,7 @@ dependencies = [
  "libc",
  "libipc_rust_macros",
  "rustc-demangle",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2040,6 +2070,7 @@ dependencies = [
  "ladybird_allocator",
  "libc",
  "libcompress_rust",
+ "libgc_api",
  "libjs_abi",
  "libjs_jit",
  "libjs_parser",
@@ -2173,6 +2204,7 @@ dependencies = [
  "libcompositing_rust",
  "libcompress_rust",
  "libcrypto_rust",
+ "libgc_api",
  "libgfx_rust",
  "libhttp_rust",
  "libipc_rust",
@@ -2221,6 +2253,7 @@ dependencies = [
  "ladybird_allocator",
  "libcompositing_rust",
  "libcompress_rust",
+ "libgc_api",
  "libgfx_rust",
  "libipc_rust",
  "liburl_rust",
@@ -2240,6 +2273,17 @@ dependencies = [
  "ladybird_allocator",
  "libhttp_rust",
  "liburl_rust",
+ "rustc-demangle",
+]
+
+[[package]]
+name = "libwebview_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "cbindgen",
+ "ladybird_allocator",
+ "libcrypto_rust",
  "rustc-demangle",
 ]
 

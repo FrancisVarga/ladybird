@@ -7,7 +7,7 @@
     "org.freedesktop.Sdk.Extension.llvm20",
     "org.freedesktop.Sdk.Extension.rust-stable"
   ],
-  "command": "Ladybird",
+  "command": "ladybird",
   "finish-args": [
     "--device=dri",
     "--device=input",
@@ -17,6 +17,7 @@
     "--socket=fallback-x11",
     "--socket=pulseaudio",
     "--socket=session-bus",
+    "--system-talk-name=org.bluez",
     "--filesystem=xdg-config/gtk-3.0:ro",
     "--filesystem=xdg-download"
   ],
@@ -248,28 +249,6 @@
       ]
     },
     {
-      "name": "woff2",
-      "buildsystem": "cmake-ninja",
-      "sources": [
-        {
-          "type": "git",
-          "url": "https://github.com/google/woff2.git",
-          "tag": "v1.0.2",
-          "disable-submodules": true
-        },
-        {
-          "type": "patch",
-          "path": "woff2/output-h-add-missing-stdint-include.patch"
-        }
-      ],
-      "config-opts": [
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_PREFIX_PATH=/app",
-        "-DCANONICAL_PREFIXES=ON",
-        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-      ]
-    },
-    {
       "name": "dav1d",
       "buildsystem": "meson",
       "sources": [
@@ -295,7 +274,8 @@
         {
           "type": "git",
           "url": "https://chromium.googlesource.com/libyuv/libyuv",
-          "commit": "a37e6bc81b52d39cdcfd0f1428f5d6c2b2bc9861"
+          "commit": "d98915a654d3564e4802a0004add46221c4e4348",
+          "x-branch": "1916"
         }
       ],
       "config-opts": [
@@ -365,6 +345,10 @@
           "url": "https://skia.googlesource.com/skia.git",
           "commit": "e7c90ecca9444fe09598f1630ab7cee2c0ee027a",
           "x-branch": "chrome/m148"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/skia/015-dont-merge-dmsaa-and-texture-barrier-ops-tasks.patch"
         },
         {
           "type": "file",
@@ -513,7 +497,7 @@
       "name": "ffmpeg",
       "buildsystem": "simple",
       "build-commands": [
-        "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
+        "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
         "make -j$(nproc) V=1",
         "make install"
       ],

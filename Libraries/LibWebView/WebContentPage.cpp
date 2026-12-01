@@ -5,18 +5,23 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/Timer.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
+#include <LibWakeLock/SystemSleepInhibitor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/HTML/URLRewriting.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
@@ -26,6 +31,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/NavigationLoader.h>
@@ -48,6 +54,39 @@
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
+
+// Audible pages with the same reason share an inhibition, so that the desktop lists each site once.
+class SharedSystemSleepInhibitor : public RefCounted<SharedSystemSleepInhibitor> {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    static NonnullRefPtr<SharedSystemSleepInhibitor> for_reason(ByteString const& reason)
+    {
+        if (auto existing = inhibitors().get(reason); existing.has_value())
+            return *existing.value();
+        auto shared = adopt_ref(*new SharedSystemSleepInhibitor(reason));
+        inhibitors().set(reason, shared.ptr());
+        return shared;
+    }
+
+    ~SharedSystemSleepInhibitor() { inhibitors().remove(m_reason); }
+
+private:
+    explicit SharedSystemSleepInhibitor(ByteString const& reason)
+        : m_reason(reason)
+        , m_inhibitor(WakeLock::SystemSleepInhibitor::create(reason))
+    {
+    }
+
+    static HashMap<ByteString, SharedSystemSleepInhibitor*>& inhibitors()
+    {
+        static auto* inhibitors = new HashMap<ByteString, SharedSystemSleepInhibitor*>;
+        return *inhibitors;
+    }
+
+    ByteString m_reason;
+    WakeLock::SystemSleepInhibitor m_inhibitor;
+};
 
 static JsonObject parse_json(StringView json, StringView name)
 {
@@ -193,6 +232,15 @@ ViewImplementation& WebContentPage::view() const
     return *view;
 }
 
+ViewImplementation* WebContentPage::view_if_exists() const
+{
+    if (!has_traversable())
+        return nullptr;
+    if (auto view = traversable().view(); view.has_value())
+        return &*view;
+    return nullptr;
+}
+
 bool WebContentPage::displays_tab() const
 {
     return traversable().display_page() == this;
@@ -238,6 +286,23 @@ Optional<CanonicalNavigable&> WebContentPage::hosted_navigable(Web::HTML::CrossP
     if (!navigable.has_value() || !traversable().hosts(*navigable, *this))
         return {};
     return *navigable;
+}
+
+Optional<CanonicalNavigable&> WebContentPage::hosted_or_populating_navigable(Web::HTML::CrossProcessId navigable_id) const
+{
+    if (auto navigable = hosted_navigable(navigable_id); navigable.has_value())
+        return navigable;
+    auto navigable = traversable().find(navigable_id);
+    if (!navigable.has_value())
+        return {};
+    bool populating = false;
+    navigable->for_each_populated_document_state([&](CanonicalDocumentState const& document_state) {
+        if (document_state.populated_document->document->host() == this)
+            populating = true;
+    });
+    if (!populating)
+        return {};
+    return navigable;
 }
 
 // A page standing in for a lost document hosts its navigable, but not the document.
@@ -665,6 +730,8 @@ void WebContentPage::fail_renderer_owned_downloads()
         file_downloader.fail_download(download_id, "Download process exited"_string);
 }
 
+static void dismiss_passkey_prompt(WebContentPage&, AuthenticatorManager::CeremonyCancellation const&);
+
 void WebContentPage::close()
 {
     if (m_traversable) {
@@ -673,7 +740,18 @@ void WebContentPage::close()
     }
     PictureInPictureManager::the().close_window(*this);
     NotificationManager::the().page_did_close(*this);
+    // NB: What the user is being asked for a request of this page goes away with the page.
+    // NB: A prompt that goes away can end its request, which takes the request out of the map.
+    Vector<NonnullRefPtr<AuthenticatorManager::CeremonyCancellation>> cancellations;
+    for (auto const& [request_id, request] : m_active_web_authentication_requests)
+        cancellations.append(request.cancellation);
+    for (auto const& cancellation : cancellations)
+        dismiss_passkey_prompt(*this, *cancellation);
+    // NB: The page is closed before its requests end, so that nothing they do reaches for its view.
     m_is_open = false;
+    for (auto request_id : m_active_web_authentication_requests.keys())
+        end_web_authentication_request(request_id);
+    m_conditional_get_assertion_requests.clear();
     // NB: The process can outlive the page, for the shared workers it runs, or for other pages.
     if (m_client) {
         WorkerAgentManager::the().remove_web_content_page_owner(*m_client, m_id);
@@ -689,7 +767,7 @@ void WebContentPage::close()
     m_had_user_edits = false;
     m_history_recorded_url_for_current_load.clear();
     if (m_client) {
-        m_client->update_audio_capture_permission();
+        m_client->update_capture_permissions();
         if (auto* bidi = WebDriverBiDi::the())
             bidi->push_session_state_for_client(*m_client);
         m_client->forget_audio_playback(m_id);
@@ -981,8 +1059,17 @@ void WebContentPage::did_create_child_frame(Web::HTML::CrossProcessId parent_fra
         return;
     }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#initialize-the-navigable
+    // 2. Let entry be a new session history entry, with
+    //      URL: documentState's document's URL
+    // NB: That document is the new browsing context's initial about:blank document, created from about:blank.
+    if (!Web::HTML::url_matches_about_blank(initial_history_entry.url)) {
+        client().did_misbehave("did_create_child_frame"sv, "initial session history entry is not about:blank"sv);
+        return;
+    }
+
     hosted_state.container.document_active_sandboxing_flag_set = container_document->active_sandboxing_flag_set();
-    hosted_state.container.document_embedder_policy = container_document->embedder_policy();
+    hosted_state.container.document_policy_container.embedder_policy = container_document->embedder_policy();
     hosted_state.container.document_permissions_policy = container_document->permissions_policy();
     traversable.adopt_nested_history_for_created_child(*parent_navigable, *container_document, frame_id);
 
@@ -1206,15 +1293,15 @@ void WebContentPage::did_inspect_accessibility_tree(String accessibility_tree)
     }
 }
 
-void WebContentPage::did_get_accessibility_tree(u64 sequence, Vector<AccessibilityNodeData> nodes)
+void WebContentPage::did_get_accessibility_tree(u64 sequence, EncodedAccessibilityTree tree)
 {
     if (displays_tab()) {
         if (view().on_accessibility_tree_received)
-            view().on_accessibility_tree_received(sequence, move(nodes));
+            view().on_accessibility_tree_received(sequence, move(tree));
     }
 }
 
-void WebContentPage::did_change_accessibility_tree(u64 base_sequence, u64 sequence, AccessibilityTreeDelta delta)
+void WebContentPage::did_change_accessibility_tree(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta delta)
 {
     if (displays_tab()) {
         if (view().on_accessibility_tree_changed)
@@ -1763,6 +1850,8 @@ void WebContentPage::did_request_date_picker(Utf16String input_type, Utf16String
 
 static Optional<Web::Permissions::PermissionName> permission_name_from(Utf16String const& name)
 {
+    if (name == "camera"_utf16)
+        return Web::Permissions::PermissionName::Camera;
     if (name == "geolocation"_utf16)
         return Web::Permissions::PermissionName::Geolocation;
     if (name == "microphone"_utf16)
@@ -1776,6 +1865,8 @@ static Optional<Web::Permissions::PermissionName> permission_name_from(Utf16Stri
 static Optional<Web::PermissionsPolicy::PolicyControlledFeature> policy_controlled_feature_for(Web::Permissions::PermissionName name)
 {
     switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return Web::PermissionsPolicy::PolicyControlledFeature::Camera;
     case Web::Permissions::PermissionName::Geolocation:
         return Web::PermissionsPolicy::PolicyControlledFeature::Geolocation;
     case Web::Permissions::PermissionName::Microphone:
@@ -1877,7 +1968,7 @@ RefPtr<CanonicalDocument> WebContentPage::hosted_document_with_id(Web::HTML::Cro
     return found;
 }
 
-void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name)
+void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device)
 {
     auto permission_name = permission_name_from(name);
     if (!permission_name.has_value()) {
@@ -1956,6 +2047,9 @@ void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProc
     // When the system hasn't yet let the browser use the feature either, the prompt says the system will ask next.
     auto show_os_hint = [&] {
         switch (*permission_name) {
+        case Web::Permissions::PermissionName::Camera:
+            // FIXME: Ask the system for the camera where it keeps one from the browser (macOS).
+            return false;
         case Web::Permissions::PermissionName::Geolocation:
             return Application::the().geolocation_authorization() == Core::GeolocationAuthorization::NotDetermined;
         case Web::Permissions::PermissionName::Notifications:
@@ -1966,6 +2060,13 @@ void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProc
         VERIFY_NOT_REACHED();
     }();
     PermissionPromptRequest request { *permission_name, *top_level_origin, is_file, show_os_hint };
+    // A page that names no camera gets the one the user chooses, where there are several to choose from.
+    if (*permission_name == Web::Permissions::PermissionName::Camera && !names_device) {
+        if (auto cameras = client().camera_devices(); cameras.size() > 1) {
+            for (auto const& camera : cameras)
+                request.devices.append({ camera.dom_device_id, String::from_utf8_with_replacement_character(camera.label), camera.is_default });
+        }
+    }
 
     view().request_permission_prompt(move(request), [page = NonnullRefPtr(*this), request_id, document_id, permission_name = *permission_name, top_level_origin = *top_level_origin, is_file, generation_when_asked](Web::Permissions::PromptOutcome outcome) {
         if (!page->is_open())
@@ -1983,6 +2084,10 @@ void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProc
                 if (auto result = page->client().grant_audio_capture_to_file(page->view().url()); result.is_error())
                     warnln("Unable to grant audio capture: {}", result.error());
             }
+            if (state == Web::Permissions::EffectiveState::Granted && permission_name == Web::Permissions::PermissionName::Camera) {
+                if (auto result = page->client().grant_camera_capture_to_file(page->view().url()); result.is_error())
+                    warnln("Unable to grant camera capture: {}", result.error());
+            }
         } else {
             auto& manager = *page->view().session().permission_manager;
 
@@ -1999,6 +2104,8 @@ void WebContentPage::did_request_permission(u64 request_id, Web::HTML::CrossProc
         auto is_microphone = permission_name == Web::Permissions::PermissionName::Microphone;
         if (is_microphone)
             page->client().update_audio_capture_permission();
+        if (permission_name == Web::Permissions::PermissionName::Camera)
+            page->client().update_camera_capture_permission();
 
         if (!is_microphone || state != Web::Permissions::EffectiveState::Granted) {
             page->async_permission_request_completed(request_id, state);
@@ -2033,6 +2140,8 @@ Web::Permissions::PermissionSnapshot WebContentPage::set_permission_for_testing(
             manager.set_decision(*permission_name, *top_level_origin, {});
         if (*permission_name == Web::Permissions::PermissionName::Microphone)
             client().update_audio_capture_permission();
+        if (*permission_name == Web::Permissions::PermissionName::Camera)
+            client().update_camera_capture_permission();
         client().add_permission_origin(*top_level_origin);
     }
     return manager.snapshot_for(client().permission_origins());
@@ -2104,6 +2213,358 @@ Web::Permissions::PermissionSnapshot WebContentPage::advance_permission_clock_fo
     auto& manager = *view().session().permission_manager;
     manager.age_origin_for_testing(view().url().origin(), AK::Duration::from_milliseconds(static_cast<i64>(milliseconds)));
     return manager.snapshot_for(client().permission_origins());
+}
+
+// Whether a ceremony is one of conditional mediation, which offers credentials for a form control and does not tell the
+// user that there are none.
+enum class IsConditionalMediation : u8 {
+    No,
+    Yes,
+};
+
+static AuthenticatorManager::UserInterface web_authentication_user_interface(WebContentPage&, IsConditionalMediation, NonnullRefPtr<AuthenticatorManager::CeremonyCancellation>);
+
+// The view to show and ask the user things for the request in. A page that closed has none: Its view can be gone,
+// and with it the tab. A request that was taken back has none either: The view can show another ceremony by now.
+static ViewImplementation* view_to_ask_user_in(WebContentPage& page, AuthenticatorManager::CeremonyCancellation const& cancellation)
+{
+    if (!page.is_open() || cancellation.is_cancelled())
+        return nullptr;
+    return page.view_if_exists();
+}
+
+// Takes away what the user is being shown or asked for the request, when its ceremony ends without them.
+// NB: This is before the request is taken back, and only for the ceremony that the user of the view is asked for.
+static void dismiss_passkey_prompt(WebContentPage& page, AuthenticatorManager::CeremonyCancellation const& cancellation)
+{
+    auto* view = view_to_ask_user_in(page, cancellation);
+    if (!view || !AuthenticatorManager::the().is_ceremony_with_user(view->view_id(), cancellation))
+        return;
+    if (view->on_dismiss_passkey_prompt)
+        view->on_dismiss_passkey_prompt();
+}
+
+// What the browser process itself knows about a document that asks for a WebAuthn ceremony. A renderer is not asked:
+// One that an attacker controls would say what serves the attacker.
+struct WebAuthenticationDocumentFacts {
+    NonnullRefPtr<CanonicalDocument> document;
+    // https://w3c.github.io/webappsec-credential-management/#same-origin-with-its-ancestors
+    bool same_origin_with_ancestors { true };
+    // Whether the permissions policy of the document allows the feature for its origin.
+    bool is_allowed_by_permissions_policy { false };
+    // Whether the document and every document above it have a potentially trustworthy origin. The API is exposed
+    // only in a secure context, which a renderer that an attacker controls does not have to care about.
+    bool is_secure_context { false };
+    // Whether the tab of the document is the one that the user sees.
+    bool is_visible { false };
+};
+
+static Optional<WebAuthenticationDocumentFacts> web_authentication_document_facts(WebContentPage const& page, Web::HTML::CrossProcessId document_id, Web::PermissionsPolicy::PolicyControlledFeature feature)
+{
+    Optional<WebAuthenticationDocumentFacts> facts;
+    // NB: A renderer can still ask for a page whose traversable is gone.
+    if (!page.has_traversable())
+        return facts;
+    page.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        // NB: Only the document that the navigable shows can ask. A document that a navigation has made but not shown
+        //     yet has an origin that the user does not see, and a renderer that an attacker controls could ask for it.
+        NonnullRefPtr<CanonicalDocument> document = navigable.active_document();
+        if (document->id() != document_id || document->host() != &page)
+            return IterationDecision::Continue;
+
+        WebAuthenticationDocumentFacts found { .document = document };
+        // 3. For each navigable of document's ancestor navigables: if navigable's active document's origin is not
+        //    same origin with origin, return false.
+        for (auto const* ancestor = navigable.parent(); ancestor; ancestor = ancestor->parent()) {
+            if (!ancestor->active_document().origin().is_same_origin(document->origin())) {
+                found.same_origin_with_ancestors = false;
+                break;
+            }
+        }
+        auto is_trustworthy = [](URL::Origin const& origin) {
+            return Web::SecureContexts::is_origin_potentially_trustworthy(origin) == Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy;
+        };
+        found.is_secure_context = is_trustworthy(document->origin());
+        for (auto const* ancestor = navigable.parent(); ancestor && found.is_secure_context; ancestor = ancestor->parent())
+            found.is_secure_context = is_trustworthy(ancestor->active_document().origin());
+        // NB: A page that the user does not see does not get to ask them things, such as with the prompt of the
+        //     platform, which shows over whatever the user is doing.
+        found.is_visible = navigable.top_level_traversable().system_visibility_state() == Web::HTML::VisibilityState::Visible;
+        found.is_allowed_by_permissions_policy = Web::PermissionsPolicy::check_permissions_policy(document->permissions_policy(), feature, document->origin(), document->origin()) == Web::PermissionsPolicy::FeatureValue::Enabled;
+        facts = found;
+        return IterationDecision::Break;
+    });
+    return facts;
+}
+
+void WebContentPage::did_request_make_credential(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request)
+{
+    auto facts = web_authentication_document_facts(*this, document_id, Web::PermissionsPolicy::PolicyControlledFeature::PublickeyCredentialsCreate);
+    // NB: A renderer that asks for a document that is not a secure context, or whose permissions policy does not
+    //     allow the feature, skipped its own checks.
+    // NB: A page can host a document before it has a view, and after its view is gone.
+    if (!facts.has_value() || !view_if_exists() || !facts->is_secure_context || !facts->is_visible || !facts->is_allowed_by_permissions_policy) {
+        async_make_credential_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        return;
+    }
+    // https://w3c.github.io/webauthn/#sctn-createCredential
+    // 2. If sameOriginWithAncestors is false:
+    //    2. If the relevant global object, as determined by the calling create() implementation, does not have
+    //       transient activation:
+    //       1. Throw a "NotAllowedError" DOMException.
+    //    3. Consume user activation of the relevant global object.
+    // NB: The renderer did these steps with the activation of its window. This is the activation that this process
+    //     gave the page for input of the user, which a renderer cannot claim.
+    if (!facts->same_origin_with_ancestors && !consume_transient_user_activation()) {
+        async_make_credential_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        return;
+    }
+    auto document = facts->document;
+    // NB: This goes into the client data that the Relying Party trusts, so it is never what the renderer says.
+    request.same_origin_with_ancestors = facts->same_origin_with_ancestors;
+    auto cancellation = start_web_authentication_request(request_id, WebAuthenticationCeremony::MakeCredential, request.timeout);
+    AuthenticatorManager::Caller caller { .view_id = view().view_id(), .origin = document->origin(), .top_level_origin = document->top_level_origin(), .cancellation = cancellation };
+    auto user_interface = web_authentication_user_interface(*this, IsConditionalMediation::No, cancellation);
+    AuthenticatorManager::the().make_credential(move(caller), move(request), move(user_interface), [page = NonnullRefPtr { *this }, request_id, cancellation](auto result) {
+        // NB: A request that was taken back has its answer, and its ID can be that of another request by now.
+        if (cancellation->is_cancelled())
+            return;
+        dismiss_passkey_prompt(*page, *cancellation);
+        page->end_web_authentication_request(request_id);
+        page->async_make_credential_completed(request_id, move(result));
+    });
+}
+
+void WebContentPage::did_request_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request)
+{
+    // NB: A page can host a document before it has a view, and after its view is gone.
+    if (!view_if_exists()) {
+        async_get_assertion_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        return;
+    }
+    bool was_asking_user = false;
+    if (request.is_conditional) {
+        // NB: A request with conditional mediation waits without a timer, so what a renderer can make this process
+        //     keep is one request for each document that the page shows. A request of a document that is gone goes,
+        //     and so does the earlier request of the same document, which the new one takes the place of.
+        auto facts = web_authentication_document_facts(*this, document_id, Web::PermissionsPolicy::PolicyControlledFeature::PublickeyCredentialsGet);
+        Vector<ConditionalGetAssertionRequest> ended_requests;
+        for (size_t i = 0; i < m_conditional_get_assertion_requests.size();) {
+            auto const& pending = m_conditional_get_assertion_requests[i];
+            bool is_replaced = pending.document_id == document_id;
+            if (is_replaced || !web_authentication_document_facts(*this, pending.document_id, Web::PermissionsPolicy::PolicyControlledFeature::PublickeyCredentialsGet).has_value()) {
+                was_asking_user |= is_replaced && pending.is_asking_user;
+                ended_requests.append(m_conditional_get_assertion_requests.take(i));
+                continue;
+            }
+            ++i;
+        }
+        for (auto const& ended : ended_requests) {
+            auto active_request = m_active_web_authentication_requests.get(ended.request_id);
+            if (!active_request.has_value())
+                continue;
+            // NB: The chooser of a request that ends has no ceremony to answer anymore.
+            dismiss_passkey_prompt(*this, *active_request->cancellation);
+            end_web_authentication_request(ended.request_id);
+            async_get_assertion_completed(ended.request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        }
+        // NB: A renderer that asks for a document that the page does not show, that is not a secure context, or
+        //     whose permissions policy does not allow the feature, skipped its own checks.
+        if (!facts.has_value() || !facts->is_secure_context || !facts->is_allowed_by_permissions_policy) {
+            async_get_assertion_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+            return;
+        }
+    }
+
+    (void)start_web_authentication_request(request_id, request.is_conditional ? WebAuthenticationCeremony::GetAssertionWithConditionalMediation : WebAuthenticationCeremony::GetAssertion, request.timeout);
+
+    // NB: A virtual authenticator answers at once, as there is no user to wait for.
+    if (!request.is_conditional || AuthenticatorManager::the().has_virtual_authenticators_for(view().view_id())) {
+        run_get_assertion(request_id, document_id, move(request));
+        return;
+    }
+
+    m_conditional_get_assertion_requests.append(ConditionalGetAssertionRequest { .request_id = request_id, .document_id = document_id, .request = move(request) });
+    // NB: The user was choosing a credential for the request that this one took the place of, and the form control
+    //     that they chose it for can still have the focus, so the new request offers its credentials at once.
+    if (was_asking_user)
+        did_focus_web_authentication_field(document_id);
+}
+
+void WebContentPage::run_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request)
+{
+    auto active_request = m_active_web_authentication_requests.get(request_id);
+    if (!active_request.has_value())
+        return;
+    auto cancellation = active_request->cancellation;
+
+    auto is_conditional = request.is_conditional;
+    auto complete = [page = NonnullRefPtr { *this }, request_id, is_conditional, cancellation](Web::WebAuthentication::GetAssertionResult result) {
+        // NB: A request that was taken back has its answer, and its ID can be that of another request by now.
+        if (cancellation->is_cancelled())
+            return;
+        dismiss_passkey_prompt(*page, *cancellation);
+        auto& pending_requests = page->m_conditional_get_assertion_requests;
+        auto index_of_pending_request = pending_requests.find_first_index_if([&](auto const& pending) { return pending.request_id == request_id; });
+        if (is_conditional && index_of_pending_request.has_value()) {
+            pending_requests[*index_of_pending_request].is_asking_user = false;
+            // NB: The request stays pending when the user chooses no credential, or when there is none to choose.
+            if (result.has<Web::WebAuthentication::AuthenticatorError>() && result.get<Web::WebAuthentication::AuthenticatorError>() == Web::WebAuthentication::AuthenticatorError::NotAllowed)
+                return;
+            pending_requests.remove(*index_of_pending_request);
+        }
+        page->end_web_authentication_request(request_id);
+        page->async_get_assertion_completed(request_id, move(result));
+    };
+
+    auto facts = web_authentication_document_facts(*this, document_id, Web::PermissionsPolicy::PolicyControlledFeature::PublickeyCredentialsGet);
+    // NB: A renderer that asks for a document that is not a secure context, or whose permissions policy does not
+    //     allow the feature, skipped its own checks.
+    // NB: A page can host a document before it has a view, and after its view is gone.
+    if (!facts.has_value() || !view_if_exists() || !facts->is_secure_context || !facts->is_visible || !facts->is_allowed_by_permissions_policy) {
+        complete(Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        return;
+    }
+    auto document = facts->document;
+    // NB: This goes into the client data that the Relying Party trusts, so it is never what the renderer says.
+    request.same_origin_with_ancestors = facts->same_origin_with_ancestors;
+    AuthenticatorManager::Caller caller { .view_id = view().view_id(), .origin = document->origin(), .top_level_origin = document->top_level_origin(), .cancellation = cancellation };
+    AuthenticatorManager::the().get_assertion(move(caller), move(request), web_authentication_user_interface(*this, is_conditional ? IsConditionalMediation::Yes : IsConditionalMediation::No, cancellation), move(complete));
+}
+
+static AuthenticatorManager::UserInterface web_authentication_user_interface(WebContentPage& this_page, IsConditionalMediation is_conditional_mediation, NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> cancellation)
+{
+    AuthenticatorManager::UserInterface user_interface;
+    user_interface.choose = [page = NonnullRefPtr { this_page }, is_conditional_mediation, cancellation](PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options, Function<void(Optional<u32>)> on_choice) {
+        // NB: With conditional mediation, the user is not told that there is no credential.
+        if (options.is_empty() && is_conditional_mediation == IsConditionalMediation::Yes) {
+            on_choice({});
+            return;
+        }
+        auto* view = view_to_ask_user_in(*page, *cancellation);
+        if (!view) {
+            on_choice({});
+            return;
+        }
+        // NB: Without a user interface to ask with, the first option is used: the newest credential, or the
+        //     built-in authenticator. With conditional mediation the user did not ask to sign in, so none is used.
+        //     When the passkeys were not read, the first option is to try again, which no user asked for here.
+        if (!view->on_request_passkey_choice) {
+            on_choice(options.is_empty() || is_conditional_mediation == IsConditionalMediation::Yes || kind == PasskeyChoiceKind::PasskeysNotRead ? Optional<u32> {} : Optional<u32> { 0 });
+            return;
+        }
+        view->on_request_passkey_choice(kind, rp_id, options, move(on_choice));
+    };
+    if (this_page.view().on_request_security_key_prompt) {
+        user_interface.show_security_key_prompt = [page = NonnullRefPtr { this_page }, cancellation](SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
+            if (auto* view = view_to_ask_user_in(*page, *cancellation); view && view->on_request_security_key_prompt)
+                view->on_request_security_key_prompt(kind, rp_id, qr_code, move(on_cancel));
+        };
+        if (this_page.view().on_update_phone_prompt) {
+            user_interface.show_phone_prompt_state = [page = NonnullRefPtr { this_page }, cancellation](PhonePromptState state) {
+                if (auto* view = view_to_ask_user_in(*page, *cancellation); view && view->on_update_phone_prompt)
+                    view->on_update_phone_prompt(state);
+            };
+        }
+        user_interface.dismiss_passkey_prompt = [page = NonnullRefPtr { this_page }, cancellation] {
+            dismiss_passkey_prompt(*page, *cancellation);
+        };
+        user_interface.request_pin = [page = NonnullRefPtr { this_page }, cancellation](PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+            auto* view = view_to_ask_user_in(*page, *cancellation);
+            if (!view || !view->on_request_pin) {
+                on_pin({});
+                return;
+            }
+            view->on_request_pin(reason, rp_id, move(on_pin));
+        };
+        user_interface.show_message = [page = NonnullRefPtr { this_page }, cancellation](PasskeyMessage message, String const& rp_id) {
+            if (auto* view = view_to_ask_user_in(*page, *cancellation); view && view->on_show_passkey_message)
+                view->on_show_passkey_message(message, rp_id);
+        };
+    }
+    return user_interface;
+}
+
+// NB: The range that a timeout is corrected to, and the timeout of a request that has none.
+static constexpr u32 SHORTEST_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS = 5 * 60 * 1000;
+static constexpr u32 LONGEST_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS = 10 * 60 * 1000;
+static constexpr u32 DEFAULT_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS = SHORTEST_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS;
+
+// https://w3c.github.io/webauthn/#sctn-createCredential
+// https://w3c.github.io/webauthn/#sctn-getAssertion
+NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> WebContentPage::start_web_authentication_request(u64 request_id, WebAuthenticationCeremony ceremony, Optional<u32> timeout)
+{
+    // NB: A process that an attacker controls can use the ID of a request again.
+    if (auto earlier_request = m_active_web_authentication_requests.get(request_id); earlier_request.has_value())
+        dismiss_passkey_prompt(*this, *earlier_request->cancellation);
+    end_web_authentication_request(request_id);
+
+    auto cancellation = adopt_ref(*new AuthenticatorManager::CeremonyCancellation);
+
+    // If pkOptions.timeout is present, check if its value lies within a reasonable range as defined by the client and
+    // if not, correct it to the closest value lying within that range. Set a timer lifetimeTimer to this adjusted
+    // value. If pkOptions.timeout is not present, then set lifetimeTimer to a client-specific default.
+    RefPtr<Core::Timer> lifetime_timer;
+    if (ceremony != WebAuthenticationCeremony::GetAssertionWithConditionalMediation) {
+        auto adjusted_timeout = clamp(timeout.value_or(DEFAULT_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS), SHORTEST_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS, LONGEST_WEB_AUTHENTICATION_TIMEOUT_IN_MILLISECONDS);
+        // NB: The request owns the timer, and the page owns the request.
+        lifetime_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(adjusted_timeout), [this, request_id, ceremony] {
+            auto request = m_active_web_authentication_requests.get(request_id);
+            if (!request.has_value())
+                return;
+            // NB: The timer and the page outlive the end of the request, which would otherwise take both away here.
+            NonnullRefPtr protected_page { *this };
+            auto protected_timer = request->lifetime_timer;
+
+            // If lifetimeTimer expires, for each authenticator in issuedRequests invoke the authenticatorCancel
+            // operation on authenticator and remove authenticator from issuedRequests.
+            dismiss_passkey_prompt(*this, *request->cancellation);
+            end_web_authentication_request(request_id);
+            if (ceremony == WebAuthenticationCeremony::MakeCredential)
+                async_make_credential_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+            else
+                async_get_assertion_completed(request_id, Web::WebAuthentication::AuthenticatorError::NotAllowed);
+        });
+        lifetime_timer->start();
+    }
+
+    m_active_web_authentication_requests.set(request_id, { cancellation, move(lifetime_timer) });
+    return cancellation;
+}
+
+// NB: What the ceremony still does for the request has no effect after this.
+void WebContentPage::end_web_authentication_request(u64 request_id)
+{
+    // NB: A request with conditional mediation that waits for the user is one ceremony with its ID.
+    m_conditional_get_assertion_requests.remove_all_matching([&](auto const& pending) { return pending.request_id == request_id; });
+    auto request = m_active_web_authentication_requests.take(request_id);
+    if (!request.has_value())
+        return;
+    if (request->lifetime_timer)
+        request->lifetime_timer->stop();
+    request->cancellation->cancel();
+}
+
+void WebContentPage::did_cancel_web_authentication_request(u64 request_id)
+{
+    if (auto request = m_active_web_authentication_requests.get(request_id); request.has_value()) {
+        dismiss_passkey_prompt(*this, *request->cancellation);
+        end_web_authentication_request(request_id);
+    }
+    m_conditional_get_assertion_requests.remove_all_matching([&](auto const& pending) { return pending.request_id == request_id; });
+}
+
+void WebContentPage::did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id)
+{
+    auto index = m_conditional_get_assertion_requests.find_first_index_if([&](auto const& pending) { return pending.document_id == document_id; });
+    if (!index.has_value() || m_conditional_get_assertion_requests[*index].is_asking_user)
+        return;
+    auto& pending = m_conditional_get_assertion_requests[*index];
+    pending.is_asking_user = true;
+    // NB: The ceremony can end at once, and then takes the pending request away.
+    auto request_id = pending.request_id;
+    auto request = pending.request;
+    run_get_assertion(request_id, document_id, move(request));
 }
 
 void WebContentPage::did_request_show_notification(u64 notification_id, Web::HTML::CrossProcessId document_id, Web::NotificationsAPI::NotificationData data, Optional<Gfx::ShareableBitmap> icon)
@@ -2276,10 +2737,30 @@ void WebContentPage::set_audibility(Audio::Audibility audibility)
     if (m_audibility == audibility)
         return;
     m_audibility = audibility;
+    update_system_sleep_inhibitor();
     if (m_traversable) {
         if (auto view = m_traversable->view(); view.has_value())
             view->update_audibility({});
     }
+}
+
+// The AudioServer judges audibility from what the page actually plays, so the page's own process has no say in it.
+void WebContentPage::update_system_sleep_inhibitor()
+{
+    if (m_audibility == Audio::Audibility::Inaudible || Application::browser_options().headless_mode.has_value()) {
+        m_system_sleep_inhibitor = nullptr;
+        return;
+    }
+    if (m_system_sleep_inhibitor)
+        return;
+
+    // The reason names the tab's site rather than the page's, which may be an isolated iframe.
+    ByteString reason = "Playing audio"sv;
+    if (m_traversable) {
+        if (auto view = m_traversable->view(); view.has_value())
+            reason = sleep_inhibition_reason("Playing audio"sv, view->url(), view->is_private());
+    }
+    m_system_sleep_inhibitor = SharedSystemSleepInhibitor::for_reason(reason);
 }
 
 void WebContentPage::set_capturing_audio(bool capturing)
@@ -2301,6 +2782,17 @@ void WebContentPage::did_change_media_session_state(Optional<Web::MediaSession::
     if (!view.has_value())
         return;
     Application::the().media_session_coordinator().update({ view->view_id(), m_id, view->is_private() == IsPrivate::Yes }, move(state), view->title().to_utf8());
+}
+
+void WebContentPage::set_capturing_video(bool capturing)
+{
+    if (m_capturing_video == capturing)
+        return;
+    m_capturing_video = capturing;
+    if (m_traversable) {
+        if (auto view = m_traversable->view(); view.has_value())
+            view->update_camera_capture({});
+    }
 }
 
 void WebContentPage::did_change_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
@@ -2361,12 +2853,45 @@ void WebContentPage::did_request_key_event_for_testing(Web::KeyEvent event)
     view().enqueue_input_event(move(event));
 }
 
+// NB: The process hosting a document reports the URL its URL and history update steps gave the document. Only a URL
+//     the document could have been given is accepted: one it can have its URL rewritten to, as history.pushState(),
+//     history.replaceState(), the navigation API and fragment navigations require; one of its origin, as
+//     document.open() gives it the URL of an entry document of its origin; or, for an about:blank document, one that
+//     matches about:blank, as a new child navigable or popup is given. Any other URL could name a document of another
+//     origin, or a local file.
+static bool document_may_have_url(WebContentPage const& page, CanonicalNavigable const& navigable, Web::HTML::CrossProcessId document_id, URL::URL const& url)
+{
+    auto document = navigable.document_with_id(document_id);
+    if (!document || document->host() != &page)
+        return false;
+    if (Web::HTML::url_matches_about_blank(url) && Web::HTML::url_matches_about_blank(document->creation_url()))
+        return true;
+    if (url.origin().is_same_origin(document->origin()))
+        return true;
+
+    // NB: The document's URL is its creation URL, or one it was given since, which is the URL of the navigable's active
+    //     session history entry, or of a same-document entry still queued.
+    if (Web::HTML::can_have_its_url_rewritten(document->creation_url(), url))
+        return true;
+    if (document == &navigable.active_document()) {
+        if (auto const& entry = navigable.active_session_history_entry(); entry && Web::HTML::can_have_its_url_rewritten(entry->url, url))
+            return true;
+    }
+    return any_of(page.traversable().queued_same_document_session_history_entries(navigable), [&](auto const& entry) {
+        return entry->document_state->document == document && Web::HTML::can_have_its_url_rewritten(entry->url, url);
+    });
+}
+
 void WebContentPage::request_history_operation(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters parameters)
 {
-    // Only the process hosting a navigable's active document appends its synchronous navigation steps.
-    if (auto const* same_document = parameters.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>(); same_document && !hosted_navigable(same_document->navigable_id).has_value()) {
-        async_complete_history_operation(operation_id, {}, traversable().session_history().size());
-        return;
+    // Only the process hosting a navigable's active document appends its synchronous navigation steps, and only for a
+    // URL its document could have.
+    if (auto const* same_document = parameters.get_pointer<Web::FinalizeSameDocumentNavigationHistoryOperationParameters>()) {
+        auto navigable = hosted_navigable(same_document->navigable_id);
+        if (!navigable.has_value() || !document_may_have_url(*this, *navigable, same_document->document_id, same_document->target_entry.url)) {
+            async_complete_history_operation(operation_id, {}, traversable().session_history().size());
+            return;
+        }
     }
     traversable().enqueue_history_operation(operation_id, move(parameters), *this);
 }
@@ -2660,6 +3185,11 @@ void WebContentPage::did_request_spell_check(u64 request_id, Utf16String text)
 void WebContentPage::did_request_writing_suggestion(u64 request_id, Utf16String text, u32 caret_offset)
 {
     view().did_request_writing_suggestion({}, *this, request_id, move(text), caret_offset);
+}
+
+void WebContentPage::did_request_text_replacement(u64 request_id, Utf16String text)
+{
+    view().did_request_text_replacement({}, *this, request_id, move(text));
 }
 
 void WebContentPage::did_get_translation_language_sample(u64 request_id, Web::TranslationLanguageSample sample)
@@ -3639,7 +4169,10 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
     auto canonical_key = canonical_storage_key(environment_id);
     if (!canonical_key.has_value())
         return 0;
-    return client().session().storage_jar->usage(*canonical_key);
+    auto usage = client().session().storage_jar->usage(*canonical_key);
+    if (auto* store = client().session().file_system_store.ptr())
+        usage += store->usage(*canonical_key);
+    return usage;
 }
 
 void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
@@ -3727,6 +4260,12 @@ Messages::WebContentTestClient::DidRequestTabIsCapturingAudioForTestingResponse 
 {
     auto view = traversable().view();
     return view.has_value() && view->is_capturing_audio();
+}
+
+Messages::WebContentTestClient::DidRequestTabIsCapturingVideoForTestingResponse WebContentPage::did_request_tab_is_capturing_video_for_testing()
+{
+    auto view = traversable().view();
+    return view.has_value() && view->is_capturing_video();
 }
 
 void WebContentPage::report_audio_capture_for_testing(Web::PageId labelled_page_id, bool capturing)
@@ -3840,6 +4379,16 @@ Messages::WebContentTestClient::DidRequestReportedSessionHistoryForTestingRespon
     if (displays_tab())
         return { view().reported_session_history_for_testing({}) };
     return { "{}"_string };
+}
+
+Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentPage::did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
+{
+    // NB: The storage key is the one of the environment as this process knows it, not one that the page names.
+    auto canonical_key = canonical_storage_key(environment_id);
+    auto* store = client().session().file_system_store.ptr();
+    if (!canonical_key.has_value() || !store)
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    return store->handle_request(*canonical_key, bit_cast<FlatPtr>(&client()), environment_id, request);
 }
 
 // https://w3c.github.io/FileAPI/#add-an-entry
@@ -3956,7 +4505,7 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request
     // NB: Only WebDriver reads cookies like HTTP does, for the top-level documents it drives.
     Optional<HTTP::Cookie::PartitionContext> partition_context;
     auto same_site_context = HTTP::Cookie::SameSiteContext::same_site();
-    if (source == HTTP::Cookie::Source::NonHttp) {
+    if (source != HTTP::Cookie::Source::Http) {
         partition_context = cookie_partition_context_for(*this, environment_id, url);
         if (!partition_context.has_value())
             return HTTP::Cookie::VersionedCookie {};
@@ -3965,7 +4514,7 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request
 
     HTTP::Cookie::VersionedCookie cookie;
     cookie.cookie = client().session().cookie_jar->get_cookie(url, source, partition_context, same_site_context);
-    if (source == HTTP::Cookie::Source::NonHttp)
+    if (source != HTTP::Cookie::Source::Http)
         cookie.cookie_version = view().document_cookie_version(url);
     return cookie;
 }

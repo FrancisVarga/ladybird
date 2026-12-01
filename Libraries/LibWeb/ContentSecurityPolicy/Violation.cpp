@@ -5,13 +5,12 @@
  */
 
 #include <AK/ByteBuffer.h>
+#include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibGC/Heap.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/DirectiveOperations.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/ContentSecurityPolicy/SecurityPolicyViolationEvent.h>
 #include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
@@ -23,6 +22,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Infra/JSON.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Fetch/Infrastructure/URL.h>
 
 namespace Web::ContentSecurityPolicy {
@@ -79,30 +79,6 @@ GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_di
     // SPEC ISSUE 2: How, exactly, do we get the status code? We don’t actually store it anywhere.
 
     // 5. Return violation.
-    return violation;
-}
-
-// https://w3c.github.io/webappsec-csp/#create-violation-for-request
-GC::Ref<Violation> Violation::create_a_violation_object_for_request_and_policy(NonnullRefPtr<Fetch::Infrastructure::Request> request, NonnullRefPtr<Policy const> policy)
-{
-    // 1. Let directive be the result of executing § 6.8.1 Get the effective directive for request on request.
-    auto directive = Directives::get_the_effective_directive_for_request(request);
-
-    // NOTE: The spec assumes that the effective directive of a Violation is a non-empty string.
-    //       See the definition of m_effective_directive.
-    VERIFY(directive.has_value());
-
-    // 2. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive
-    //      on request’s client’s global object, policy, and directive.
-    auto client = Fetch::Fetching::resolve_client(request);
-    auto violation = create_a_violation_object_for_global_policy_and_directive(client->global_object(), policy, String { directive->view().to_utf8_but_should_be_ported_to_utf16() });
-
-    // 3. Set violation’s resource to request’s url.
-    // Spec Note: We use request’s url, and not its current url, as the latter might contain information about redirect
-    //            targets to which the page MUST NOT be given access.
-    violation->m_resource = request->url();
-
-    // 4. Return violation.
     return violation;
 }
 

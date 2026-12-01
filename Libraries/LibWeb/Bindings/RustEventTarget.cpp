@@ -9,10 +9,13 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
@@ -23,6 +26,7 @@ namespace Web::Bindings {
 
 GC_DEFINE_ALLOCATOR(RustEventTarget);
 GC_DEFINE_ALLOCATOR(RustEvent);
+GC_DEFINE_ALLOCATOR(RustMouseEvent);
 
 static GC::Ref<JS::HostObject> wrapper_of_owner(JS::Realm& realm, InterfaceName interface_name, RustInterfaceCell& owner)
 {
@@ -77,33 +81,79 @@ RustEvent::RustEvent(Utf16FlyString const& type, DOM::EventInit const& event_ini
 {
 }
 
+void RustEventOwner::set(InterfaceName interface_name, RustInterfaceCell& owner)
+{
+    VERIFY(!m_cell);
+    m_interface_name = interface_name;
+    m_cell = owner;
+}
+
+RustInterfaceCell* RustEventOwner::get(InterfaceName interface_name) const
+{
+    return m_interface_name == interface_name ? m_cell.ptr() : nullptr;
+}
+
+GC::Ref<JS::HostObject> RustEventOwner::create_wrapper(JS::Realm& realm) const
+{
+    VERIFY(m_cell);
+    return wrapper_of_owner(realm, m_interface_name, *m_cell);
+}
+
+void RustEventOwner::visit_edges(GC::Cell::Visitor& visitor)
+{
+    visitor.visit(m_cell);
+}
+
 void RustEvent::set_owner(InterfaceName interface_name, RustInterfaceCell& owner)
 {
-    VERIFY(!m_owner);
-    m_owner_interface_name = interface_name;
-    m_owner = owner;
+    m_owner.set(interface_name, owner);
 }
 
 GC::Ref<JS::HostObject> RustEvent::create_wrapper(JS::Realm& realm)
 {
-    VERIFY(m_owner);
-    return wrapper_of_owner(realm, m_owner_interface_name, *m_owner);
+    return m_owner.create_wrapper(realm);
 }
 
 void RustEvent::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_owner);
+    m_owner.visit_edges(visitor);
 }
 
-RustInterfaceCell* rust_event_owner(DOM::Event const& event, InterfaceName interface_name)
+RustInterfaceCell* RustEvent::rust_event_owner(InterfaceName interface_name) const
 {
-    if (!event.is_owned_by_rust_interface_object())
-        return nullptr;
-    auto const& rust_event = static_cast<RustEvent const&>(event);
-    if (rust_event.m_owner_interface_name != interface_name)
-        return nullptr;
-    return rust_event.m_owner.ptr();
+    return m_owner.get(interface_name);
+}
+
+GC::Ref<RustMouseEvent> RustMouseEvent::create(Utf16FlyString const& type, UIEvents::MouseEventOptions const& options, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+{
+    return GC::Heap::the().allocate<RustMouseEvent>(type, options, page_x, page_y, offset_x, offset_y, time_stamp);
+}
+
+RustMouseEvent::RustMouseEvent(Utf16FlyString const& type, UIEvents::MouseEventOptions const& options, double page_x, double page_y, double offset_x, double offset_y, HighResolutionTime::DOMHighResTimeStamp time_stamp)
+    : MouseEvent(type, options, page_x, page_y, offset_x, offset_y, time_stamp)
+{
+}
+
+void RustMouseEvent::set_owner(InterfaceName interface_name, RustInterfaceCell& owner)
+{
+    m_owner.set(interface_name, owner);
+}
+
+GC::Ref<JS::HostObject> RustMouseEvent::create_wrapper(JS::Realm& realm)
+{
+    return m_owner.create_wrapper(realm);
+}
+
+void RustMouseEvent::visit_edges(Visitor& visitor)
+{
+    Base::visit_edges(visitor);
+    m_owner.visit_edges(visitor);
+}
+
+RustInterfaceCell* RustMouseEvent::rust_event_owner(InterfaceName interface_name) const
+{
+    return m_owner.get(interface_name);
 }
 
 }
@@ -127,6 +177,7 @@ void web_bindings_remove_event_listener_without_options(DOM::EventTarget*, Reado
 DOM::Event* web_bindings_create_event(void* realm, ReadonlyBytes type, bool bubbles, bool cancelable, bool composed);
 RustEvent* web_bindings_create_rust_event(void* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed);
 void web_bindings_set_event_owner(RustEvent*, u16 interface_name, RustInterfaceCell* owner);
+void web_bindings_set_mouse_event_owner(RustMouseEvent*, u16 interface_name, RustInterfaceCell* owner);
 void web_bindings_event_set_is_trusted(DOM::Event*, bool is_trusted);
 bool web_bindings_dispatch_event(DOM::EventTarget*, DOM::Event*);
 bool web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(DOM::EventTarget*, DOM::Event*);
@@ -190,17 +241,17 @@ void web_bindings_add_event_listener(void* realm, DOM::EventTarget* target, Read
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), js_realm);
-    target->add_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(callback_type));
+    target->add_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(callback_type), {});
 }
 
 void web_bindings_add_event_listener_without_options(DOM::EventTarget* target, ReadonlyBytes type, WebIDL::CallbackType* callback)
 {
-    target->add_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback));
+    target->add_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback), {});
 }
 
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget* target, ReadonlyBytes type, WebIDL::CallbackType* callback)
 {
-    target->remove_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback));
+    target->remove_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback), {});
 }
 
 DOM::Event* web_bindings_create_event(void* realm, ReadonlyBytes type, bool bubbles, bool cancelable, bool composed)
@@ -219,6 +270,11 @@ RustEvent* web_bindings_create_rust_event(void* realm, FlatPtr type, bool bubble
 }
 
 void web_bindings_set_event_owner(RustEvent* event, u16 interface_name, RustInterfaceCell* owner)
+{
+    event->set_owner(static_cast<InterfaceName>(interface_name), *owner);
+}
+
+void web_bindings_set_mouse_event_owner(RustMouseEvent* event, u16 interface_name, RustInterfaceCell* owner)
 {
     event->set_owner(static_cast<InterfaceName>(interface_name), *owner);
 }
@@ -279,4 +335,36 @@ void web_bindings_initialize_event(RustEvent* event, FlatPtr type, bool bubbles,
 DOM::EventTarget* web_bindings_event_retarget_against_current_target(DOM::Event* event, DOM::EventTarget* object)
 {
     return DOM::retarget(object, event->current_target().ptr());
+}
+
+// Declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/dom_event_target.rs.
+extern "C" {
+
+DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object);
+void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
+}
+
+DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object)
+{
+    auto* window_proxy = HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
+    if (!window_proxy)
+        return nullptr;
+    return window_proxy->window().ptr();
+}
+
+void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
+{
+    // NB: This makes the IDL callback interface type value of the callback that the bindings converted the callback
+    //     argument to, with the incumbent realm as its callback context, which is the realm that was incumbent then.
+    //     https://webidl.spec.whatwg.org/#js-callback-interface
+    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_realm());
+
+    auto listener = GC::Heap::the().allocate<DOM::DOMEventListener>();
+    listener->type = Utf16FlyString::from_raw(static_cast<FlatPtr>(type));
+    listener->callback = DOM::IDLEventListener::create(callback_type);
+    listener->signal = signal;
+    listener->set_capture(capture);
+    listener->set_passive(passive);
+    listener->set_once(once);
+    target->append_event_listener(*listener);
 }

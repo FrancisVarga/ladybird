@@ -24,11 +24,11 @@ use crate::display_list::effect_geometry::{
     LARGEST_FILTER_READ_REACH_IN_DEVICE_PIXELS, filter_may_spread_at_some_sample,
 };
 pub use crate::display_list::placement::{
-    CompositeClip, RasterSpace, RasterSpaceAnchorKind, RasterSpaceIndex, RunGroupIndex, raster_space_anchors,
+    CompositeClip, RasterSpace, RasterSpaceAnchorKind, RasterSpaceIndex, RunGroupIndex,
 };
 use crate::display_list::placement::{
     EXTENT_LIMIT_IN_DEVICE_PIXELS, MAXIMUM_RASTER_SPACE_COUNT, enclosing_int_rect_within_extent_limit,
-    space_and_ancestors_below_viewport, spatial_nodes_that_move_on_their_own,
+    space_and_ancestors_below_viewport,
 };
 use crate::display_list::reach::Reach;
 use crate::display_list::storage::{DisplayListStorage, ListPosition, ListSpan};
@@ -39,7 +39,9 @@ use crate::display_list::window_server_placement::{
     WindowServerPlacementOfEffect, window_server_placement_of_effect,
 };
 use crate::visual_context::queries::backdrop_reader_by_reading_effect_index;
-use crate::visual_context::{VisualContextTree, WorldTransforms, device_offset_for_index};
+use crate::visual_context::{
+    EntriesWorkedOutAsRead, VisualContextTree, WorldTransformsWorkedOutAsRead, device_offset_for_index,
+};
 use libgfx_rust::{AffineTransform, CornerRadii, FloatMatrix4x4, FloatPoint, IntPoint, IntRect};
 use libipc_rust::wire::{Decode, Encode};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -125,7 +127,10 @@ impl std::fmt::Display for WhyListIsOneLayer {
         formatter.write_str(match self {
             WhyListIsOneLayer::EmptyViewport => "empty viewport",
             WhyListIsOneLayer::EmptyDisplayList => "empty display list",
-            WhyListIsOneLayer::SortingContext3D => "3D sorting context holding an effect that reads or is composited",
+            WhyListIsOneLayer::SortingContext3D => {
+                "3D sorting context holding an effect that is composited, filters what is below it or blends with \
+                 the root group"
+            }
             WhyListIsOneLayer::RootIsolationEffectIsNotPlainGroup => "root isolation effect is not a plain group",
             WhyListIsOneLayer::RecordsBlendWithWhatOtherLayersHoldBelowThem => {
                 "records blend with what other layers hold below them"
@@ -509,20 +514,42 @@ pub struct WindowServerCompositing {
     pub filters_what_is_below_layers: bool,
 }
 
-/// What the window server can show by itself of a stack under the values of one frame.
+/// What the window server can show by itself of a stack under the values of one frame, and what the compositor can
+/// precomposite for it.
 pub struct WhatWindowServerShowsOfFrame<'a> {
     pub compositing: WindowServerCompositing,
     /// Whether it can show the canvas, video or nested context of a media layer by itself.
     pub can_show_media_of_layer: &'a dyn Fn(LayerIndex) -> bool,
     /// Whether it can composite the effect of a composited node by itself, around the layers the node holds.
     pub can_composite_effect_of_node: &'a dyn Fn(PlacementNodeIndex) -> bool,
+    /// Whether the compositor can precomposite the effect of a composited node that the window server cannot composite.
+    pub can_precomposite_effect_of_node: &'a dyn Fn(PlacementNodeIndex) -> bool,
+}
+
+/// How a layer of a frame reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPresentation {
+    /// The compositor composites the layer into the store of the frame.
+    HeldByFrame,
+    /// The window server shows the layer by itself: tile by tile, or as a canvas or video.
+    ShownByWindowServer,
+    /// The compositor precomposites the effect of this band, which the layer is inside: it composites all that is
+    /// inside the effect into a surface of the effect, and the window server shows that surface as one layer.
+    InPrecompositedEffect(BandIndex),
+}
+
+impl LayerPresentation {
+    pub fn is_held_by_frame(self) -> bool {
+        self == LayerPresentation::HeldByFrame
+    }
 }
 
 /// How the window server can composite each composited effect of a stack under the values of one frame, or why it
-/// cannot, by the index of the effect's node.
+/// cannot, and whether the compositor can precomposite the effect, by the index of the effect's node.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowServerPlacementsOfEffects {
     placement_by_node_index: Vec<Option<Result<WindowServerPlacementOfEffect, WhyWindowServerCannotCompositeEffect>>>,
+    can_precomposite_effect_by_node_index: Vec<bool>,
 }
 
 impl WindowServerPlacementsOfEffects {
@@ -533,6 +560,15 @@ impl WindowServerPlacementsOfEffects {
         node_index: PlacementNodeIndex,
     ) -> Option<&Result<WindowServerPlacementOfEffect, WhyWindowServerCannotCompositeEffect>> {
         self.placement_by_node_index.get(node_index.0)?.as_ref()
+    }
+
+    /// Whether the compositor can precomposite the effect of the node: the effect isolates what is inside it from what
+    /// is below it, and reads nothing below it, so that a surface of the effect holds all the effect draws.
+    pub fn can_precomposite_effect_of_node(&self, node_index: PlacementNodeIndex) -> bool {
+        self.can_precomposite_effect_by_node_index
+            .get(node_index.0)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -577,30 +613,42 @@ impl WindowServerPlacementsOfMedia {
     }
 }
 
-/// Where the window server can show the canvases and videos of a stack under the values of one frame, and which layers
-/// it shows by itself where it can show every canvas and video it has a placement for, as the dump tells them.
+/// Where the window server can show the canvases and videos of a stack under the values of one frame, and how each
+/// layer reaches the screen where it can show every canvas and video it has a placement for, as the dump tells them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowServerPresentationOfMedia {
     pub placements: WindowServerPlacementsOfMedia,
     pub placements_of_effects: WindowServerPlacementsOfEffects,
     /// By layer index.
-    pub shown_by_window_server_by_layer_index: Vec<bool>,
+    pub presentation_by_layer_index: Vec<LayerPresentation>,
     pub window_server_compositing: WindowServerCompositing,
 }
 
 impl WindowServerPresentationOfMedia {
-    fn layer_is_shown_by_window_server(&self, layer_index: LayerIndex) -> bool {
-        self.shown_by_window_server_by_layer_index
+    fn presentation_of_layer(&self, layer_index: LayerIndex) -> LayerPresentation {
+        self.presentation_by_layer_index
             .get(layer_index.0)
             .copied()
-            .unwrap_or(false)
+            .unwrap_or(LayerPresentation::HeldByFrame)
+    }
+
+    fn layer_is_shown_by_window_server(&self, layer_index: LayerIndex) -> bool {
+        self.presentation_of_layer(layer_index) == LayerPresentation::ShownByWindowServer
+    }
+
+    /// Whether the compositor precomposites the effect of the composited node of `stack`, which the presentation is of.
+    fn effect_of_node_is_precomposited(&self, stack: &LayerStack, node_index: PlacementNodeIndex) -> bool {
+        self.presentation_by_layer_index.iter().any(|presentation| {
+            matches!(presentation, LayerPresentation::InPrecompositedEffect(band_index)
+                if stack.bands[band_index.0].placement_node_index == node_index)
+        })
     }
 
     /// Why the frame holds a painted layer of `stack`, which the presentation is of, where the window server shows
     /// tiles and still does not show the layer by itself.
     fn why_frame_holds_painted_layer(&self, stack: &LayerStack, layer_index: LayerIndex) -> Option<WhyFrameHoldsLayer> {
         if !self.window_server_compositing.shows_tiles_of_painted_layers
-            || self.layer_is_shown_by_window_server(layer_index)
+            || !self.presentation_of_layer(layer_index).is_held_by_frame()
         {
             return None;
         }
@@ -620,6 +668,9 @@ impl WindowServerPresentationOfMedia {
             can_show_media_of_layer: &|layer_index| matches!(self.placements.of_layer(layer_index), Some(Ok(_))),
             can_composite_effect_of_node: &|node_index| {
                 matches!(self.placements_of_effects.of_node(node_index), Some(Ok(_)))
+            },
+            can_precomposite_effect_of_node: &|node_index| {
+                self.placements_of_effects.can_precomposite_effect_of_node(node_index)
             },
         })
     }
@@ -1292,6 +1343,22 @@ impl LayerStack {
             .and_then(|band_around| self.innermost_composited_band_at_or_around_band[band_around.0])
     }
 
+    /// The bands around `composited_band`, innermost first, whose nodes the compositor composites inside their effects.
+    pub fn composited_bands_around_band_innermost_first(
+        &self,
+        composited_band: BandIndex,
+    ) -> impl Iterator<Item = BandIndex> + '_ {
+        std::iter::successors(self.composited_band_around(composited_band), |&band_index| {
+            self.composited_band_around(band_index)
+        })
+    }
+
+    /// The effect of the innermost of the bands around `composited_band`, if there is one.
+    pub fn composited_effect_around_band(&self, composited_band: BandIndex) -> Option<EffectNodeIndex> {
+        let band_around = self.composited_band_around(composited_band)?;
+        self.nodes[self.bands[band_around.0].placement_node_index.0].composited_effect
+    }
+
     pub fn layer_is_inside_composited_effects(&self, layer_index: LayerIndex) -> bool {
         self.innermost_composited_band_around_layer(layer_index).is_some()
     }
@@ -1310,9 +1377,23 @@ impl LayerStack {
         &self,
         layer_index: LayerIndex,
     ) -> impl Iterator<Item = BandIndex> + '_ {
+        self.composited_bands_around_layer_innermost_first_out_to(layer_index, None)
+    }
+
+    /// As `composited_bands_around_layer_innermost_first`, and no farther out than `outermost_band` where one is given.
+    pub fn composited_bands_around_layer_innermost_first_out_to(
+        &self,
+        layer_index: LayerIndex,
+        outermost_band: Option<BandIndex>,
+    ) -> impl Iterator<Item = BandIndex> + '_ {
         std::iter::successors(
             self.innermost_composited_band_around_layer(layer_index),
-            |&band_index| self.composited_band_around(band_index),
+            move |&band_index| {
+                if Some(band_index) == outermost_band {
+                    return None;
+                }
+                self.composited_band_around(band_index)
+            },
         )
     }
 
@@ -1388,13 +1469,36 @@ impl LayerStack {
         }
     }
 
+    /// The band of the effect the compositor precomposites around the layer: the outermost band around the layer whose
+    /// effect the window server cannot composite by itself, where the compositor can precomposite that effect.
+    fn band_of_precomposited_effect_around_layer(
+        &self,
+        layer_index: LayerIndex,
+        window_server: &WhatWindowServerShowsOfFrame<'_>,
+    ) -> Option<BandIndex> {
+        let node_of_band = |band_index: BandIndex| self.bands[band_index.0].placement_node_index;
+        let outermost_band_window_server_cannot_composite = self
+            .composited_bands_around_layer_innermost_first(layer_index)
+            .filter(|&band_index| !(window_server.can_composite_effect_of_node)(node_of_band(band_index)))
+            .last()?;
+        (window_server.can_precomposite_effect_of_node)(node_of_band(outermost_band_window_server_cannot_composite))
+            .then_some(outermost_band_window_server_cannot_composite)
+    }
+
     /// Why the frame holds the layer whatever it does with the layers around it, as the window server cannot show the
-    /// layer by itself. None for a layer the window server can show.
+    /// layer by itself, and the compositor precomposites no effect around it. None for a layer the window server can
+    /// show, by itself or inside a precomposited effect.
     fn why_frame_must_hold_layer(
         &self,
         layer_index: LayerIndex,
         window_server: &WhatWindowServerShowsOfFrame<'_>,
     ) -> Option<WhyFrameHoldsLayer> {
+        if self
+            .band_of_precomposited_effect_around_layer(layer_index, window_server)
+            .is_some()
+        {
+            return None;
+        }
         let window_server_composites_effects_around_layer = self
             .composited_bands_around_layer_innermost_first(layer_index)
             .all(|band_index| {
@@ -1427,18 +1531,40 @@ impl LayerStack {
             .unwrap_or(WhyFrameHoldsLayer::UnderALayerTheFrameHolds)
     }
 
-    /// Which layers the window server shows by itself, rather than the frame holding them, of the base layer and those
-    /// above it that can hold content. A window server that shows no tiles shows none. The frame holds every layer up
-    /// to the topmost one it must hold of those that can show in the viewport: one inside an effect the compositor
-    /// composites, or a canvas, video or nested context the window server cannot show by itself, as `window_server`
-    /// says. An effect is composited around all it holds by the frame or by the window server, so the frame holds every
-    /// layer inside an effect it holds a layer inside. Below the topmost layer the frame holds, the window server still
-    /// shows a canvas or video it can show, that is inside no composited effect, where no layer above it that the frame
-    /// holds can show over it.
+    /// How each layer reaches the screen: held by the frame, shown by the window server by itself, or inside an effect
+    /// the compositor precomposites for the window server.
+    pub fn presentation_of_layers(
+        &self,
+        composite_offsets: &[IntPoint],
+        window_server: &WhatWindowServerShowsOfFrame<'_>,
+    ) -> Vec<LayerPresentation> {
+        let shown_by_window_server = self.layers_the_window_server_shows(composite_offsets, window_server);
+        (0..self.layers.len())
+            .map(LayerIndex)
+            .map(|layer_index| {
+                if !shown_by_window_server[layer_index.0] {
+                    return LayerPresentation::HeldByFrame;
+                }
+                match self.band_of_precomposited_effect_around_layer(layer_index, window_server) {
+                    Some(band_index) => LayerPresentation::InPrecompositedEffect(band_index),
+                    None => LayerPresentation::ShownByWindowServer,
+                }
+            })
+            .collect()
+    }
+
+    /// Which layers the window server shows, by themselves or inside a precomposited effect, rather than the frame
+    /// holding them, of the base layer and those above it that can hold content. A window server that shows no tiles
+    /// shows none. The frame holds every layer up to the topmost one it must hold of those that can show in the
+    /// viewport: one inside an effect the compositor composites and cannot precomposite, or a canvas, video or nested
+    /// context the window server cannot show by itself, as `window_server` says. An effect is composited around all it
+    /// holds by the frame or by the window server, so the frame holds every layer inside an effect it holds a layer
+    /// inside. Below the topmost layer the frame holds, the window server still shows a canvas or video it can show,
+    /// that is inside no composited effect, where no layer above it that the frame holds can show over it.
     ///
     /// The window server shows every layer above the topmost one the frame must hold, and the base layer too where the
     /// frame must hold none, so that the frame holds nothing.
-    pub fn layers_the_window_server_shows(
+    fn layers_the_window_server_shows(
         &self,
         composite_offsets: &[IntPoint],
         window_server: &WhatWindowServerShowsOfFrame<'_>,
@@ -1503,75 +1629,69 @@ impl LayerStack {
         shown_by_window_server
     }
 
-    /// Works out where the window server can show the content of each canvas and video layer under `scroll_offsets`,
-    /// and which layers it shows where it can show every canvas and video it has a placement for.
+    /// Works out where the most capable window server, one that shows tiles and filters what is below layers, can
+    /// show the content of each canvas and video layer under `scroll_offsets`, and how each layer reaches the screen
+    /// where it can show every canvas and video it has a placement for. A dump tells this whichever window server
+    /// shows the page, if any does, so that it reads the same on every platform.
     pub fn window_server_presentation_of_media(
         &self,
         list: &DisplayListStorage,
         tree: &VisualContextTree,
         scroll_offsets: &[FloatPoint],
         viewport_rect: IntRect,
-        window_server_compositing: WindowServerCompositing,
     ) -> WindowServerPresentationOfMedia {
-        let world_of_frame = std::cell::OnceCell::new();
-        let placements = self.window_server_placements_of_media(
-            list,
-            tree,
-            || {
-                world_of_frame
-                    .get_or_init(|| WorldTransforms::new(tree, scroll_offsets, Some(FloatMatrix4x4::identity())))
-            },
-            viewport_rect,
-        );
-        let placements_of_effects = if window_server_compositing.shows_tiles_of_painted_layers {
-            self.window_server_placements_of_composited_effects(
-                list,
-                tree,
-                || {
-                    world_of_frame
-                        .get_or_init(|| WorldTransforms::new(tree, scroll_offsets, Some(FloatMatrix4x4::identity())))
-                },
-                window_server_compositing,
-            )
-        } else {
-            WindowServerPlacementsOfEffects::default()
+        let window_server_compositing = WindowServerCompositing {
+            shows_tiles_of_painted_layers: true,
+            filters_what_is_below_layers: true,
         };
+        let world_of_frame = WorldTransformsWorkedOutAsRead::new(
+            tree,
+            scroll_offsets,
+            Some(FloatMatrix4x4::identity()),
+            None,
+            EntriesWorkedOutAsRead::default(),
+        );
+        let placements = self.window_server_placements_of_media(list, tree, &world_of_frame, viewport_rect);
+        let placements_of_effects =
+            self.window_server_placements_of_composited_effects(list, tree, &world_of_frame, window_server_compositing);
         let composite_offsets = self.composite_offsets(scroll_offsets);
         let mut presentation = WindowServerPresentationOfMedia {
             placements,
             placements_of_effects,
-            shown_by_window_server_by_layer_index: Vec::new(),
+            presentation_by_layer_index: Vec::new(),
             window_server_compositing,
         };
-        presentation.shown_by_window_server_by_layer_index =
+        presentation.presentation_by_layer_index =
             presentation.with_what_window_server_shows_of_frame(|window_server| {
-                self.layers_the_window_server_shows(&composite_offsets, window_server)
+                self.presentation_of_layers(&composite_offsets, window_server)
             });
         presentation
     }
 
     /// Works out how the window server could composite each composited effect of the stack under the frame's values,
-    /// with the world transforms of the tree in the frame that `world_of_frame` gives, which it asks for only where the
-    /// stack has a composited effect.
-    pub fn window_server_placements_of_composited_effects<'world>(
+    /// with the world transforms of the tree in the frame.
+    pub fn window_server_placements_of_composited_effects(
         &self,
         list: &DisplayListStorage,
         tree: &VisualContextTree,
-        world_of_frame: impl FnOnce() -> &'world WorldTransforms,
+        world_of_frame: &WorldTransformsWorkedOutAsRead<'_>,
         window_server_compositing: WindowServerCompositing,
     ) -> WindowServerPlacementsOfEffects {
         if self.composited_effects.is_empty() {
             return WindowServerPlacementsOfEffects::default();
         }
-        let world_of_frame = world_of_frame();
         let effect_clips = list.effect_clip_plan(tree);
         let mut effect_is_composited = vec![false; tree.effect_nodes.len()];
         for composited in &self.composited_effects {
             effect_is_composited[composited.effect.0 as usize] = true;
         }
         let mut placement_by_node_index = vec![None; self.nodes.len()];
+        let mut can_precomposite_effect_by_node_index = vec![false; self.nodes.len()];
         for composited in &self.composited_effects {
             let effect = composited.effect;
+            let effect_isolates_what_is_inside_it = tree.effect_pushes_layer_at_replay(effect);
+            can_precomposite_effect_by_node_index[composited.placement_node_index.0] =
+                effect_isolates_what_is_inside_it && !composited.reads_what_is_composited_below_it;
             // Each composited effect is entered within the clips between its output clip and that of the nearest
             // composited effect around it.
             let mut effect_around = tree.effect_nodes[effect.0 as usize].parent;
@@ -1604,17 +1724,17 @@ impl LayerStack {
         }
         WindowServerPlacementsOfEffects {
             placement_by_node_index,
+            can_precomposite_effect_by_node_index,
         }
     }
 
     /// Works out where the window server could show each canvas and video of the stack under the frame's values, with
-    /// the world transforms of the tree in the frame that `world_of_frame` gives, which it asks for only where the
-    /// stack holds a canvas or video the window server may show.
-    pub fn window_server_placements_of_media<'world>(
+    /// the world transforms of the tree in the frame.
+    pub fn window_server_placements_of_media(
         &self,
         list: &DisplayListStorage,
         tree: &VisualContextTree,
-        world_of_frame: impl FnOnce() -> &'world WorldTransforms,
+        world_of_frame: &WorldTransformsWorkedOutAsRead<'_>,
         viewport_rect: IntRect,
     ) -> WindowServerPlacementsOfMedia {
         let window_server_may_show_content = |content: &LiveContent| {
@@ -1626,7 +1746,6 @@ impl LayerStack {
         if !has_media_the_window_server_may_show {
             return WindowServerPlacementsOfMedia::default();
         }
-        let world_of_frame = world_of_frame();
         let placement_by_layer_index = self
             .layers
             .iter()
@@ -1677,14 +1796,24 @@ impl LayerStack {
 
     fn name_of_node(&self, node_index: PlacementNodeIndex, node_namer: &dyn VisualContextNodeNamer) -> String {
         let mut name = self.name_of_space(self.nodes[node_index.0].raster_space_index, node_namer);
+        name.push_str(&self.names_of_effects_around_node(node_index, node_namer));
+        name
+    }
+
+    fn names_of_effects_around_node(
+        &self,
+        node_index: PlacementNodeIndex,
+        node_namer: &dyn VisualContextNodeNamer,
+    ) -> String {
+        let mut names = String::new();
         let mut node_on_way_out = Some(node_index);
         while let Some(index) = node_on_way_out {
             if let Some(effect) = self.nodes[index.0].composited_effect {
-                name.push_str(&format!(" inside {}", node_namer.name_of_effect_node(effect)));
+                names.push_str(&format!(" inside {}", node_namer.name_of_effect_node(effect)));
             }
             node_on_way_out = self.nodes[index.0].parent_index;
         }
-        name
+        names
     }
 
     // The layer right below a layer above a cut is the layer of the cut's live content, or the topmost layer of the cut's
@@ -1710,45 +1839,71 @@ impl LayerStack {
         if self.why_list_is_one_layer.is_some() {
             return "[L0] single layer replaying the whole list".into();
         }
-        let index = layer_index.0;
-        let layer = &self.layers[index];
-        let node_name = self.name_of_node(layer.placement_node_index, node_namer);
-        match (&layer.identity, &layer.content) {
-            (
-                LayerIdentity::Painted {
-                    band_ordinal_in_node,
-                    above_barrier,
-                    ..
-                },
-                _,
-            ) => {
-                let kind = if layer_index == self.base_layer {
+        let raster_space = self.name_of_raster_space_of_layer(layer_index, node_namer);
+        let (content, placement_in_space) = self.content_and_placement_in_space_of_layer(layer_index, node_namer);
+        format!(
+            "[L{}] {content} space={raster_space}{placement_in_space}",
+            layer_index.0
+        )
+    }
+
+    /// The name of the layer without its index and the space it is rastered in.
+    pub fn name_of_layer_without_index_and_raster_space(
+        &self,
+        layer_index: LayerIndex,
+        node_namer: &dyn VisualContextNodeNamer,
+    ) -> String {
+        if self.why_list_is_one_layer.is_some() {
+            return "single layer replaying the whole list".into();
+        }
+        let (content, placement_in_space) = self.content_and_placement_in_space_of_layer(layer_index, node_namer);
+        content + &placement_in_space
+    }
+
+    pub fn name_of_raster_space_of_layer(
+        &self,
+        layer_index: LayerIndex,
+        node_namer: &dyn VisualContextNodeNamer,
+    ) -> String {
+        self.name_of_space(self.space_of_layer(layer_index), node_namer)
+    }
+
+    fn content_and_placement_in_space_of_layer(
+        &self,
+        layer_index: LayerIndex,
+        node_namer: &dyn VisualContextNodeNamer,
+    ) -> (String, String) {
+        let layer = &self.layers[layer_index.0];
+        let mut placement_in_space = self.names_of_effects_around_node(layer.placement_node_index, node_namer);
+        match &layer.identity {
+            LayerIdentity::Painted {
+                band_ordinal_in_node,
+                above_barrier,
+                ..
+            } => {
+                let content = if layer_index == self.base_layer {
                     "base"
                 } else {
                     "painted"
                 };
-                let mut name = format!("[L{index}] {kind} space={node_name}");
                 if *band_ordinal_in_node != 0 {
-                    name.push_str(&format!(" band={band_ordinal_in_node}"));
+                    placement_in_space.push_str(&format!(" band={band_ordinal_in_node}"));
                 }
                 if above_barrier.is_some() {
-                    name.push_str(&format!(
+                    placement_in_space.push_str(&format!(
                         " above {}",
                         self.name_of_barrier_below(layer_index, node_namer)
                     ));
                 }
-                name
+                (content.into(), placement_in_space)
             }
-            (LayerIdentity::Media { content, ordinal }, _) => {
+            LayerIdentity::Media { content, ordinal } => {
                 let reach = layer.reach;
-                format!(
-                    "[L{index}] {} #{ordinal} space={node_name} region=[{},{} {}x{}]",
-                    media_name(*content),
-                    reach.x,
-                    reach.y,
-                    reach.width,
-                    reach.height
-                )
+                placement_in_space.push_str(&format!(
+                    " region=[{},{} {}x{}]",
+                    reach.x, reach.y, reach.width, reach.height
+                ));
+                (format!("{} #{ordinal}", media_name(*content)), placement_in_space)
             }
         }
     }
@@ -1767,8 +1922,4 @@ impl LayeringObstacles {
             sorts_planes_by_depth: tree.may_sort_planes_by_depth(),
         }
     }
-}
-
-fn anchors_of_layer_plans(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
-    raster_space_anchors(tree, &spatial_nodes_that_move_on_their_own(tree))
 }

@@ -5,6 +5,8 @@
  */
 
 #include <LibSandbox/Sandbox.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(AK_OS_LINUX)
 #    include <AK/LexicalPath.h>
@@ -16,11 +18,11 @@
 #    include <fcntl.h>
 #    include <link.h>
 #    include <linux/landlock.h>
-#    include <stdlib.h>
-#    include <string.h>
+#    include <linux/magic.h>
 #    include <sys/prctl.h>
 #    include <sys/stat.h>
 #    include <sys/syscall.h>
+#    include <sys/vfs.h>
 #    include <unistd.h>
 #endif
 
@@ -32,7 +34,6 @@
 #    include <errno.h>
 #    include <limits.h>
 #    include <sandbox.h>
-#    include <stdlib.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
 
@@ -58,6 +59,12 @@ ErrorOr<void> install_no_new_privileges()
         return Error::from_syscall("prctl(PR_SET_NO_NEW_PRIVS)"sv, errno);
 #endif
     return {};
+}
+
+bool sandbox_debugging_is_enabled()
+{
+    auto const* value = getenv("LADYBIRD_SANDBOX_DEBUG");
+    return value && *value && StringView { value, strlen(value) } != "0"sv;
 }
 
 ErrorOr<void> configure_runtime()
@@ -425,9 +432,21 @@ ErrorOr<void> apply_macos_sandbox(SeatbeltProfile const& options)
 
 ; Seatbelt otherwise adds syscalls that it thinks go with the allowed operations, such as fork() with process-fork.
 (disable-syscall-inference)
+)~~~"sv));
 
-(deny default
-    (with message "Ladybird macOS sandbox default deny"))
+    // sandboxd symbolicates the backtrace of every refusal that it reports through coresymbolicationd, which caches the
+    // symbols of each binary that it sees. Every build of Ladybird brings new binaries, so on a machine that builds it
+    // often, such as a CI runner, that cache grows by gigabytes a day.
+    if (sandbox_debugging_is_enabled())
+        TRY(profile.try_append("(deny default (with message \"Ladybird macOS sandbox default deny\"))\n"sv));
+    else
+        TRY(profile.try_append("(deny default (with no-report))\n"sv));
+
+    TRY(profile.try_append(R"~~~(
+; Helpers need neither analytics nor distributed notifications, though their system frameworks try to reach both.
+(deny mach-lookup (with no-report)
+    (global-name "com.apple.analyticsd")
+    (global-name-prefix "com.apple.distributed_notifications"))
 
 (deny process-info*)
 (allow process-info-pidinfo process-info-rusage process-info-setcontrol
@@ -805,12 +824,6 @@ static ErrorOr<size_t> count_threads()
 
 static bool s_signals_stay_within_the_process_tree = false;
 
-bool sandbox_debugging_is_enabled()
-{
-    auto const* value = getenv("LADYBIRD_SANDBOX_DEBUG");
-    return value && *value && StringView { value, strlen(value) } != "0"sv;
-}
-
 bool signals_stay_within_the_process_tree()
 {
     return s_signals_stay_within_the_process_tree;
@@ -870,6 +883,8 @@ static ErrorOr<void> restrict_filesystem_with_landlock(ReadonlySpan<PathRule> pa
         close(static_cast<int>(ruleset_fd));
     };
 
+    bool needs_file_broker = false;
+
     for (auto const& landlock_path : paths) {
         auto path_fd = open(landlock_path.path.characters(), O_PATH | O_CLOEXEC);
         if (path_fd < 0)
@@ -878,6 +893,11 @@ static ErrorOr<void> restrict_filesystem_with_landlock(ReadonlySpan<PathRule> pa
         ArmedScopeGuard close_path_fd = [&] {
             close(path_fd);
         };
+
+        if (!needs_file_broker) {
+            struct statfs filesystem;
+            needs_file_broker = fstatfs(path_fd, &filesystem) == 0 && filesystem.f_type == ECRYPTFS_SUPER_MAGIC;
+        }
 
         landlock_path_beneath_attr path_beneath {};
         switch (landlock_path.access) {
@@ -924,6 +944,11 @@ static ErrorOr<void> restrict_filesystem_with_landlock(ReadonlySpan<PathRule> pa
         if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_beneath, 0) < 0)
             return Error::from_syscall("landlock_add_rule"sv, errno);
     }
+
+    // eCryptfs opens its backing directories with the caller's credentials. The broker must start before
+    // Landlock is enforced so it can perform those opens using the helper's existing path rules.
+    if (needs_file_broker)
+        TRY(start_file_broker(paths));
 
     if (syscall(__NR_landlock_restrict_self, ruleset_fd, 0) < 0)
         return Error::from_syscall("landlock_restrict_self"sv, errno);

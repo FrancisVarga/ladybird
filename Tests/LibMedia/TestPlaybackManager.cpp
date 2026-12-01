@@ -10,7 +10,9 @@
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
 #include <LibMedia/DecoderRegistrations.h>
+#include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
+#include <LibMedia/LiveDemuxer.h>
 #include <LibMedia/PlaybackManager.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibTest/TestCase.h>
@@ -133,6 +135,101 @@ TEST_CASE(seek_after_pausing_at_the_end_stays_paused)
     manager->seek(AK::Duration::zero(), Media::SeekMode::Accurate);
     EXPECT(spin_until(loop, [&] { return manager->state() != Media::PlaybackState::Seeking; }, AK::Duration::from_seconds(2)));
     EXPECT_EQ(manager->state(), Media::PlaybackState::Paused);
+}
+
+// A live source needs nothing but the playback it is added to: no other process, and no connection to one.
+TEST_CASE(a_live_source_plays_as_it_is_given_audio)
+{
+    auto& loop = never_destroyed_event_loop();
+    auto manager = Media::PlaybackManager::create(Media::AudioOutputFactory::create_null());
+
+    Audio::SampleSpecification sample_specification { 48'000, Audio::ChannelMap::mono() };
+    auto live_source = Media::LiveDemuxer::create_for_audio(1, sample_specification);
+    bool source_added = false;
+    manager->add_live_source(live_source)->when_resolved([&](auto&) { source_added = true; });
+    EXPECT(spin_until(loop, [&] { return source_added; }, AK::Duration::from_seconds(2)));
+    if (manager->audio_tracks().is_empty()) {
+        FAIL("Expected an audio track");
+        return;
+    }
+    manager->enable_an_audio_track(manager->audio_tracks()[0], Media::PlaybackManager::ResumeEndedPlayback::No);
+    manager->start();
+    manager->play();
+
+    Vector<float> samples;
+    samples.resize(4'800);
+    auto feed = Core::Timer::create_repeating(AK::Duration::from_milliseconds(100), [&] {
+        live_source->push_audio({ samples.data(), samples.size() * sizeof(float) });
+    });
+    feed->start();
+    EXPECT(spin_until(loop, [&] { return manager->current_time() >= AK::Duration::from_milliseconds(500); }, AK::Duration::from_seconds(5)));
+    EXPECT_EQ(manager->state(), Media::PlaybackState::Playing);
+
+    // Rounding to whole frames can leave audio_end_time() up to one frame behind playback.
+    auto playback_position = manager->current_time();
+    EXPECT(live_source->audio_end_time() + AK::Duration::from_time_units(1, 1, 48'000) >= playback_position);
+
+    feed->stop();
+    live_source->end();
+    EXPECT(spin_until(loop, [&] { return manager->state() == Media::PlaybackState::Ended; }, AK::Duration::from_seconds(5)));
+}
+
+// A source's tracks keep their identifiers from the media data, so adding the same media again after removing it must
+// not find them already present.
+TEST_CASE(removed_media_source_can_be_added_again)
+{
+    auto& loop = never_destroyed_event_loop();
+    auto file_data = read_fixture("Ogg/sine_opus_1005ms.ogg"sv);
+    auto manager = Media::PlaybackManager::create(Media::AudioOutputFactory::create_null());
+
+    RefPtr<Media::Demuxer> demuxer;
+    manager->add_media_source(Media::IncrementallyPopulatedStream::create_from_buffer(file_data))->when_resolved([&](auto& added_tracks) { demuxer = added_tracks.demuxer; });
+    EXPECT(spin_until(loop, [&] { return demuxer != nullptr; }, AK::Duration::from_seconds(2)));
+    if (!demuxer || manager->audio_tracks().is_empty()) {
+        FAIL("Expected an audio track");
+        return;
+    }
+    manager->enable_an_audio_track(manager->audio_tracks()[0], Media::PlaybackManager::ResumeEndedPlayback::No);
+    manager->start();
+    manager->play();
+    EXPECT(spin_until(loop, [&] { return manager->state() == Media::PlaybackState::Playing; }, AK::Duration::from_seconds(2)));
+
+    manager->remove_media_source(*demuxer);
+    EXPECT(manager->audio_tracks().is_empty());
+    EXPECT(!manager->preferred_audio_track().has_value());
+    EXPECT(manager->buffered_time_ranges().time_ranges.is_empty());
+
+    bool added_again = false;
+    bool rejected = false;
+    manager->add_media_source(Media::IncrementallyPopulatedStream::create_from_buffer(file_data))
+        ->when_resolved([&](auto&) { added_again = true; })
+        .when_rejected([&](auto&) { rejected = true; });
+    EXPECT(spin_until(loop, [&] { return added_again || rejected; }, AK::Duration::from_seconds(2)));
+    EXPECT(added_again);
+    EXPECT_EQ(manager->audio_tracks().size(), 1u);
+}
+
+TEST_CASE(media_source_removed_while_being_added_is_abandoned)
+{
+    auto& loop = never_destroyed_event_loop();
+    auto file_data = read_fixture("Ogg/sine_opus_1005ms.ogg"sv);
+    auto demuxer = MUST(Media::create_demuxer(Media::IncrementallyPopulatedStream::create_from_buffer(file_data)));
+    auto manager = Media::PlaybackManager::create(Media::AudioOutputFactory::create_null());
+
+    bool settled = false;
+    manager->add_media_source(demuxer)
+        ->when_resolved([&](auto&) { settled = true; })
+        .when_rejected([&](auto&) { settled = true; });
+    manager->remove_media_source(*demuxer);
+    spin_until(loop, [] { return false; }, AK::Duration::from_milliseconds(300));
+    EXPECT(!settled);
+    EXPECT(manager->audio_tracks().is_empty());
+
+    bool added_again = false;
+    manager->add_media_source(MUST(Media::create_demuxer(Media::IncrementallyPopulatedStream::create_from_buffer(file_data))))->when_resolved([&](auto&) { added_again = true; });
+    EXPECT(spin_until(loop, [&] { return added_again; }, AK::Duration::from_seconds(2)));
+    EXPECT(!settled);
+    EXPECT_EQ(manager->audio_tracks().size(), 1u);
 }
 
 }

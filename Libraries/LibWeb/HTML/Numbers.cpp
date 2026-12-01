@@ -100,8 +100,12 @@ static Optional<StringType> parse_non_negative_integer_digits_impl(StringType st
         return {};
 
     // 4. If value is less than zero, return an error.
-    if (code_unit_length(*optional_integer_digits) > 1 && code_unit_at(*optional_integer_digits, 0) == '-' && code_unit_at(*optional_integer_digits, 1) != '0')
-        return {};
+    if (code_unit_at(*optional_integer_digits, 0) == '-') {
+        for (size_t i = 1; i < code_unit_length(*optional_integer_digits); ++i) {
+            if (code_unit_at(*optional_integer_digits, i) != '0')
+                return {};
+        }
+    }
 
     // 5. Return value.
     // NOTE: Integer conversion is performed by the caller.
@@ -453,13 +457,6 @@ bool is_valid_floating_point_number(Utf16View string)
     return is_valid_floating_point_number_impl(string);
 }
 
-WebIDL::ExceptionOr<String> convert_non_negative_integer_to_string(WebIDL::Long value)
-{
-    if (value < 0)
-        return WebIDL::IndexSizeError::create("The attribute is limited to only non-negative numbers"_utf16);
-    return String::number(value);
-}
-
 extern "C" {
 
 // Called from Bindings/Rust/src/html/numbers.rs.
@@ -473,6 +470,61 @@ bool web_html_parse_floating_point_number(ReadonlyBytes string, double* value)
         return false;
     *value = *result;
     return true;
+}
+
+// This implements step 8 in the spec here:
+// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
+WebIDL::UnsignedLong table_cell_column_span(Optional<Utf16String> const& col_span_attribute)
+{
+    // If the current cell has a colspan attribute, then parse that attribute's value, and let colspan be the result.
+    // If parsing that value failed, or returned zero, or if the attribute is absent, then let colspan be 1, instead.
+    if (!col_span_attribute.has_value())
+        return 1;
+
+    auto optional_value_digits = parse_non_negative_integer_digits(*col_span_attribute);
+
+    if (!optional_value_digits.has_value())
+        return 1;
+
+    auto optional_value = optional_value_digits->to_number<i64>(TrimWhitespace::No);
+    if (optional_value == 0)
+        return 1;
+
+    // NB: If there is no value at this point the value must be larger than NumericLimits<i64>::max(), so return the maximum value of 1000.
+    if (!optional_value.has_value())
+        return 1000;
+
+    auto value = optional_value.value();
+
+    // If colspan is greater than 1000, let it be 1000 instead.
+    if (value > 1000) {
+        return 1000;
+    }
+
+    return value;
+}
+
+// This implements step 9 in the spec here:
+// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
+WebIDL::UnsignedLong table_cell_row_span(Optional<Utf16String> const& row_span_attribute)
+{
+    // If the current cell has a rowspan attribute, then parse that attribute's value, and let rowspan be the result.
+    // If parsing that value failed or if the attribute is absent, then let rowspan be 1, instead.
+    if (!row_span_attribute.has_value())
+        return 1;
+
+    auto optional_value_digits = parse_non_negative_integer_digits(*row_span_attribute);
+    if (!optional_value_digits.has_value())
+        return 1;
+
+    auto optional_value = optional_value_digits->to_number<i64>(TrimWhitespace::No);
+
+    // If rowspan is greater than 65534, let it be 65534 instead.
+    // NB: If there is no value at this point the value must be larger than NumericLimits<i64>::max(), so return the maximum value of 65534.
+    if (!optional_value.has_value() || *optional_value > 65534)
+        return 65534;
+
+    return *optional_value;
 }
 
 }

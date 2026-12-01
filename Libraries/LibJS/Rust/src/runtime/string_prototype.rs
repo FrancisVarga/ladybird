@@ -5,8 +5,8 @@
  */
 
 use ak::{Utf16FlyString, Utf16String};
+use libgc_api::Trace;
 use libjs_abi::Builtin;
-use libjs_runtime_macros::Trace;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{GcCell, define_cell};
@@ -306,7 +306,12 @@ impl StringPrototype {
             1,
             Some(Builtin::StringPrototypeCharCodeAt),
         );
-        define(&names.codePointAt, raw_native!(StringPrototype::code_point_at), 1, None);
+        define(
+            &names.codePointAt,
+            raw_native!(StringPrototype::code_point_at),
+            1,
+            Some(Builtin::StringPrototypeCodePointAt),
+        );
         define(&names.concat, raw_native!(StringPrototype::concat), 1, None);
         define(&names.endsWith, ENDS_WITH_FUNCTION, 1, None);
         define(&names.includes, INCLUDES_FUNCTION, 1, None);

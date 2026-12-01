@@ -8,7 +8,7 @@ use core::cell::Cell;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{Class, Finalize, GcCell, define_cell};
@@ -104,6 +104,7 @@ pub type GeneratorExecuteFunction = fn(&GeneratorObject, &Vm, Completion) -> Thr
 #[derive(Trace)]
 pub struct GeneratorObject {
     base: Object,
+    #[gc(owned = "the context is the generator's own, which only its finalizer frees, once the generator is dead")]
     execution_context: GcRefCell<Option<OwnedExecutionContext>>,
     generating_executable: Cell<Option<Gc<Executable>>>,
     yield_continuation: Cell<u32>,

@@ -14,7 +14,7 @@
 #include <AK/Span.h>
 #include <AK/StringView.h>
 #include <Compositor/CanvasSurfaceRegistry.h>
-#include <Compositor/CompositorCoreHost.h>
+#include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/DisplayListRasterCache.h>
 #include <Compositor/DrawnResources.h>
 #include <Compositor/PresentableSurface.h>
@@ -40,9 +40,7 @@ public:
     explicit ContextRasterTargets(OwnedCanvasSurfaces);
 
     DrawnFonts& fonts() { return m_fonts; }
-    DrawnFonts const& fonts() const { return m_fonts; }
     DrawnImageFrames& image_frames() { return m_image_frames; }
-    DrawnImageFrames const& image_frames() const { return m_image_frames; }
     void retain_only_fonts(ReadonlySpan<u64> font_ids);
     void retain_only_image_frames(ReadonlySpan<u64> image_frame_ids);
     DisplayListRasterCache& raster_cache() { return m_raster_cache; }
@@ -51,8 +49,9 @@ public:
     // The fonts that the overlays draw with, apart from those of the page.
     DrawnFonts const& overlay_fonts() const { return m_overlay_fonts; }
     DisplayListRasterCache& overlay_raster_cache() { return m_overlay_raster_cache; }
-    // Shapes a label of the overlays, in a font that the overlays' fonts then hold.
-    Optional<OverlayLabel> shape_overlay_label(Optional<StringView> font_family, float font_size_in_points, double device_pixel_ratio, StringView text);
+    // Shapes a label of the overlays, in a font that the overlays' fonts then hold, and hands it to the receiver, which
+    // hears nothing where no font draws the label.
+    void shape_overlay_label(Optional<StringView> font_family, float font_size_in_points, double device_pixel_ratio, StringView text, void* receiver, void (*receive)(void*, RustFFI::FfiOverlayLabel const*));
 
     // The video sinks that the display list of the context draws. Answers whether these are other sinks than before.
     bool set_drawn_video_sinks(ReadonlySpan<u64> handles);

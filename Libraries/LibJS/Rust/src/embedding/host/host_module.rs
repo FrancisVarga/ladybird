@@ -20,7 +20,7 @@ use core::ffi::c_void;
 use core::ops::Deref;
 
 use ak::Utf16FlyString;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::embedding::abi_types::{
     JSRealm, JSUtf16View, cell_from_abi, cell_into_abi, completion_from_abi, optional_cell_from_abi, vm_from_abi,
@@ -280,8 +280,7 @@ unsafe fn host_module_from_abi<'a>(module: *mut JSModule) -> &'a HostModule {
 /// named `filename`, which module loading resolves its imports against. It copies the `requested_module_count`
 /// module requests of `requested_modules`, its [[RequestedModules]]. `host_defined` is its [[HostDefined]] and
 /// `host_data` the embedder's cell for its own state, each a cell of the VM's heap or null, which the module keeps
-/// alive. Each host class gets a cell allocator of its own unless it has JS_HOST_CLASS_SHARES_ALLOCATOR_WITH_PARENT.
-/// Returns an unrooted module. Main thread only.
+/// alive. Returns an unrooted module. Main thread only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_host_module_create(
     vm: *mut JSVM,

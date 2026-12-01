@@ -1,0 +1,22 @@
+empty: 1 rows, 0 layout nodes per element
+  nodeRows: within 112
+  arenaColumns: within 76
+  textRows: within 0
+  paintableRows: within 224
+  committedLinks: within 68
+  fragments: within 220
+  inlineContent: within 0
+  visualContexts: within 4
+  memos: within 460
+  layoutNodeTable: within 0
+text: 2 rows, 0 layout nodes per element
+  nodeRows: within 228
+  arenaColumns: within 152
+  textRows: within 312
+  paintableRows: within 292
+  committedLinks: within 84
+  fragments: within 220
+  inlineContent: within 904
+  visualContexts: within 4
+  memos: within 1164
+  layoutNodeTable: within 0

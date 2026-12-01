@@ -1,0 +1,426 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Inserting nodes into a parent.
+//! https://dom.spec.whatwg.org/#concept-node-insert
+
+use super::adopt::adopt;
+use super::hooks;
+use super::hooks::DomInserter;
+use super::hooks::Inserter;
+use super::hooks::InsertionKind;
+use super::hooks::ParserInserter;
+use super::id_map;
+use super::links;
+use super::mutation_observers::queue_a_tree_mutation_record;
+use super::node::NodeCell;
+use super::node_class::NODE_CLASS_HAS_POST_CONNECTION_STEPS;
+use super::node_class::NodeClassId;
+use super::node_core::NodeType;
+use super::node_ref::NodeRef;
+use super::node_ref::RawNullableNodeRef;
+use super::range::adjust_live_ranges_for_insertion;
+use super::remove::remove_all_children;
+use super::rooted_nodes::RootedNodeListCore;
+use super::rooted_nodes::RootedNodes;
+use super::slots::assign_slots_after_linking;
+use super::steps::insertion_steps_do_nothing;
+use super::tree::for_each_shadow_including_inclusive_descendant;
+use super::tree_version::bump_dom_tree_version;
+use crate::stage::MainThread;
+
+crate::stage::main_thread_ffi_entries!(without_host);
+
+/// https://dom.spec.whatwg.org/#concept-node-insert
+///
+/// `nodes` are the nodes of step 1, which the caller collects with with_nodes_to_insert().
+pub(crate) fn insert(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    nodes: &[NodeRef],
+    parent: NodeRef,
+    child: Option<NodeRef>,
+    suppress_observers: bool,
+) {
+    // To insert a node node into a node parent before null or a node child, with an optional boolean suppressObservers
+    // (default false):
+
+    // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
+    debug_assert!(node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE || nodes == [node]);
+
+    // 2. Let count be nodes’s size.
+    let count = nodes.len();
+
+    // 3. If count is 0, then return.
+    if count == 0 {
+        return;
+    }
+
+    // 4. If node is a DocumentFragment node:
+    //    1. Remove its children with suppressObservers set to true.
+    if node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE {
+        remove_all_children(main_thread, node, true);
+    }
+    // NB: The callback tells the editing history of the mutation and consumes the deferred style change events of the
+    //     documents.
+    hooks::begin_insertion(main_thread, parent, Some(node));
+
+    //    2. Queue a tree mutation record for node with « », nodes, null, and null.
+    //       NOTE: This step intentionally does not pay attention to suppressObservers.
+    if node.node_type() == NodeType::DOCUMENT_FRAGMENT_NODE {
+        queue_a_tree_mutation_record(main_thread, node, &[], nodes, None, None);
+    }
+
+    // 5. If child is non-null:
+    //    1. For each live range whose start node is parent and start offset is greater than child’s index: increase its
+    //       start offset by count.
+    //    2. For each live range whose end node is parent and end offset is greater than child’s index: increase its end
+    //       offset by count.
+    if let Some(child) = child {
+        adjust_live_ranges_for_insertion(main_thread, parent, child, count);
+    }
+
+    insert_nodes::<DomInserter>(main_thread, parent, node, nodes, child, suppress_observers);
+}
+
+/// Calls `steps` with the nodes of step 1 of inserting `node`: its children, which `list` holds above the nodes it holds
+/// as the call starts, if it is a DocumentFragment node; otherwise « node », which the stack holds.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+#[inline(always)]
+pub(crate) fn with_nodes_to_insert<R>(
+    node: NodeRef,
+    list: &mut RootedNodes<'_>,
+    steps: impl FnOnce(&[NodeRef]) -> R,
+) -> R {
+    // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
+    if node.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
+        // OPTIMIZATION: A single node needs no list.
+        return steps(&[node]);
+    }
+    let start = list.len();
+    push_children(node, list);
+    let result = steps(&list.as_slice()[start..]);
+    list.truncate(start);
+    result
+}
+
+/// Appends the children of `node` to `list`, in tree order.
+pub(crate) fn push_children(node: NodeRef, list: &mut RootedNodes<'_>) {
+    let mut child = node.first_child();
+    while let Some(current) = child {
+        list.push(current);
+        child = current.next_sibling();
+    }
+}
+
+/// Inserts `node`, which the HTML or XML parser has just created, into `parent` before `child`, where the style engine
+/// does not track `parent`'s tree. The callbacks leave out what InsertionKind::Parser says.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+fn parser_insert(main_thread: &mut MainThread<'_>, node: NodeRef, parent: NodeRef, child: Option<NodeRef>) {
+    // 1. Let nodes be node’s children, if node is a DocumentFragment node; otherwise « node ».
+    // NB: The parser inserts no DocumentFragment.
+    debug_assert!(node.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE);
+    let nodes = [node];
+
+    // 2. Let count be nodes’s size.
+    // 3. If count is 0, then return.
+    // 4. If node is a DocumentFragment node: ...
+
+    // 5. If child is non-null: ...
+    if let Some(child) = child {
+        adjust_live_ranges_for_insertion(main_thread, parent, child, 1);
+    }
+
+    insert_nodes::<ParserInserter>(main_thread, parent, node, &nodes, child, false);
+}
+
+/// Inserts `nodes`, which have no parent and are no DocumentFragment, into `parent` before null with suppressObservers
+/// set to true, as inserting a DocumentFragment that holds them would, without making one no one can observe.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+pub(crate) fn insert_as_children_of_unobservable_fragment(
+    main_thread: &mut MainThread<'_>,
+    nodes: &[NodeRef],
+    parent: NodeRef,
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    hooks::begin_insertion(main_thread, parent, None);
+    // NB: The children changed steps are told that parent itself was inserted, for want of the fragment.
+    insert_nodes::<DomInserter>(main_thread, parent, parent, nodes, None, true);
+}
+
+/// Steps 6 and on of inserting `node`, whose nodes are `nodes`, into `parent` before `child`.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+fn insert_nodes<I: Inserter>(
+    main_thread: &mut MainThread<'_>,
+    parent: NodeRef,
+    node: NodeRef,
+    nodes: &[NodeRef],
+    child: Option<NodeRef>,
+    suppress_observers: bool,
+) {
+    // 6. Let previousSibling be child’s previous sibling or parent’s last child if child is null.
+    let previous_sibling = match child {
+        Some(child) => child.previous_sibling(),
+        None => parent.last_child(),
+    };
+
+    // NB: Set by the insertion steps below where a node they connected awaits its post-connection steps.
+    let mut any_node_has_post_connection_steps = false;
+
+    // 7. For each node in nodes, in tree order:
+    for &node in nodes {
+        // 1. Adopt node into parent’s node document.
+        adopt(main_thread, node, parent.document());
+
+        // AD-HOC: A document leaves out a child it does not allow, as DOM::Document::is_child_allowed() says, where
+        //         the parser appends one.
+        if child.is_some() || document_allows_child(parent, node) {
+            // 2. If child is null, then append node to parent’s children.
+            // 3. Otherwise, insert node into parent’s children before child’s index.
+            links::insert_child(main_thread, parent, node, child);
+
+            // 4. If parent is a shadow host whose shadow root’s slot assignment is "named" and node is a slottable,
+            //    then assign a slot for node.
+            // 5. If parent’s root is a shadow root, and parent is a slot whose assigned nodes is the empty list, then
+            //    run signal a slot change for parent.
+            // 6. Run assign slottables for a tree with node’s root.
+            assign_slots_after_linking(main_thread, parent, node);
+        }
+
+        // NB: For the DOM's insertions into a connected parent, the callback does what they do for the subtree
+        //     beside the walk of step 7.7, and then calls rust_dom_run_insertion_steps() for the walk, see
+        //     hooks::inserted_into_connected_children().
+        // OPTIMIZATION: What the callback does, and when it does it:
+        //               - It brings the state of the focused area of the document, which is connected, to the
+        //                 ancestors of a subtree that holds it, which a subtree that joins a parent that is not
+        //                 connected does not.
+        //               - It records the arrival of the subtree for the style engine, where the style engine tracks
+        //                 the parent, which is then connected.
+        //               - It serves the insertion steps of the subtree with a scope that remembers the form and
+        //                 fieldset ancestors of the parent as they first ask, which the insertion steps of a subtree
+        //                 that is not connected leave as they are, so that the scope gives the answers they would find
+        //                 without it.
+        //               The parser's insertions do none of it.
+        if I::KIND == InsertionKind::Dom && parent.is_connected() {
+            hooks::inserted_into_connected_children(main_thread, parent, node, &mut any_node_has_post_connection_steps);
+        } else {
+            run_insertion_steps_for_subtree::<I>(main_thread, node, &mut any_node_has_post_connection_steps);
+        }
+    }
+
+    // 8. If suppressObservers is false, then queue a tree mutation record for parent with nodes, « », previousSibling,
+    //    and child.
+    if !suppress_observers {
+        queue_a_tree_mutation_record(main_thread, parent, nodes, &[], previous_sibling, child);
+    }
+
+    // 9. Run the children changed steps for parent.
+    // NB: The callback also marks the layout tree for the inserted nodes before the post-connection steps, which can run
+    //     script that reads layout geometry.
+    hooks::end_insertion::<I>(main_thread, parent, node, nodes);
+
+    // 10. Let staticNodeList be a list of nodes, initially « ».
+    // 11. For each node of nodes, in tree order:
+    //     1. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
+    //        order: append inclusiveDescendant to staticNodeList.
+    // 12. For each node of staticNodeList: if node is connected, then run the post-connection steps with node.
+    // AD-HOC: staticNodeList holds only the nodes that this insertion connected, and still awaits the post-connection
+    //         steps of, see run_insertion_steps_for_subtree(). A node that another insertion put in the subtree since,
+    //         such as one made by the insertion steps or the children changed steps, got its post-connection steps
+    //         from that insertion, and must not get them twice.
+    // OPTIMIZATION: Without a node that awaits its post-connection steps, there is nothing to collect.
+    if any_node_has_post_connection_steps {
+        // 10. Let staticNodeList be a list of nodes, initially « ».
+        // NOTE: We collect all nodes before calling the post-connection steps on any one of them, instead of calling
+        //       the post-connection steps while we’re traversing the node tree. This is because the post-connection
+        //       steps can modify the tree’s structure, making live traversal unsafe, possibly leading to the
+        //       post-connection steps being called multiple times on the same node.
+        let mut static_node_list = Vec::new();
+
+        // 11. For each node of nodes, in tree order:
+        for &node in nodes {
+            // NB: A subtree that has left the connected tree holds no node that awaits its connection steps.
+            if !node.is_connected() {
+                continue;
+            }
+
+            // 1. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree
+            //    order: append inclusiveDescendant to staticNodeList.
+            // NB: By now, only nodes whose class has post-connection steps await their connection steps.
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                if inclusive_descendant.core().take_awaits_connection_steps() {
+                    static_node_list.push(inclusive_descendant);
+                }
+            });
+        }
+
+        // 12. For each node of staticNodeList: if node is connected, then run the post-connection steps with node.
+        if !static_node_list.is_empty() {
+            hooks::run_post_connection_steps(main_thread, &static_node_list);
+        }
+    }
+
+    // NB: Only an inserted li element can make the insertion renumber a list. The parser's insertions leave the list
+    //     numbering alone, see InsertionKind::Parser.
+    if I::KIND == InsertionKind::Dom && nodes.iter().any(|&node| is_html_li_element(node)) {
+        hooks::schedule_list_item_renumbering(main_thread, nodes);
+    }
+
+    bump_dom_tree_version(main_thread, parent);
+}
+
+/// Whether `parent` allows `node` as its last child, which every node but a document does for every node it can be
+/// given: a document allows a comment, a processing instruction, and a doctype or an element where it has none yet.
+#[inline(always)]
+fn document_allows_child(parent: NodeRef, node: NodeRef) -> bool {
+    if parent.node_type() != NodeType::DOCUMENT_NODE {
+        return true;
+    }
+    let has_child_of_type = |node_type| {
+        let mut child = parent.first_child();
+        while let Some(current) = child {
+            if current.node_type() == node_type {
+                return true;
+            }
+            child = current.next_sibling();
+        }
+        false
+    };
+    match node.node_type() {
+        NodeType::COMMENT_NODE | NodeType::PROCESSING_INSTRUCTION_NODE => true,
+        NodeType::DOCUMENT_TYPE_NODE => !has_child_of_type(NodeType::DOCUMENT_TYPE_NODE),
+        NodeType::ELEMENT_NODE => !has_child_of_type(NodeType::ELEMENT_NODE),
+        _ => false,
+    }
+}
+
+/// Whether `node` is an li element in the HTML namespace.
+#[inline(always)]
+fn is_html_li_element(node: NodeRef) -> bool {
+    node.class_id().is_a(NodeClassId::HTMLLIElement)
+}
+
+/// Step 7.7 of inserting nodes: the walk over the shadow-including inclusive descendants of `node`, which has just
+/// joined its parent's children.
+/// https://dom.spec.whatwg.org/#concept-node-insert
+fn run_insertion_steps_for_subtree<I: Inserter>(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    any_node_has_post_connection_steps: &mut bool,
+) {
+    // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
+    //    1. If inclusiveDescendant is connected, inclusiveDescendant is an element, and inclusiveDescendant’s custom
+    //       element registry is non-null:
+    //       1. If inclusiveDescendant’s custom element registry’s is scoped is true, then append inclusiveDescendant’s
+    //          node document to inclusiveDescendant’s custom element registry’s scoped document set.
+    //       2. If inclusiveDescendant is custom, then enqueue a custom element callback reaction with
+    //          inclusiveDescendant, callback name "connectedCallback", and « ».
+    //       3. Otherwise, try to upgrade inclusiveDescendant.
+    //    2. Otherwise, if inclusiveDescendant is connected, inclusiveDescendant is a shadow root, inclusiveDescendant’s
+    //       custom element registry is non-null, and inclusiveDescendant’s custom element registry’s is scoped is true,
+    //       then append inclusiveDescendant’s node document to inclusiveDescendant’s custom element registry’s scoped
+    //       document set.
+    //    3. Run the insertion steps with inclusiveDescendant.
+    // AD-HOC: The insertion steps run first, and inclusiveDescendant's connectedness is read after them.
+    // NB: A subtree that joins a connected parent becomes connected as a whole, and the elements with IDs in it join
+    //     the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any insertion steps
+    //     run, since those can ask about nodes that come later in the subtree.
+    let connects = node.parent().is_some_and(|parent| parent.is_connected());
+    if connects {
+        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+            inclusive_descendant.core().set_connected_by_insertion();
+            id_map::element_connected(main_thread, inclusive_descendant);
+        });
+    }
+    for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+        let has_post_connection_steps =
+            inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
+        if connects {
+            // AD-HOC: The insertion steps of a node can insert other nodes into the subtree, as a use element does
+            //         with the clone of the element it references. That insertion connects them and runs their
+            //         insertion steps and post-connection steps, and this walk must not run them a second time. The
+            //         nodes that await their connection steps are the ones connected above that are still in the
+            //         subtree; a node that leaves the connected tree stops awaiting them.
+            if !inclusive_descendant.core().awaits_connection_steps() {
+                return;
+            }
+            // NB: A node whose class has post-connection steps awaits them until they are collected.
+            if !has_post_connection_steps {
+                inclusive_descendant.core().take_awaits_connection_steps();
+            }
+        }
+        // OPTIMIZATION: The cores tell which nodes the insertion steps have nothing to do for, see steps.rs.
+        if insertion_steps_do_nothing(inclusive_descendant) {
+            return;
+        }
+        hooks::run_insertion_steps::<I>(main_thread, inclusive_descendant);
+        // NB: A node that is not connected has no post-connection steps to run.
+        if connects && has_post_connection_steps {
+            *any_node_has_post_connection_steps = true;
+        }
+    });
+}
+
+/// Inserts `node` into `parent` before `child`, for DOM::Node. `list` holds the nodes of step 1.
+///
+/// # Safety
+///
+/// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
+/// call, `child` a child of `parent`, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_insert(
+    parent: &NodeCell,
+    node: &NodeCell,
+    list: &RootedNodeListCore,
+    child: RawNullableNodeRef,
+    suppress_observers: bool,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let (parent, node) = (reference(parent), reference(node));
+    // SAFETY: The list lives for the call, and only this code uses it.
+    let mut list = unsafe { RootedNodes::from_core(list) };
+    with_nodes_to_insert(node, &mut list, |nodes| {
+        insert(&mut main_thread, node, nodes, parent, child.into(), suppress_observers);
+    });
+}
+
+/// Inserts `node`, which the HTML or XML parser has just created, into `parent` before `child`, for DOM::Node, where
+/// the style engine does not track `parent`'s tree.
+///
+/// # Safety
+///
+/// The nodes must be live, `node` must be no DocumentFragment, `child` must be a child of `parent`, and the call must
+/// be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_parser_insert(parent: &NodeCell, node: &NodeCell, child: RawNullableNodeRef) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let (parent, node) = (reference(parent), reference(node));
+    parser_insert(&mut main_thread, node, parent, child.into());
+}
+
+/// Runs step 7.7 of inserting nodes for `node`, which has just joined its parent's children, setting
+/// `any_node_has_post_connection_steps` if a node it connected awaits its post-connection steps, for the callback of
+/// InsertionKind::Dom that serves step 7 for a node.
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_run_insertion_steps(node: &NodeCell, any_node_has_post_connection_steps: &mut bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    run_insertion_steps_for_subtree::<DomInserter>(&mut main_thread, node, any_node_has_post_connection_steps);
+}

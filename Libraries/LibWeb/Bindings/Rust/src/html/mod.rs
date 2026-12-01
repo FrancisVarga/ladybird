@@ -60,6 +60,8 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod close_watcher;
+#[cfg(not(test))]
 pub(crate) mod command_event;
 #[cfg(not(test))]
 pub(crate) mod data_transfer;
@@ -72,19 +74,83 @@ pub(crate) mod dom_string_list;
 #[cfg(not(test))]
 pub(crate) mod dom_string_map;
 #[cfg(not(test))]
+pub(crate) mod drag_data_store;
+#[cfg(not(test))]
+pub(crate) mod drag_event;
+#[cfg(not(test))]
 pub(crate) mod error_event;
 #[cfg(not(test))]
 pub(crate) mod event_source;
 #[cfg(not(test))]
 pub(crate) mod exports;
 #[cfg(not(test))]
+pub(crate) mod form_associated_element;
+#[cfg(not(test))]
 pub(crate) mod form_data_event;
+#[cfg(not(test))]
+pub(crate) mod form_submission;
 #[cfg(not(test))]
 pub(crate) mod global_event_handlers;
 #[cfg(not(test))]
 pub(crate) mod hash_change_event;
 #[cfg(not(test))]
+pub(crate) mod html_anchor_element;
+#[cfg(not(test))]
+pub(crate) mod html_area_element;
+#[cfg(not(test))]
+pub(crate) mod html_base_element;
+#[cfg(not(test))]
+pub(crate) mod html_button_element;
+#[cfg(not(test))]
+pub(crate) mod html_data_list_element;
+#[cfg(not(test))]
+pub(crate) mod html_dialog_element;
+#[cfg(not(test))]
+pub(crate) mod html_element;
+#[cfg(not(test))]
+pub(crate) mod html_field_set_element;
+#[cfg(not(test))]
 pub(crate) mod html_form_element;
+#[cfg(not(test))]
+pub(crate) mod html_input_element;
+#[cfg(not(test))]
+pub(crate) mod html_label_element;
+#[cfg(not(test))]
+pub(crate) mod html_legend_element;
+#[cfg(not(test))]
+pub(crate) mod html_map_element;
+#[cfg(not(test))]
+pub(crate) mod html_meter_element;
+#[cfg(not(test))]
+pub(crate) mod html_object_element;
+#[cfg(not(test))]
+pub(crate) mod html_option_element;
+#[cfg(not(test))]
+pub(crate) mod html_options_collection;
+#[cfg(not(test))]
+pub(crate) mod html_output_element;
+#[cfg(not(test))]
+pub(crate) mod html_progress_element;
+#[cfg(not(test))]
+pub(crate) mod html_select_element;
+#[cfg(not(test))]
+pub(crate) mod html_slot_element;
+#[cfg(not(test))]
+pub(crate) mod html_table_cell_element;
+#[cfg(not(test))]
+pub(crate) mod html_table_element;
+#[cfg(not(test))]
+pub(crate) mod html_table_row_element;
+#[cfg(not(test))]
+pub(crate) mod html_table_section_element;
+#[cfg(not(test))]
+pub(crate) mod html_template_element;
+#[cfg(not(test))]
+pub(crate) mod html_text_area_element;
+#[cfg(not(test))]
+pub(crate) mod html_title_element;
+#[cfg(not(test))]
+pub(crate) mod hyperlink_element_utils;
 #[cfg(not(test))]
 pub(crate) mod image_bitmap;
 #[cfg(not(test))]
@@ -130,6 +196,8 @@ pub(crate) mod plugin_array;
 #[cfg(not(test))]
 pub(crate) mod pop_state_event;
 #[cfg(not(test))]
+pub(crate) mod popover_target_attributes;
+#[cfg(not(test))]
 pub(crate) mod port_channel;
 #[cfg(not(test))]
 pub(crate) mod promise_rejection_event;
@@ -146,6 +214,8 @@ pub(crate) mod structured_serialize;
 #[cfg(not(test))]
 pub(crate) mod submit_event;
 #[cfg(not(test))]
+pub(crate) mod text_control;
+#[cfg(not(test))]
 pub(crate) mod text_metrics;
 #[cfg(not(test))]
 pub(crate) mod text_track_cue;
@@ -153,6 +223,8 @@ pub(crate) mod text_track_cue;
 pub(crate) mod toggle_event;
 #[cfg(not(test))]
 pub(crate) mod track_event;
+#[cfg(not(test))]
+pub(crate) mod validity_state;
 #[cfg(not(test))]
 pub(crate) mod video_playback_quality;
 #[cfg(not(test))]

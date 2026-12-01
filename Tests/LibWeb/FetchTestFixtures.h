@@ -11,6 +11,13 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/EngineCommand.h>
+#include <LibFetch/Fetch/Engine/EngineCommandSink.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
+#include <LibFetch/Fetch/Fetching/FetchEngine.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Function.h>
 #include <LibGC/Root.h>
 #include <LibIPC/File.h>
@@ -18,17 +25,10 @@
 #include <LibRequests/RequestClient.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Fetch/Engine/EngineCommand.h>
-#include <LibWeb/Fetch/Engine/EngineCommandSink.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/InlineFetchExecutor.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -64,19 +64,71 @@ struct HandedOverResponses : RefCounted<HandedOverResponses> {
     Vector<NonnullRefPtr<Web::Fetch::Infrastructure::Response const>> responses;
 };
 
+// Records the commands no honest agent could have posted, as steps, instead of dying.
+class MisbehaviorRecordingAgent final : public Web::Fetch::Engine::FetchEngineRecords::Agent {
+public:
+    explicit MisbehaviorRecordingAgent(NonnullRefPtr<ReachedSteps> misbehaviors)
+        : m_misbehaviors(move(misbehaviors))
+    {
+    }
+
+    virtual void misbehaved(StringView reason) override { m_misbehaviors->steps.append(ByteString { reason }); }
+
+private:
+    NonnullRefPtr<ReachedSteps> m_misbehaviors;
+};
+
 // The commands posted to an engine that applies none of them, for the test to hand on.
 struct PostedCommands : RefCounted<PostedCommands> {
     Vector<Web::Fetch::Engine::EngineCommand> commands;
 };
 
-inline ByteString describe_transport_control(Web::Fetch::Engine::Command::TransportControl::Operation const& operation, Web::Fetch::Engine::RequestId request_id, Web::Fetch::Engine::TransportEpoch transport_epoch)
+struct StartedFetches : RefCounted<StartedFetches> {
+    GC_HOLDS_NO_CELL_EDGES;
+
+    Vector<NonnullRefPtr<Web::Fetch::Infrastructure::FetchParams const>> fetch_params;
+};
+
+// Records the fetch params of each fetch the agent starts. It runs each command at once on a fetch engine of its own,
+// or hands it on to the agent's earlier executor, which runs it in a later task.
+class StartRecordingEngine final : public Web::Fetch::Engine::EngineCommandSink {
+public:
+    using Destination = Variant<NonnullOwnPtr<Web::Fetch::Fetching::FetchEngine>, NonnullRefPtr<Web::Fetch::Engine::FetchExecutor>>;
+
+    StartRecordingEngine(NonnullRefPtr<StartedFetches> started, Destination destination)
+        : m_started(move(started))
+        , m_destination(move(destination))
+    {
+    }
+
+    virtual void attach_to_executor(Web::Fetch::Engine::FetchExecutor& executor) override
+    {
+        if (auto* engine = m_destination.get_pointer<NonnullOwnPtr<Web::Fetch::Fetching::FetchEngine>>())
+            (*engine)->attach_to_executor(executor);
+    }
+
+    virtual void handle_command(Web::Fetch::Engine::EngineCommand command) override
+    {
+        if (auto const* start = command.get_pointer<Web::Fetch::Engine::Command::StartFetch>())
+            m_started->fetch_params.append(start->input.main_fetch.fetch_params);
+        m_destination.visit(
+            [&](NonnullOwnPtr<Web::Fetch::Fetching::FetchEngine>& engine) { engine->handle_command(move(command)); },
+            [&](NonnullRefPtr<Web::Fetch::Engine::FetchExecutor>& executor) { executor->post(move(command)); });
+    }
+
+private:
+    NonnullRefPtr<StartedFetches> m_started;
+    Destination m_destination;
+};
+
+inline ByteString describe_transport_control(Web::Fetch::Engine::Command::TransportControl::Operation const& operation, Web::Fetch::Engine::TransportId transport_id)
 {
     using Web::Fetch::Engine::Command::TransportControl;
     auto description = operation.visit(
         [](TransportControl::StopTransport) { return ByteString { "stop transport"sv }; },
         [](TransportControl::ReleaseNavigationHold) { return ByteString { "release navigation hold"sv }; },
         [](TransportControl::ReleaseNavigationHoldUpTo const& release) { return ByteString::formatted("release navigation hold up to {}", release.byte_count); });
-    return ByteString::formatted("{} of request {} of epoch {}", description, request_id.value(), transport_epoch.value());
+    return ByteString::formatted("{} for transport {}", description, transport_id.value());
 }
 
 // Hands each event of a fetch on to the fetch's event sink, and records the ends of the fetch's bodies and of the fetch,
@@ -191,13 +243,13 @@ private:
             [&](Stop const& stop) { return ByteString::formatted("stop {}", fetch(stop.fetch_id)); },
             [&](ResolveRedirect const& resolve) {
                 return resolve.resolution.visit(
-                    [&](ResolveRedirect::Follow) { return ByteString::formatted("follow redirect of {}", fetch(resolve.fetch_id)); },
+                    [&](ResolveRedirect::Follow const&) { return ByteString::formatted("follow redirect of {}", fetch(resolve.fetch_id)); },
                     [&](ResolveRedirect::AcceptAsFinal) { return ByteString::formatted("accept redirect of {} as final", fetch(resolve.fetch_id)); },
                     [&](ResolveRedirect::Abandon) { return ByteString::formatted("abandon redirect of {}", fetch(resolve.fetch_id)); });
             },
+            [&](ResolveNetworkInterception const& resolve) { return ByteString::formatted("resolve network interception {}", fetch(resolve.fetch_id)); },
             [&](PreloadResponseResolved const& resolved) { return ByteString::formatted("preload response resolved {}", fetch(resolved.fetch_id)); },
-            [&](PreloadWaitAbandoned const& abandoned) { return ByteString::formatted("abandon preload wait of {}", fetch(abandoned.fetch_id)); },
-            [](TransportControl const& control) { return describe_transport_control(control.operation, control.request_id, control.transport_epoch); },
+            [](TransportControl const& control) { return describe_transport_control(control.operation, control.transport_id); },
             [](NavigationBodyAdopted const&) { return ByteString { "navigation body adopted"sv }; },
             [](AdoptNetworkTransport const&) { return ByteString { "adopt network transport"sv }; });
     }
@@ -229,16 +281,58 @@ struct FetchHarness {
         agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
     }
 
+    // Has the agent post the commands of the fetches it starts from now on to the engine.
+    void run_fetches_on(NonnullOwnPtr<Web::Fetch::Engine::EngineCommandSink> engine) const
+    {
+        auto& agent = Web::HTML::surrounding_agent();
+        Web::Fetch::Engine::FetchExecutorServices services {
+            .event_loop = Core::EventLoop::current_weak(),
+            .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
+        };
+        agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(engine));
+    }
+
     // Records each command the agent posts from now on, before the agent's fetch engine gets it, the fetches whose
     // engine records are gone in records_gone, and the responses the engine hands over in handed_over.
     NonnullRefPtr<ReachedSteps> record_commands() const
     {
         auto commands = make_ref_counted<ReachedSteps>();
         auto& agent = Web::HTML::surrounding_agent();
-        Web::Fetch::Engine::FetchExecutorServices services { .event_loop = Core::EventLoop::current_weak() };
+        Web::Fetch::Engine::FetchExecutorServices services {
+            .event_loop = Core::EventLoop::current_weak(),
+            .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
+        };
         auto recording_engine = make<CommandRecordingEngine>(commands, NonnullRefPtr { *agent.fetch_executor }, records_gone, handed_over);
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(recording_engine));
         return commands;
+    }
+
+    // Installs a recording executor and keeps each fetch's params alive. Its own fetch engine runs each command at once.
+    NonnullRefPtr<StartedFetches> record_started_fetches() const
+    {
+        auto engine = make<Web::Fetch::Fetching::FetchEngine>(Web::HTML::surrounding_agent().network_activity_observers, make<Web::Fetch::Engine::FetchEngineRecords::Agent>());
+        return record_started_fetches(move(engine));
+    }
+
+    // Installs a recording executor that hands each command on to the agent's executor, whose fetch engine runs it.
+    NonnullRefPtr<StartedFetches> record_fetches_started_on_the_agents_executor() const
+    {
+        return record_started_fetches(NonnullRefPtr { *Web::HTML::surrounding_agent().fetch_executor });
+    }
+
+    NonnullRefPtr<StartedFetches> record_started_fetches(StartRecordingEngine::Destination destination) const
+    {
+        auto started = make_ref_counted<StartedFetches>();
+        auto& agent = Web::HTML::surrounding_agent();
+        Web::Fetch::Engine::FetchExecutorServices services {
+            .event_loop = Core::EventLoop::current_weak(),
+            .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
+        };
+        agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<StartRecordingEngine>(started, move(destination)));
+        return started;
     }
 
     // An unknown scheme: scheme fetch returns a network error, which has no body.
@@ -345,7 +439,8 @@ struct FetchHarness {
 };
 
 // What a RequestServer the test stands in for has been sent: each message, in the order it came, as
-// "start <id> <method> <path>", "stop <id>", "release lease <id>", or the message's name.
+// "start <id> <method> <path>", "stop <id>", "release lease <id>", or the message's name. A Known HSTS Host lookup is
+// not recorded, and is answered that the host is not known unless lookups are held.
 struct RequestServerMessages : RefCounted<RequestServerMessages> {
     GC_HOLDS_NO_CELL_EDGES;
 
@@ -358,10 +453,20 @@ struct RequestServerMessages : RefCounted<RequestServerMessages> {
                 auto const& start = static_cast<Messages::RequestServer::StartRequest&>(*message);
                 started_ids.append(start.request_id());
                 started_methods.append(start.method());
+                started_headers.append(start.request_headers());
+                started_cache_modes.append(start.cache_mode());
                 messages.append(ByteString::formatted("start {} {} {}", start.request_id(), start.method(), start.url().serialize_path()));
             } else if (message_id == Messages::RequestServer::StopRequest::static_message_id()) {
                 auto const& stop = static_cast<Messages::RequestServer::StopRequest&>(*message);
                 messages.append(ByteString::formatted("stop {}", stop.request_id()));
+            } else if (message_id == Messages::RequestServer::LookUpKnownHstsHost::static_message_id()) {
+                auto const& look_up = static_cast<Messages::RequestServer::LookUpKnownHstsHost&>(*message);
+                if (holds_known_hsts_host_lookups) {
+                    held_known_hsts_host_lookup_ids.append(look_up.lookup_id());
+                } else {
+                    auto answer = MUST(Messages::RequestClient::LookedUpKnownHstsHost::static_encode(look_up.lookup_id(), false));
+                    MUST(answer.transfer_message(*transport));
+                }
             } else if (message_id == Messages::RequestServer::ReleaseRequestTransferLease::static_message_id()) {
                 auto const& release = static_cast<Messages::RequestServer::ReleaseRequestTransferLease&>(*message);
                 messages.append(ByteString::formatted("release lease {}", release.source_request_id()));
@@ -372,9 +477,13 @@ struct RequestServerMessages : RefCounted<RequestServerMessages> {
     }
 
     IPC::Transport* transport { nullptr };
+    bool holds_known_hsts_host_lookups { false };
+    Vector<u64> held_known_hsts_host_lookup_ids;
     Vector<ByteString> messages;
     Vector<u64> started_ids;
     Vector<ByteString> started_methods;
+    Vector<Vector<HTTP::Header>> started_headers;
+    Vector<HTTP::CacheMode> started_cache_modes;
 };
 
 // A RequestServer client of the agent's resource loader, whose RequestServer end of the connection the test holds: it
@@ -437,6 +546,46 @@ public:
         }));
     }
 
+    void hold_known_hsts_host_lookups() { m_received->holds_known_hsts_host_lookups = true; }
+
+    void wait_for_known_hsts_host_lookup()
+    {
+        auto wake_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+        wake_timer->start();
+        m_harness.run_tasks_until(GC::create_function(m_harness.realm->heap(), GC::captures(m_received), [](auto& received) {
+            received->read();
+            return !received->held_known_hsts_host_lookup_ids.is_empty();
+        }));
+        VERIFY(!m_received->held_known_hsts_host_lookup_ids.is_empty());
+    }
+
+    void answer_known_hsts_host_lookups(bool is_known)
+    {
+        m_received->read();
+        for (auto lookup_id : m_received->held_known_hsts_host_lookup_ids)
+            send(MUST(Messages::RequestClient::LookedUpKnownHstsHost::static_encode(lookup_id, is_known)));
+        m_received->held_known_hsts_host_lookup_ids.clear();
+    }
+
+    // The value of the header that RequestServer was sent with the started request, if any.
+    Optional<ByteString> request_header(u64 request_id, StringView name) const
+    {
+        auto index = m_received->started_ids.find_first_index(request_id);
+        VERIFY(index.has_value());
+        for (auto const& header : m_received->started_headers[*index]) {
+            if (header.name.equals_ignoring_ascii_case(name))
+                return header.value;
+        }
+        return {};
+    }
+
+    HTTP::CacheMode request_cache_mode(u64 request_id) const
+    {
+        auto index = m_received->started_ids.find_first_index(request_id);
+        VERIFY(index.has_value());
+        return m_received->started_cache_modes[*index];
+    }
+
     // The messages RequestServer has been sent so far.
     Vector<ByteString> const& messages() const
     {
@@ -496,21 +645,15 @@ inline Web::Fetch::Infrastructure::FetchAlgorithms::Input recording_responses(GC
     return input;
 }
 
-// The token of the agent's fetch whose fetch params match, which a test holds instead of the fetch's controller.
-inline NEVER_INLINE Optional<Web::Fetch::Infrastructure::FetchControllerToken> token_of_fetch(Function<bool(Web::Fetch::Infrastructure::FetchParams const&)> const& matches)
+// The token of the agent's started fetch whose request's first URL has the path, which a test holds instead of the
+// fetch's controller.
+inline NEVER_INLINE Optional<Web::Fetch::Infrastructure::FetchControllerToken> token_of_fetch_for(StringView path)
 {
     for (auto const& controller : Web::HTML::surrounding_agent().fetch_controller_registry.controllers()) {
-        auto fetch_params = controller->original_fetch_params();
-        if (fetch_params && matches(*fetch_params))
+        if (controller->started_fetch_id().has_value() && controller->request()->url().serialize_path() == path)
             return controller->token();
     }
     return {};
-}
-
-// The token of the fetch whose request's first URL has the path.
-inline Optional<Web::Fetch::Infrastructure::FetchControllerToken> token_of_fetch_for(StringView path)
-{
-    return token_of_fetch([&](auto const& fetch_params) { return fetch_params.request()->url().serialize_path() == path; });
 }
 
 inline NEVER_INLINE GC::Ptr<Web::Fetch::Infrastructure::FetchController> find_controller(Web::Fetch::Infrastructure::FetchControllerToken token)
@@ -524,7 +667,7 @@ inline bool was_handed_over(Web::Fetch::Infrastructure::FetchController const& c
     return controller.control_block().agent_timing_info();
 }
 
-// Whether the agent's registry keeps the controller alive, as that of a fetch or of a fetch's CORS preflight.
+// Whether the agent's registry keeps the controller of a fetch alive.
 inline bool is_rooted(Web::Fetch::Infrastructure::FetchControllerToken token)
 {
     return Web::HTML::surrounding_agent().fetch_controller_registry.roots(token);

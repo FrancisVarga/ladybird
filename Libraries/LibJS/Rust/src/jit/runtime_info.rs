@@ -76,7 +76,7 @@ use crate::runtime::string_prototype::StringPrototype;
 
 // JIT code compresses and decodes the compressed cell pointers of cells like the runtime does.
 const _: () =
-    assert!(libjs_jit::snapshot::COMPRESSED_POINTER_SHIFT as u32 == crate::layout::member::COMPRESSED_POINTER_SHIFT);
+    assert!(libjs_jit::snapshot::COMPRESSED_POINTER_SHIFT as u32 == libgc_api::member::COMPRESSED_POINTER_SHIFT);
 
 /// The addresses of the runtime functions JIT code calls, which every compile job's runtime info has.
 pub struct RuntimeFunctionAddresses {
@@ -243,6 +243,7 @@ fn runtime_layout() -> RuntimeLayout {
         function_object_builtin: offset(offset_of!(Object, class_bits)),
         builtin_string_prototype_char_code_at: Builtin::StringPrototypeCharCodeAt as u8,
         builtin_string_prototype_char_at: Builtin::StringPrototypeCharAt as u8,
+        builtin_string_prototype_code_point_at: Builtin::StringPrototypeCodePointAt as u8,
         builtin_math_abs: Builtin::MathAbs as u8,
         builtin_math_floor: Builtin::MathFloor as u8,
         builtin_math_ceil: Builtin::MathCeil as u8,
@@ -254,6 +255,7 @@ fn runtime_layout() -> RuntimeLayout {
         builtin_math_cos: Builtin::MathCos as u8,
         builtin_math_tan: Builtin::MathTan as u8,
         builtin_math_pow: Builtin::MathPow as u8,
+        builtin_math_random: Builtin::MathRandom as u8,
         // NB: Filled in by runtime_info().
         typeof_strings: TypeofStrings::default(),
         fly_string_cache: 0,
@@ -272,6 +274,8 @@ fn runtime_layout() -> RuntimeLayout {
         large_numeric_string_cache_number: offset(offset_of!(NumericStringCacheEntry, number)),
         large_numeric_string_cache_string: offset(offset_of!(NumericStringCacheEntry, string)),
         environment_outer: offset(offset_of!(Environment, outer)),
+        native_function_realm: offset(offset_of!(NativeFunction, realm)),
+        realm_random_number_generator_state: offset(offset_of!(Realm, random_number_generator_state)),
         environment_declarative: offset(offset_of!(Environment, declarative)),
         module_environment_class: core::ptr::from_ref(ModuleEnvironment::CLASS) as u64,
         array_iterator_class: core::ptr::from_ref(ArrayIterator::CLASS) as u64,
@@ -566,10 +570,10 @@ pub fn runtime_info(
         rope_allocation: allocation.rope,
         function_allocation: allocation.function,
         create_lexical_environment: jit_function_address!(super::allocation::libjs_jit_create_lexical_environment),
-        realm: CellId(realm.as_ptr() as u64),
-        array_prototype: CellId(realm.array_prototype().as_ptr() as u64),
-        object_prototype: CellId(realm.object_prototype().as_ptr() as u64),
-        array_constructor: CellId(realm.intrinsics().array_constructor(vm).as_ptr() as u64),
+        realm: CellId::from_address(realm.as_ptr() as u64),
+        array_prototype: CellId::from_address(realm.array_prototype().as_ptr() as u64),
+        object_prototype: CellId::from_address(realm.object_prototype().as_ptr() as u64),
+        array_constructor: CellId::from_address(realm.intrinsics().array_constructor(vm).as_ptr() as u64),
         no_yield_continuation: ExecutionContext::NO_YIELD_CONTINUATION,
         heap_region_base: vm.head.heap_region_base.get() as u64,
         heap_region_offset_mask: HEAP_REGION_OFFSET_MASK,

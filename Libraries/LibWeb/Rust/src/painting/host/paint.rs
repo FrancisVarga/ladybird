@@ -61,6 +61,8 @@ pub struct FfiRecordingInputs {
     pub flex_overlays: *const FfiFlexOverlayInput,
     pub flex_overlay_count: usize,
     pub caret_debug_rect: used_values::OptionalCssPixelRect,
+    pub drag_image_frame: *const c_void,
+    pub drag_image_rect: used_values::FfiCssPixelRect,
     // Per-document facts the host resolves once per recording.
     pub caret: FfiCaretPaint,
     pub focused_text_control: FfiFocusedTextControlSelection,
@@ -69,6 +71,9 @@ pub struct FfiRecordingInputs {
     pub grid_label_fonts: FfiOverlayLabelFonts,
     pub text_fragment_indications: *const FfiTextFragmentIndicationRange,
     pub text_fragment_indication_count: usize,
+    pub dims_page_for_find_in_page: bool,
+    pub find_in_page_dim_opacity: f32,
+    pub find_in_page_current_match_scale: f32,
     pub mark_color: Color,
     pub mark_text_color: Color,
     /// What the compositor clears the surface with below the recording, for a top-level traversable.
@@ -129,8 +134,8 @@ impl FfiRecordingInputs {
     pub(crate) unsafe fn recording_inputs(&self) -> crate::painting::record::inputs::UnframedRecordingInputs {
         use crate::painting::force_dark::ForceDarkSettings;
         use crate::painting::record::inputs::{
-            CaretPaint, CaretTarget, FocusedAreaOutline, FocusedTextControlSelection, GridOverlays, InspectorHighlight,
-            RecordingInputs, UnframedRecordingInputs,
+            CaretPaint, CaretTarget, DragImageOverlay, FocusedAreaOutline, FocusedTextControlSelection, GridOverlays,
+            InspectorHighlight, RecordingInputs, UnframedRecordingInputs,
         };
 
         // SAFETY: The caller lends these arrays and buffers for this call.
@@ -181,6 +186,7 @@ impl FfiRecordingInputs {
             should_paint_overlay: self.should_paint_overlay,
             records_in_finest_runs: self.records_in_finest_runs,
             records_whole_document: self.records_whole_document,
+            isolated_subtree: None,
             notes_record_origins: self.notes_record_origins,
             canvas_fill_rect: self.canvas_fill_rect.has_value.then_some(self.canvas_fill_rect.value),
             opaque_canvas: self.opaque_canvas,
@@ -234,6 +240,11 @@ impl FfiRecordingInputs {
                 .caret_debug_rect
                 .has_value
                 .then(|| self.caret_debug_rect.value.into()),
+            drag_image: (!self.drag_image_frame.is_null()).then(|| DragImageOverlay {
+                // SAFETY: The caller passes a live frame.
+                frame: unsafe { libgfx_rust::image_frame::ImageFrameHandle::retain(self.drag_image_frame) },
+                rect: self.drag_image_rect.into(),
+            }),
             caret: caret_target.map(|target| CaretPaint {
                 target,
                 rect: caret.rect.into(),
@@ -251,6 +262,9 @@ impl FfiRecordingInputs {
                 area: self.focused_area_outline.area,
             }),
             text_fragment_indications: text_fragment_indications.to_vec().into(),
+            dims_page_for_find_in_page: self.dims_page_for_find_in_page,
+            find_in_page_dim_opacity: self.find_in_page_dim_opacity,
+            find_in_page_current_match_scale: self.find_in_page_current_match_scale,
             mark_color: self.mark_color,
             mark_text_color: self.mark_text_color,
         })

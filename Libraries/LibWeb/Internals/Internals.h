@@ -19,6 +19,8 @@
 #include <LibWeb/Internals/InternalAnimationTimeline.h>
 #include <LibWeb/Internals/InternalsBase.h>
 #include <LibWeb/Painting/Forward.h>
+#include <LibWeb/WebIDL/Buffers.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/WebIDL/Types.h>
@@ -98,6 +100,7 @@ public:
     GC::Ref<WebIDL::Promise> translation_settled();
 
     GC::Ref<WebIDL::Promise> request_writing_suggestion_for_testing(Utf16String const& text, WebIDL::UnsignedLong caret_offset);
+    GC::Ref<WebIDL::Promise> text_replacement_settled();
     Utf16String writing_suggestion();
     GC::Ref<WebIDL::Promise> writing_suggestion_settled();
     GC::Ref<WebIDL::Promise> writing_suggestion_request_sent();
@@ -112,6 +115,7 @@ public:
     void mouse_event_through_ui_process(Bindings::MouseEventThroughUIProcessType, double x, double y, Bindings::MouseEventThroughUIProcessOptions const&, GC::Ref<WebIDL::Promise>);
     void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, GC::Ref<WebIDL::Promise>);
     void send_key(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers, WebIDL::UnsignedLong repeat_count);
+    void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers);
     WebIDL::ExceptionOr<void> send_text_editing_command(HTML::HTMLElement&, Utf16String const& command_name, bool extend_selection);
     void paste(HTML::HTMLElement& target, Utf16String const& text);
     void paste_from_clipboard();
@@ -137,6 +141,8 @@ public:
     Optional<Utf16String> hovered_link();
     Utf16String current_cursor();
     Optional<Utf16String> current_cursor_pixel(i32 x, i32 y);
+    Optional<Utf16String> drag_image_rect();
+    Optional<Utf16String> drag_image_pixel(i32 x, i32 y);
     Utf16String theme_color();
 
     Utf16String selected_text_for_clipboard();
@@ -149,9 +155,10 @@ public:
     void set_long_stack_traces_enabled(bool);
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
-    void find_in_page(Utf16String const& query, bool highlight_all);
+    void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page);
     void find_in_page_next_match();
     void find_in_page_end();
+    bool is_dimmed_for_find_in_page();
 
     WebIDL::ExceptionOr<void> set_clipboard_file(Utf16String const& name, Utf16String const& mime_type, Utf16String const& data);
 
@@ -164,6 +171,7 @@ public:
 
     void spoof_current_url(Utf16String const& url);
     void spoof_current_origin_in_this_process(Utf16String const& url);
+    void spoof_current_url_in_this_process(Utf16String const& url);
     void set_navigator_compatibility_mode(Bindings::InternalsNavigatorCompatibilityMode);
     void load_url(Utf16String const& url);
 
@@ -211,6 +219,7 @@ public:
     Utf16String get_computed_aria_level(DOM::Element& element);
     void set_accessibility_focus_target(DOM::Element& element);
     void set_accessibility_interested();
+    void set_listen_for_dom_mutations();
 
     static u16 get_echo_server_port();
     static void set_echo_server_port(u16 port);
@@ -219,7 +228,7 @@ public:
 
     WebIDL::ExceptionOr<void> set_hsts_policy(Utf16String const& domain, u64 max_age, bool include_sub_domains);
     WebIDL::ExceptionOr<void> ingest_hsts_header(Utf16String const& url, Utf16String const& header_value);
-    WebIDL::ExceptionOr<bool> is_known_hsts_host(Utf16String const& domain);
+    GC::Ref<WebIDL::Promise> is_known_hsts_host(Utf16String const& domain);
 
     void set_browser_zoom(double factor);
     void set_device_pixel_ratio(double ratio);
@@ -296,10 +305,12 @@ public:
     void release_system_microphone_answer();
     Utf16String microphone_state();
     bool audio_capture_is_pending();
+    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encoded_video_track(WebIDL::BufferSourceVariant const& media);
     void release_held_permission_prompt(WebIDL::UnsignedLong waiters);
     GC::Ref<WebIDL::Promise> advance_permission_clock(WebIDL::UnsignedLongLong milliseconds);
     Vector<String> permission_cache_origins();
     String notifications_state_for_testing();
+    String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);
     void dismiss_notification_for_testing(NotificationsAPI::Notification&);
@@ -334,6 +345,7 @@ public:
     void release_held_frame();
     bool rendering_update_holds_tasks_of(DOM::Document&);
     void update_compositor_animations();
+    bool animation_can_skip_per_frame_style_update(DOM::Element&);
     bool run_empty_animation_style_update_for_testing();
     void arm_compositor_animation_timers_for_testing();
     void fire_compositor_animation_wakeup_for_testing(double frame_time_ms);
@@ -344,6 +356,7 @@ public:
     void force_parallel_layout();
     GC::Ref<JS::Object> style_engine_counters();
     GC::Ref<JS::Object> style_memory_report();
+    GC::Ref<JS::Object> layout_memory_report();
     u64 style_memory_of_frames();
     void panic_render_state_for_testing();
     Vector<String> style_self_check();
@@ -378,6 +391,8 @@ public:
     bool tab_is_heard_playing_audio();
     bool tab_is_using_microphone();
     bool tab_is_capturing_audio();
+    bool tab_is_capturing_video();
+    unsigned long camera_capture_stream_count();
     void report_audio_capture_of_unknown_page(bool capturing);
     WebIDL::UnsignedLongLong picture_in_picture_window_page_id();
     void report_audio_capture_of_page(WebIDL::UnsignedLongLong page_id, bool capturing);

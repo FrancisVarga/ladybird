@@ -16,7 +16,6 @@
 #include <LibWeb/DOM/DocumentOrShadowRoot.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/SlotRegistry.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
@@ -24,7 +23,6 @@
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/RadioButtonGroupRegistry.h>
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
@@ -33,21 +31,29 @@
 
 namespace Web::DOM {
 
-GC_DEFINE_ALLOCATOR(ShadowRoot);
-
 GC::Ref<ShadowRoot> ShadowRoot::create(Document& document, Element& host, ShadowRootMode mode)
 {
-    return GC::Heap::the().allocate<ShadowRoot>(document, host, mode);
+    auto& shadow_root = *RustFFI::rust_dom_create_shadow_root(&document, &host, mode == ShadowRootMode::Closed);
+    return GC::CellConstructionHook<ShadowRoot>::construct_payload(shadow_root);
 }
 
-ShadowRoot::ShadowRoot(Document& document, Element& host, ShadowRootMode mode)
-    : DocumentFragment(document)
-    , m_mode(mode)
+// NB: libweb_rust made the prefix of the shadow root, with its node document, its host and whether it is closed.
+ShadowRoot::ShadowRoot(RustMadePrefix prefix)
+    : DocumentFragment(prefix)
     , m_style_scope(*this)
 {
-    document.register_shadow_root({}, *this);
-    set_host(&host);
+    // NB: libweb_rust reads a shadow root as the ShadowRootPrefix it starts with.
+    static_assert(offsetof(ShadowRoot, m_shadow_root_core) == offsetof(RustFFI::ShadowRootPrefix, core));
+    static_assert(offsetof(ShadowRoot, m_user_agent_internal) == sizeof(RustFFI::ShadowRootPrefix));
+
+    // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
+    //     its tail padding, where only the Itanium ABI could.
+    static_assert(offsetof(ShadowRoot, m_shadow_root_core) >= sizeof(DocumentFragment));
+    static_assert(alignof(ShadowRoot) == alignof(RustFFI::ShadowRootObject));
+    document().register_shadow_root({}, *this);
 }
+
+ShadowRoot::~ShadowRoot() = default;
 
 void ShadowRoot::finalize()
 {
@@ -64,7 +70,7 @@ void ShadowRoot::adopted_from(Document& old_document)
     // tree-scoped name lookups), so adoption has to move this shadow root to the new document's list.
     old_document.unregister_shadow_root({}, *this);
     document().register_shadow_root({}, *this);
-    if (!m_slots_needing_assignment.is_empty()) {
+    if (m_shadow_root_core.flags & RustFFI::SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT) {
         old_document.remove_shadow_root_needing_slot_assignment({}, *this);
         document().add_shadow_root_needing_slot_assignment({}, *this);
     }
@@ -75,12 +81,12 @@ void ShadowRoot::adopted_from(Document& old_document)
     // document's node table may still hold it.
     old_document.style_computer().unregister_style_node(style_node_id());
     set_style_node_id(0);
-    m_style_engine_tree_scope = 0;
+    set_style_engine_tree_scope(0);
 }
 
 void ShadowRoot::set_style_node_id(CSS::StyleNodeID style_node_id)
 {
-    m_style_node_id = style_node_id;
+    m_core.style_node_id = style_node_id;
     // The layout arena keys layout tree update marks by identity alone, so one handed to this root holds none, whatever
     // the node that held it before left behind.
     if (auto* arena = document().layout_node_arena_if_created(); arena && style_node_id != 0)
@@ -140,18 +146,6 @@ void ShadowRoot::set_onslotchange(WebIDL::CallbackType* event_handler)
 WebIDL::CallbackType* ShadowRoot::onslotchange()
 {
     return event_handler_attribute(HTML::EventNames::slotchange);
-}
-
-// https://dom.spec.whatwg.org/#ref-for-get-the-parent%E2%91%A6
-EventTarget* ShadowRoot::get_parent(Event const& event)
-{
-    if (!event.composed()) {
-        auto& events_first_invocation_target = as<Node>(*event.path().first().invocation_target);
-        if (&events_first_invocation_target.root() == this)
-            return nullptr;
-    }
-
-    return host();
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
@@ -253,15 +247,6 @@ void ShadowRoot::visit_edges(Visitor& visitor)
             element.visit(visitor);
     }
     visitor.visit(m_custom_element_registry);
-    visitor.visit(m_radio_button_group_registry);
-    visitor.visit(m_slots_needing_assignment);
-}
-
-HTML::RadioButtonGroupRegistry& ShadowRoot::ensure_radio_button_group_registry()
-{
-    if (!m_radio_button_group_registry)
-        m_radio_button_group_registry = heap().allocate<HTML::RadioButtonGroupRegistry>();
-    return *m_radio_button_group_registry;
 }
 
 GC::Ref<WebIDL::ObservableArray> ShadowRoot::adopted_style_sheets() const
@@ -298,48 +283,16 @@ void ShadowRoot::for_each_active_css_style_sheet(Function<void(CSS::StyleSheetSt
     }
 }
 
-ElementByIdMap& ShadowRoot::element_by_id() const
+void ShadowRoot::did_start_needing_slot_assignment()
 {
-    if (!m_element_by_id)
-        m_element_by_id = make<ElementByIdMap>();
-    return *m_element_by_id;
-}
-
-void ShadowRoot::register_slot(HTML::HTMLSlotElement& slot)
-{
-    if (!m_slot_registry)
-        m_slot_registry = make<SlotRegistry>();
-    m_slot_registry->add(slot);
-}
-
-void ShadowRoot::unregister_slot(HTML::HTMLSlotElement& slot)
-{
-    if (m_slot_registry)
-        m_slot_registry->remove(slot);
-}
-
-GC::Ptr<HTML::HTMLSlotElement> ShadowRoot::first_slot_with_name(Utf16View name) const
-{
-    if (!m_slot_registry)
-        return nullptr;
-    return m_slot_registry->first_slot_with_name(name);
-}
-
-void ShadowRoot::set_needs_slot_assignment(HTML::HTMLSlotElement& slot)
-{
-    if (m_slots_needing_assignment.contains_slow(GC::Ref { slot }))
-        return;
-    if (m_slots_needing_assignment.is_empty())
-        document().add_shadow_root_needing_slot_assignment({}, *this);
-    m_slots_needing_assignment.append(slot);
+    document().add_shadow_root_needing_slot_assignment({}, *this);
 }
 
 void ShadowRoot::assign_slottables_if_needed()
 {
+    // AD-HOC: Assigned nodes are recomputed lazily, see Rust/src/dom/slots.rs.
     document().remove_shadow_root_needing_slot_assignment({}, *this);
-    GC::RootVector slots { move(m_slots_needing_assignment) };
-    for (auto slot : slots)
-        assign_slottables(slot, SignalSlotChange::No);
+    RustFFI::rust_dom_assign_slottables_if_needed(this);
 }
 
 // https://drafts.csswg.org/css-shadow-1/#shadow-root-part-element-map

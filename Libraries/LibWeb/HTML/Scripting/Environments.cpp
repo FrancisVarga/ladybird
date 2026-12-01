@@ -8,6 +8,7 @@
  */
 
 #include <AK/Atomic.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/WeakInlines.h>
 #include <LibURL/InternalURLs.h>
@@ -19,11 +20,9 @@
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
@@ -34,12 +33,13 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/MixedContent/AbstractOperations.h>
+#include <LibWeb/MixedContent/SettingsObject.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerRegistration.h>
 #include <LibWeb/StorageAPI/StorageManager.h>
 #include <LibWeb/WebLocks/LockManager.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/SecureContexts/AbstractOperations.h>
 
 namespace Web::HTML {
@@ -105,7 +105,7 @@ void EnvironmentSettingsObject::visit_edges(Cell::Visitor& visitor)
         auto controller = fetch_record.fetch_controller();
         if (fetch_record.request().done())
             continue;
-        if (controller && controller->state() != Fetch::Infrastructure::FetchController::State::Ongoing)
+        if (controller && !controller->control_block().is_ongoing())
             continue;
         visitor.visit(fetch_record);
     }
@@ -725,6 +725,15 @@ bool is_non_secure_context(Environment const& environment)
     return !is_secure_context(environment);
 }
 
+SerializedEnvironment Environment::serialized_environment() const
+{
+    return SerializedEnvironment {
+        .creation_url = creation_url,
+        .top_level_creation_url = top_level_creation_url,
+        .top_level_origin = top_level_origin,
+    };
+}
+
 SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
 {
     auto serialized_global = [this]() -> SerializedGlobal {
@@ -757,9 +766,7 @@ SerializedEnvironmentSettingsObject EnvironmentSettingsObject::serialize()
 
     return SerializedEnvironmentSettingsObject {
         .id = this->id,
-        .creation_url = this->creation_url,
-        .top_level_creation_url = this->top_level_creation_url,
-        .top_level_origin = this->top_level_origin,
+        .environment = serialized_environment(),
         .api_base_url = api_base_url(),
         .origin = origin(),
         .has_cross_site_ancestor = has_cross_site_ancestor(),

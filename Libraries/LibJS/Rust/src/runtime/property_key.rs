@@ -48,6 +48,10 @@ impl PropertyKey {
     pub const NUMBER_FLAG: usize = 3;
     const FLAG_MASK: usize = 3;
 
+    pub fn raw_bits(&self) -> usize {
+        self.0.get()
+    }
+
     pub fn from_value(vm: &Vm, value: Value) -> ThrowCompletionOr<PropertyKey> {
         assert!(!value.is_empty());
         if value.is_symbol() {
@@ -257,7 +261,7 @@ impl Hash for PropertyKey {
 
 // SAFETY: A key reaches a cell only when it holds a symbol, which this visits.
 unsafe impl Trace for PropertyKey {
-    fn trace(&self, visitor: &mut Visitor) {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         if self.is_symbol() {
             visitor.visit(self.as_symbol());
         }

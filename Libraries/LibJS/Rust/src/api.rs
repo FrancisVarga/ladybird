@@ -9,23 +9,25 @@
 //! the runtime only through this module (Meta/Linters/check_libjs_rust_api.py), so the rest of the crate stays the
 //! runtime's own business.
 
+pub use libgc_api::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
+
 pub use crate::console_log_level::ConsoleLogLevel;
 pub use crate::embedding::abi_types::{completion_into_abi, object_from_abi, vm_from_abi};
 pub use crate::embedding::host::host_function::HostFunction;
 pub use crate::embedding::host::host_module::{HostModule, host_class_of as host_module_class_of};
-pub use crate::embedding::host::host_object::{HostObject, host_class_of, host_data_of, is_host_instance_of};
-pub use crate::gc::capi::GC_PRIMITIVE_STORAGE_NULL_HANDLE;
+pub use crate::embedding::host::host_object::{
+    HostObject, host_class_of, host_data_of, is_host_instance_of, wrappable_of,
+};
 pub use crate::gc::class::ExternalMemorySize;
 pub use crate::gc::defer_gc::DeferGc;
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
 pub use crate::gc::foreign::ForeignCellSlot;
-pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut};
+pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut, ref_cell_for_trace};
 pub use crate::gc::root::{CellRoot, MarkedVec, Root};
 pub use crate::gc::shared_memory::{
     AsSharedMemory, OwnedSharedMemory, borrowed_from_raw_descriptor, into_raw_descriptor, owned_from_raw_descriptor,
     raw_descriptor,
 };
-pub use crate::gc::visitor::{Trace, Visitor};
 pub use crate::gc::weak::GcWeak;
 pub use crate::interpreter::vm::{TypeErrorRealmScope, Vm};
 pub use crate::layout::cell::{CellHeader, CellKind, Gc};
@@ -37,6 +39,7 @@ pub use crate::layout::host_class::{
     JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey, JSResolvedBinding,
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
+pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::raw_native;
@@ -75,7 +78,9 @@ pub use crate::runtime::map_iterator::MapIterator;
 pub use crate::runtime::module::Module;
 pub use crate::runtime::module_environment::ModuleEnvironment;
 pub use crate::runtime::module_request::ModuleRequest;
-pub use crate::runtime::native_function::{NativeFunction, RawNativeFunction};
+pub use crate::runtime::native_function::{
+    DirectGetterConfiguration, DirectGetterFunction, NativeFunction, RawNativeFunction,
+};
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{IntegrityLevel, Object, PropertyKind, ShouldThrowExceptions};
 pub use crate::runtime::primitive_string::PrimitiveString;
@@ -97,9 +102,8 @@ pub use crate::runtime::typed_array::{
     create_typed_array_on_buffer, is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record,
     typed_array_byte_length, typed_array_length,
 };
-pub use crate::runtime::value::{number_to_string, same_value};
+pub use crate::runtime::value::{number_to_ascii_utf16_string, number_to_string, same_value};
 pub use crate::utf16::{
     Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_string_external_memory_size,
 };
-/// Derives Trace for a type of the embedder, which marks the type `#[gc(crate = libjs_rust)]`.
-pub use libjs_runtime_macros::Trace;
+pub use libgc_api::{Trace, Visitor};

@@ -28,10 +28,19 @@
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
 
+namespace Compositing::RustFFI {
+
+struct NodeSlotId;
+
+}
+
 namespace Web::Layout::RustFFI {
 
 struct DocumentHost;
+struct FfiElementRasterTarget;
 struct FfiImageRasterization;
+struct FfiRecordingInputs;
+struct FfiRecordingPublishCallbacks;
 enum class RasterizationOutcome : u8;
 
 }
@@ -86,6 +95,7 @@ public:
     // Has the compositor rasterize the recording the document of the host took in last into `target`, and waits for
     // it to.
     bool rasterize_last_recording(Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, NonnullRefPtr<Gfx::Bitmap> target);
+    bool rasterize_element(Layout::RustFFI::DocumentHost const&, Layout::BegunRead const&, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const&, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const&, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const&, CSSPixelSize& size, CSSPixelPoint& point_in_raster);
     void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation);
     void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation);
     Compositing::WheelEventAnswer take_wheel_event_from_main_thread(Web::CompositorContextId, Web::MouseEvent const&, Compositing::AsyncScrollOperationTracking, Compositing::WheelEventRouting);
@@ -101,7 +111,7 @@ public:
     void viewport_size_updated(Web::CompositorContextId, Gfx::IntSize, double device_pixel_ratio, Compositing::WindowResizingInProgress);
     bool request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second);
     void hurry_rendering_opportunity(Web::CompositorContextId);
-    void request_screenshot(Web::CompositorContextId, NonnullRefPtr<Gfx::Bitmap>, Function<void(ScreenshotResult)>&&);
+    void request_screenshot(Web::CompositorContextId, NonnullRefPtr<Gfx::Bitmap>, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&&);
     // Has the processes that own the context's descendants in other processes paint them, and calls `callback` once the
     // compositor has their frames, or once it is lost.
     void prepare_remote_descendants_for_screenshot(Web::CompositorContextId, Function<void()>&& callback);

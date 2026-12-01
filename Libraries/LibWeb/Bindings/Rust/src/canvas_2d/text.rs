@@ -8,7 +8,7 @@
 //! as the text preparation algorithm does, and its outlines.
 
 use libgfx_rust::font::{
-    EmojiPresentation, FontCascadeListHandle, FontHandle, code_point_ends_emoji_zwj_element,
+    EmojiPresentation, FontHandle, FrozenFontList, code_point_ends_emoji_zwj_element,
     code_point_extends_emoji_sequence, emoji_presentation_for_code_point,
 };
 use libgfx_rust::path::{GlyphRun, Path};
@@ -43,7 +43,7 @@ fn code_point_at(text: &[u16], index: usize) -> (u32, usize) {
 /// The text shaped from the baseline start, with a run for each part of it that one font of the cascade draws, as
 /// Gfx::shape_text() shapes it across a Gfx::FontCascadeList.
 pub(crate) fn shape_text(
-    cascade: &FontCascadeListHandle,
+    fonts: &FrozenFontList,
     text: &[u16],
     baseline_start: FloatPoint,
     letter_spacing: f32,
@@ -90,11 +90,9 @@ pub(crate) fn shape_text(
     };
 
     let (first_code_point, first_length) = code_point_at(text, 0);
-    let mut last_font = cascade.font_for_code_point(
-        first_code_point,
-        presentation_at(0, first_code_point, first_length),
-        None,
-    );
+    let mut last_font = fonts
+        .live_font_for_code_point(first_code_point, presentation_at(0, first_code_point, first_length))
+        .into_owned();
     let mut run_start = 0;
     let mut previous_code_point = first_code_point;
     let mut joiner_joins_emoji = false;
@@ -120,10 +118,10 @@ pub(crate) fn shape_text(
         let stays_in_run = matches!(code_point, 0xfe0e | 0xfe0f | ZERO_WIDTH_JOINER)
             || ((code_point_extends_emoji_sequence(code_point) || is_joined) && last_font.contains_glyph(code_point));
         if !stays_in_run {
-            let font = cascade.font_for_code_point(code_point, presentation, Some(&last_font));
-            if font.as_raw() != last_font.as_raw() {
+            let font = fonts.live_font_for_code_point(code_point, presentation);
+            if *font != last_font {
                 add_run(&text[run_start..index], &last_font);
-                last_font = font;
+                last_font = font.into_owned();
                 run_start = index;
             }
         }

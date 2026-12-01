@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn web_bindings_window_has_transient_activation(window: *mut c_void) -> bool;
     fn web_bindings_window_consume_user_activation(window: *mut c_void);
     fn web_bindings_window_give_transient_activation(window: *mut c_void);
+    fn web_bindings_is_dedicated_worker_global_scope(global_object: *mut c_void) -> bool;
     fn web_bindings_is_service_worker_global_scope(global_object: *mut c_void) -> bool;
     fn web_bindings_window_as_event_target(window: *mut c_void) -> *mut c_void;
     fn web_bindings_worker_global_scope_from_global_object(global_object: *mut c_void) -> *mut c_void;
@@ -37,12 +38,10 @@ unsafe extern "C" {
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CppWindow(CppCell);
 
 /// https://html.spec.whatwg.org/multipage/workers.html#workerglobalscope
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct CppWorkerGlobalScope(CppCell);
 
 /// The cell of a C++ object that LibWeb returns, or None for a null pointer.
@@ -78,6 +77,13 @@ pub(crate) fn worker_global_scope_from_global_object(global_object: Gc<Object>) 
         ))
     }
     .map(CppWorkerGlobalScope)
+}
+
+/// Whether the global object is a DedicatedWorkerGlobalScope, which the [Exposed=DedicatedWorker] members of an
+/// interface exposed elsewhere as well are defined for.
+pub(crate) fn is_dedicated_worker_global_scope(global_object: Gc<Object>) -> bool {
+    // SAFETY: The global object is live.
+    unsafe { web_bindings_is_dedicated_worker_global_scope(global_object.as_ptr().cast()) }
 }
 
 pub(crate) fn is_service_worker_global_scope(global_object: Gc<Object>) -> bool {

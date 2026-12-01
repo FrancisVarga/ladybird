@@ -16,6 +16,7 @@
 #include <AK/WeakPtr.h>
 #include <LibAudio/Audibility.h>
 #include <LibCompositing/Types.h>
+#include <LibCore/Forward.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SharedImage.h>
@@ -24,6 +25,7 @@
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
+#include <LibWebView/AuthenticatorManager.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <WebContent/WebContentClientEndpoint.h>
@@ -31,6 +33,8 @@
 #include <WebContent/WebContentTestClientEndpoint.h>
 
 namespace WebView {
+
+class SharedSystemSleepInhibitor;
 
 // A reply a page owes its traversable for a message the traversable sent it.
 struct OwedReply {
@@ -87,10 +91,14 @@ public:
     // NB: The tab of a page can go away before the page is closed.
     bool has_traversable() const { return !m_traversable.is_null(); }
     ViewImplementation& view() const;
+    // The view, or nothing for a page that has none yet or whose view is gone already.
+    ViewImplementation* view_if_exists() const;
     bool displays_tab() const;
     String dump_process_tree() const;
     Optional<CanonicalNavigable&> hosted_navigable(Web::HTML::CrossProcessId) const;
     bool hosts_active_document_of(CanonicalNavigable const&) const;
+    // The navigable, if the page hosts it or populates a document for it to host.
+    Optional<CanonicalNavigable&> hosted_or_populating_navigable(Web::HTML::CrossProcessId) const;
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     // Whether the document of an environment the page hosts has a cross-site ancestor, or nothing if the page hosts no
@@ -116,6 +124,9 @@ public:
     // Whether the AudioServer holds a capture stream for the page.
     bool is_capturing_audio() const { return m_capturing_audio; }
     void set_capturing_audio(bool);
+    // Whether the CameraServer holds a capture stream for the page.
+    bool is_capturing_video() const { return m_capturing_video; }
+    void set_capturing_video(bool);
 
     // The channel to the WebUI this page shows, if it shows one. Each page has its own, so two WebUI pages in one
     // process each keep theirs.
@@ -193,6 +204,8 @@ public:
     void reset_state_for_testing();
 
 private:
+    void update_system_sleep_inhibitor();
+
     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
     bool holds_container_of(CanonicalNavigable const& child_frame, StringView message_name);
@@ -239,8 +252,8 @@ private:
     virtual void did_inspect_current_flexbox(String flexbox_layout) override;
     virtual void did_inspect_indexed_database(u64 request_id, String result) override;
     virtual void did_inspect_accessibility_tree(String accessibility_tree) override;
-    virtual void did_get_accessibility_tree(u64 sequence, Vector<AccessibilityNodeData> nodes) override;
-    virtual void did_change_accessibility_tree(u64 base_sequence, u64 sequence, AccessibilityTreeDelta delta) override;
+    virtual void did_get_accessibility_tree(u64 sequence, EncodedAccessibilityTree tree) override;
+    virtual void did_change_accessibility_tree(u64 base_sequence, u64 sequence, EncodedAccessibilityTreeDelta delta) override;
     virtual void did_accessibility_focus_change(i64 focused_node_id) override;
     virtual void did_get_hovered_node_id(Web::UniqueNodeID node_id) override;
     virtual void did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id) override;
@@ -302,7 +315,7 @@ private:
     virtual void did_cancel_geolocation_position_request(u64 request_id) override;
     virtual void did_start_geolocation_position_watch(u64 request_id, Web::HTML::CrossProcessId document_id) override;
     virtual void did_stop_geolocation_position_watch(u64 request_id) override;
-    virtual void did_request_permission(u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name) override;
+    virtual void did_request_permission(u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device) override;
     virtual void did_request_show_notification(u64 notification_id, Web::HTML::CrossProcessId document_id, Web::NotificationsAPI::NotificationData data, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void did_request_close_notification(u64 notification_id) override;
     virtual void did_abandon_notification(u64 notification_id) override;
@@ -312,6 +325,10 @@ private:
     virtual void did_request_dismiss_notification_for_testing(u64 notification_id) override;
     virtual void did_request_hold_next_notification_show_for_testing() override;
     virtual void did_request_fail_held_notification_show_for_testing() override;
+    virtual void did_request_make_credential(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request) override;
+    virtual void did_request_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request) override;
+    virtual void did_cancel_web_authentication_request(u64 request_id) override;
+    virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
     virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
@@ -359,6 +376,7 @@ private:
     virtual void did_request_paste_from_clipboard_for_testing() override;
     virtual void did_request_spell_check(u64 request_id, Utf16String text) override;
     virtual void did_request_writing_suggestion(u64 request_id, Utf16String text, u32 caret_offset) override;
+    virtual void did_request_text_replacement(u64 request_id, Utf16String text) override;
     virtual void did_get_translation_language_sample(u64 request_id, Web::TranslationLanguageSample sample) override;
     virtual void did_request_translation(Web::TranslationUnit unit) override;
     virtual void did_request_set_system_focus(bool has_system_focus) override;
@@ -417,6 +435,7 @@ private:
     virtual void did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message) override;
     Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Optional<Web::HTML::EnvironmentId> const&, URL::URL, HTTP::Cookie::Source);
     Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const&, URL::URL);
+    Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request);
     Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry);
 
     // Test-only handlers, reached over the separate test transport (see WebContentTestClient).
@@ -432,6 +451,7 @@ private:
     Messages::WebContentTestClient::DidRequestTabIsHeardPlayingAudioForTestingResponse did_request_tab_is_heard_playing_audio_for_testing();
     Messages::WebContentTestClient::DidRequestTabIsUsingMicrophoneForTestingResponse did_request_tab_is_using_microphone_for_testing();
     Messages::WebContentTestClient::DidRequestTabIsCapturingAudioForTestingResponse did_request_tab_is_capturing_audio_for_testing();
+    Messages::WebContentTestClient::DidRequestTabIsCapturingVideoForTestingResponse did_request_tab_is_capturing_video_for_testing();
     void report_audio_capture_for_testing(Web::PageId labelled_page_id, bool capturing);
     void retire_picture_in_picture_window_for_testing();
     Messages::WebContentTestClient::DidRequestTabAudibilityTransitionsForTestingResponse did_request_tab_audibility_transitions_for_testing();
@@ -452,9 +472,39 @@ private:
     Web::PageId m_id;
     WeakPtr<CanonicalTraversable> m_traversable;
     bool m_is_open { true };
+
+    // The requests of the page that a WebAuthn ceremony runs for, each with what takes it back and with the timer
+    // that ends it.
+    struct ActiveWebAuthenticationRequest {
+        NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> cancellation;
+        RefPtr<Core::Timer> lifetime_timer;
+    };
+    HashMap<u64, ActiveWebAuthenticationRequest> m_active_web_authentication_requests;
+    enum class WebAuthenticationCeremony : u8 {
+        MakeCredential,
+        GetAssertion,
+        // NB: A request with conditional mediation waits for the user to come to it, for as long as that takes.
+        GetAssertionWithConditionalMediation,
+    };
+    NonnullRefPtr<AuthenticatorManager::CeremonyCancellation> start_web_authentication_request(u64 request_id, WebAuthenticationCeremony, Optional<u32> timeout);
+    void end_web_authentication_request(u64 request_id);
+    // https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
+    // The request with conditional mediation, which waits for the user to use a form control with the "webauthn"
+    // autofill detail token.
+    struct ConditionalGetAssertionRequest {
+        u64 request_id { 0 };
+        Web::HTML::CrossProcessId document_id;
+        Web::WebAuthentication::GetAssertionRequest request;
+        bool is_asking_user { false };
+    };
+    // NB: A document has one, and a page can host more than one document.
+    Vector<ConditionalGetAssertionRequest> m_conditional_get_assertion_requests;
+    void run_get_assertion(u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest);
     RefPtr<WebUI> m_web_ui;
     Audio::Audibility m_audibility { Audio::Audibility::Inaudible };
+    RefPtr<SharedSystemSleepInhibitor> m_system_sleep_inhibitor;
     bool m_capturing_audio { false };
+    bool m_capturing_video { false };
     Optional<PresentedBackingStores> m_presented_backing_stores;
     bool m_needs_beforeunload_check { true };
     bool m_had_user_edits { false };

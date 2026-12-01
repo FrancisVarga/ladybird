@@ -5,16 +5,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapHashTable.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Namespace.h>
@@ -27,10 +26,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGUseElement);
-
-SVGUseElement::SVGUseElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGUseElement::SVGUseElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -134,20 +131,20 @@ void SVGUseElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_
 
     auto was_in_document_tree = old_ancestor->root().is_document();
     auto is_in_document_tree = root().is_document();
-    if (was_in_document_tree == is_in_document_tree)
-        return;
-
-    if (was_in_document_tree) {
+    if (was_in_document_tree && !is_in_document_tree)
         unregister_for_referenced_element_changes();
+    else if (!was_in_document_tree && is_in_document_tree)
+        register_for_referenced_element_changes();
+
+    // A move into another node tree may change the element our reference resolves to.
+    if (auto instance_root = this->instance_root()) {
+        if (instance_root->corresponding_element().ptr() != referenced_element().ptr())
+            request_reclone();
         return;
     }
 
-    register_for_referenced_element_changes();
-
-    if (!instance_root()
-        && m_href.has_value() && m_href->fragment().has_value() && is_referenced_element_same_document()) {
-        clone_element_tree_as_our_shadow_tree(referenced_element());
-    }
+    if (auto to_clone = referenced_element())
+        clone_element_tree_as_our_shadow_tree(to_clone);
 }
 
 void SVGUseElement::finalize()
@@ -309,6 +306,16 @@ GC::Ptr<DOM::Element> SVGUseElement::referenced_element() const
 
     if (is_referenced_element_same_document()) {
         auto id = decode_fragment_identifier(*m_href->fragment());
+        // NB: A same-document reference resolves in the node tree that contains the use element, so a use element in
+        //     a shadow tree references elements in that shadow tree. An element instance resolves its reference in the
+        //     tree of its corresponding element, or, once unlinked from it, in the tree of the use element whose
+        //     shadow tree it is in.
+        DOM::Node const* node_containing_reference = corresponding_element() ? static_cast<DOM::Node const*>(corresponding_element().ptr()) : this;
+        auto const* shadow_root = as_if<DOM::ShadowRoot>(node_containing_reference->root());
+        while (shadow_root && shadow_root->host() && is<SVGUseElement>(*shadow_root->host()))
+            shadow_root = as_if<DOM::ShadowRoot>(shadow_root->host()->root());
+        if (shadow_root)
+            return shadow_root->get_element_by_id(id);
         return document_containing_reference().get_element_by_id(id);
     }
 
@@ -490,11 +497,6 @@ bool SVGUseElement::would_create_circular_reference_impl(
 GC::Ptr<SVGElement> SVGUseElement::instance_root() const
 {
     return const_cast<DOM::ShadowRoot&>(*shadow_root()).first_child_of_type<SVGElement>();
-}
-
-CSS::ElementBoxKind SVGUseElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgGraphics;
 }
 
 }

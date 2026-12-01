@@ -219,7 +219,7 @@ void SourceBuffer::set_content_type(Utf16View type)
 // https://w3c.github.io/media-source/#dom-sourcebuffer-mode
 Bindings::AppendMode SourceBuffer::mode() const
 {
-    return to_bindings_append_mode(m_remote_source_buffer->published_state().mode);
+    return to_bindings_append_mode(published_state().mode);
 }
 
 // https://w3c.github.io/media-source/#dom-sourcebuffer-timestampoffset
@@ -228,7 +228,7 @@ double SourceBuffer::timestamp_offset() const
     // NB: The media server keeps the offset in nanoseconds, so reading it back would round the value that was
     //     assigned. Scripts compare the two to decide whether to assign it again, so hand back the assigned value
     //     until coded frame processing moves the offset elsewhere.
-    auto published_timestamp_offset = m_remote_source_buffer->published_state().timestamp_offset;
+    auto published_timestamp_offset = published_state().timestamp_offset;
     if (published_timestamp_offset == AK::Duration::from_seconds_f64(m_timestamp_offset_assigned_by_script))
         return m_timestamp_offset_assigned_by_script;
     return published_timestamp_offset.to_seconds_f64();
@@ -257,7 +257,7 @@ WebIDL::ExceptionOr<void> SourceBuffer::set_timestamp_offset(double timestamp_of
 
     // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception and abort
     //    these steps.
-    if (m_remote_source_buffer->published_state().append_state == Media::MediaSourceExtensions::AppendState::ParsingMediaSegment)
+    if (published_state().append_state == Media::MediaSourceExtensions::AppendState::ParsingMediaSegment)
         return WebIDL::InvalidStateError::create("Cannot set timestampOffset while parsing a media segment"_utf16);
 
     // 6. If the mode attribute equals "sequence", then set the [[group start timestamp]] to new timestamp offset.
@@ -332,6 +332,13 @@ bool SourceBuffer::updating() const
     return m_updating;
 }
 
+Media::MediaSourceExtensions::PublishedState const& SourceBuffer::published_state() const
+{
+    if (!m_remote_source_buffer)
+        return m_published_state_after_destruction;
+    return m_remote_source_buffer->published_state();
+}
+
 void SourceBuffer::set_updating(bool updating)
 {
     m_updating = updating;
@@ -342,12 +349,14 @@ void SourceBuffer::set_updating(bool updating)
 }
 
 // https://w3c.github.io/media-source/#dom-sourcebuffer-buffered
-GC::Ref<HTML::TimeRanges> SourceBuffer::buffered()
+WebIDL::ExceptionOr<GC::Ref<HTML::TimeRanges>> SourceBuffer::buffered()
 {
-    auto time_ranges = HTML::TimeRanges::create();
+    // 1. If this object has been removed from the sourceBuffers attribute of the parent media source then throw an
+    //    InvalidStateError exception and abort these steps.
+    if (!m_media_source->source_buffers()->contains(*this))
+        return WebIDL::InvalidStateError::create("SourceBuffer has been removed"_utf16);
 
-    // FIXME: 1. If this object has been removed from the sourceBuffers attribute of the parent media source then throw
-    //           an InvalidStateError exception and abort these steps.
+    auto time_ranges = HTML::TimeRanges::create();
 
     // NB: The remaining steps are implemented by DemuxerScanState::buffered_ranges(), which the media server also uses
     //     to limit playback. The track buffer ranges are published after each command, so this read never observes a
@@ -361,12 +370,12 @@ GC::Ref<HTML::TimeRanges> SourceBuffer::buffered()
 
 AK::Duration SourceBuffer::highest_presentation_timestamp() const
 {
-    return m_remote_source_buffer->published_state().highest_presentation_timestamp;
+    return published_state().highest_presentation_timestamp;
 }
 
 AK::Duration SourceBuffer::highest_end_time() const
 {
-    return m_remote_source_buffer->published_state().highest_end_time;
+    return published_state().highest_end_time;
 }
 
 // https://w3c.github.io/media-source/#dom-sourcebuffer-mode
@@ -385,7 +394,7 @@ WebIDL::ExceptionOr<void> SourceBuffer::set_mode(Bindings::AppendMode bindings_m
 
     // 3. If the [[generate timestamps flag]] equals true and the new value equals "segments",
     //    then throw a TypeError exception and abort these steps.
-    if (m_remote_source_buffer->published_state().generate_timestamps_flag && mode == Media::MediaSourceExtensions::AppendMode::Segments)
+    if (published_state().generate_timestamps_flag && mode == Media::MediaSourceExtensions::AppendMode::Segments)
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Cannot set mode to 'segments' when generate timestamps flag is true"_utf16 };
 
     // 4. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -397,7 +406,7 @@ WebIDL::ExceptionOr<void> SourceBuffer::set_mode(Bindings::AppendMode bindings_m
 
     // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception
     //    and abort these steps.
-    if (m_remote_source_buffer->published_state().append_state == Media::MediaSourceExtensions::AppendState::ParsingMediaSegment)
+    if (published_state().append_state == Media::MediaSourceExtensions::AppendState::ParsingMediaSegment)
         return WebIDL::InvalidStateError::create("Cannot change mode while parsing a media segment"_utf16);
 
     // 6. If the new value equals "sequence", then set the [[group start timestamp]] to the [[group end timestamp]].
@@ -456,25 +465,25 @@ WebIDL::ExceptionOr<void> SourceBuffer::prepare_append(size_t new_data_size)
     // AD-HOC: Decide whether to run the eviction synchronously. The estimate here errs on the side of synchronous
     //         eviction, so that the [[buffer full flag]], which we opt to set proactively during an eviction that
     //         cannot free enough space, will be updated before we decide whether to throw the QuotaExceededError.
-    auto const& state = m_remote_source_buffer->published_state();
+    //         An eviction that is estimated to make room will clear the flag, so it can run asynchronously even
+    //         while the flag is set.
+    auto const& state = published_state();
     auto must_wait_for_eviction = [&] {
-        if (state.buffer_full)
-            return true;
         // NB: Before the first initialization segment, there are no track buffers to fill or evict from.
         if (state.capacity_bytes == 0)
             return false;
-        return state.buffered_bytes - state.evictable_bytes + new_data_size > state.capacity_bytes;
+        return state.buffered_bytes - m_remote_source_buffer->evictable_bytes_lower_bound() + new_data_size > state.capacity_bytes;
     }();
     if (must_wait_for_eviction) {
         dbgln("SourceBuffer: Waiting for coded frame eviction (buffer full: {}, buffered: {}, evictable: {}, new: {}, capacity: {})",
-            state.buffer_full, state.buffered_bytes, state.evictable_bytes, new_data_size, state.capacity_bytes);
+            state.buffer_full, state.buffered_bytes, m_remote_source_buffer->evictable_bytes_lower_bound(), new_data_size, state.capacity_bytes);
         m_remote_source_buffer->run_coded_frame_eviction_synchronously(new_data_size);
     } else {
-        m_remote_source_buffer->run_coded_frame_eviction(new_data_size);
+        m_remote_source_buffer->run_coded_frame_eviction_known_to_make_room(new_data_size);
     }
 
     // 7. If the [[buffer full flag]] equals true, then throw a QuotaExceededError exception and abort these steps.
-    if (m_remote_source_buffer->published_state().buffer_full)
+    if (published_state().buffer_full)
         return WebIDL::QuotaExceededError::create("Buffer is full"_utf16);
 
     return {};
@@ -550,6 +559,14 @@ void SourceBuffer::abort_if_updating(Badge<MediaSource>)
     m_media_source->queue_a_media_source_task(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
         self.dispatch_event(self.m_media_source->create_associated_event(EventNames::updateend));
     }));
+}
+
+void SourceBuffer::destroy_resources(Badge<MediaSource>)
+{
+    if (auto* playback_manager = m_remote_source_buffer->playback_manager())
+        playback_manager->remove_media_source(*m_remote_source_buffer);
+    m_published_state_after_destruction = m_remote_source_buffer->published_state();
+    m_remote_source_buffer = nullptr;
 }
 
 // https://w3c.github.io/media-source/#dom-sourcebuffer-abort
@@ -648,7 +665,7 @@ WebIDL::ExceptionOr<void> SourceBuffer::change_type(Utf16String const& type)
     //    Otherwise:
     //       Keep the previous value of the mode attribute on this SourceBuffer object, without running
     //       any associated steps for that attribute being set.
-    if (m_remote_source_buffer->published_state().generate_timestamps_flag)
+    if (published_state().generate_timestamps_flag)
         TRY(set_mode(Bindings::AppendMode::Sequence));
 
     // 9. Set the [[pending initialization segment for changeType flag]] on this SourceBuffer object to true.
@@ -836,27 +853,44 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
             // 6. For each value in audio kinds, run the following steps:
             for (auto const& current_audio_kind : audio_kinds) {
                 // 1. Let current audio kind equal the value from audio kinds for this iteration of the loop.
-                // 2. Let new audio track be a new AudioTrack object.
-                auto new_audio_track = HTML::AudioTrack::create(*m_media_source->media_element_assigned_to(), audio_track);
-                // 3. Generate a unique ID and assign it to the id property on new audio track.
-                auto unique_id = m_media_source->next_track_id();
-                new_audio_track->set_id(unique_id);
 
-                // 4. Assign audio language to the language property on new audio track.
-                // 5. Assign audio label to the label property on new audio track.
+                // 2. Let audio track default enabled flag be false.
+                auto audio_track_default_enabled_flag = false;
 
-                // 6. Assign current audio kind to the kind property on new audio track.
-                new_audio_track->set_kind(current_audio_kind);
+                // 3. If this SourceBuffer object's [[audio track added flag]] internal slot is false, then run the
+                //    following steps:
+                if (!m_audio_track_added) {
+                    // 1. Set audio track default enabled flag to true.
+                    audio_track_default_enabled_flag = true;
 
-                // 7. If this SourceBuffer object's audioTracks's length equals 0, then run the following steps:
-                if (m_audio_tracks->length() == 0) {
-                    // 1. Set the enabled property on new audio track to true.
-                    new_audio_track->set_enabled(true);
                     // 2. Set active track flag to true.
                     active_track_flag = true;
                 }
 
-                // 8. Add new audio track to the audioTracks attribute on this SourceBuffer object.
+                // 4. Set this SourceBuffer object's [[audio track added flag]] internal slot to true.
+                m_audio_track_added = true;
+
+                // 5. Create the AudioTrack on the Window HTMLMediaElement, running the following steps in Window:
+                //    If the parent media source was constructed in a Window:
+                // FIXME: Post an internal `create track` message to [[port to main]] instead if the parent media source
+                //        was constructed in a DedicatedWorkerGlobalScope.
+                //        1. Let new audio track be a new AudioTrack object.
+                auto new_audio_track = HTML::AudioTrack::create(*m_media_source->media_element_assigned_to(), audio_track);
+
+                //        2. Generate a unique ID and assign it to the id property on new audio track.
+                new_audio_track->set_id(m_media_source->next_track_id());
+
+                //        3. Assign audio language, audio label and current audio kind to the language, label and kind
+                //           properties on new audio track respectively.
+                // NB: The MediaTrackBase constructor assigns the language and label.
+                new_audio_track->set_kind(current_audio_kind);
+
+                //        4. If audio track default enabled flag is true, then set the enabled property on new audio
+                //           track to true.
+                if (audio_track_default_enabled_flag)
+                    new_audio_track->set_enabled(true);
+
+                //        5. Add new audio track to the audioTracks attribute on this SourceBuffer object.
                 m_audio_tracks->add_track(new_audio_track);
                 new_audio_track->set_source_buffer({}, *this);
                 // NOTE: This should trigger AudioTrackList [HTML] logic to queue a task to fire an event named
@@ -866,19 +900,16 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
                     dispatch_addtrack_event(media_source->relevant_global_object(), audio_tracks, new_audio_track);
                 }));
 
-                // 9. If the parent media source was constructed in a DedicatedWorkerGlobalScope:
-                if (!m_media_source->media_element_assigned_to()) {
-                    // FIXME: Post an internal `create track mirror` message...
-                    VERIFY_NOT_REACHED();
-                }
-                // Otherwise:
-                // Add new audio track to the audioTracks attribute on the HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->audio_tracks()->add_track(new_audio_track);
+                //        6. Let media element be the media element that this SourceBuffer object's parent media source
+                //           is attached to.
+                auto& media_element = *m_media_source->media_element_assigned_to();
+
+                //        7. Add new audio track to the audioTracks attribute on media element.
+                media_element.add_audio_track(new_audio_track);
                 // NOTE: This should trigger AudioTrackList [HTML] logic to queue a task to fire an event named
-                //       addtrack using TrackEvent with the track attribute initialized to mirrored audio track or new
-                //       audio track, at the AudioTrackList object referenced by the audioTracks attribute on the
-                //       HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_audio_track), [](auto& new_audio_track, HTML::HTMLMediaElement& media_element) {
+                //       addtrack using TrackEvent with the track attribute initialized to new audio track, at the
+                //       AudioTrackList object referenced by the audioTracks attribute on media element.
+                media_element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_audio_track), [](auto& new_audio_track, HTML::HTMLMediaElement& media_element) {
                     dispatch_addtrack_event(HTML::relevant_global_object(media_element), media_element.audio_tracks(), new_audio_track);
                 }));
             }
@@ -908,27 +939,44 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
             // 6. For each value in video kinds, run the following steps:
             for (auto const& current_video_kind : video_kinds) {
                 // 1. Let current video kind equal the value from video kinds for this iteration of the loop.
-                // 2. Let new video track be a new VideoTrack object.
-                auto new_video_track = HTML::VideoTrack::create(*m_media_source->media_element_assigned_to(), video_track);
-                // 3. Generate a unique ID and assign it to the id property on new video track.
-                auto unique_id = m_media_source->next_track_id();
-                new_video_track->set_id(unique_id);
 
-                // 4. Assign video language to the language property on new video track.
-                // 5. Assign video label to the label property on new video track.
+                // 2. Let video track default selected flag be false.
+                auto video_track_default_selected_flag = false;
 
-                // 6. Assign current video kind to the kind property on new video track.
-                new_video_track->set_kind(current_video_kind);
+                // 3. If this SourceBuffer object's [[video track added flag]] internal slot is false, then run the
+                //    following steps:
+                if (!m_video_track_added) {
+                    // 1. Set video track default selected flag to true.
+                    video_track_default_selected_flag = true;
 
-                // 7. If this SourceBuffer object's videoTracks's length equals 0, then run the following steps:
-                if (m_video_tracks->length() == 0) {
-                    // 1. Set the selected property on new video track to true.
-                    new_video_track->set_selected(true);
                     // 2. Set active track flag to true.
                     active_track_flag = true;
                 }
 
-                // 8. Add new video track to the videoTracks attribute on this SourceBuffer object.
+                // 4. Set this SourceBuffer object's [[video track added flag]] internal slot to true.
+                m_video_track_added = true;
+
+                // 5. Create the VideoTrack on the Window HTMLMediaElement, running the following steps in Window:
+                //    If the parent media source was constructed in a Window:
+                // FIXME: Post an internal `create track` message to [[port to main]] instead if the parent media source
+                //        was constructed in a DedicatedWorkerGlobalScope.
+                //        1. Let new video track be a new VideoTrack object.
+                auto new_video_track = HTML::VideoTrack::create(*m_media_source->media_element_assigned_to(), video_track);
+
+                //        2. Generate a unique ID and assign it to the id property on new video track.
+                new_video_track->set_id(m_media_source->next_track_id());
+
+                //        3. Assign video language, video label and current video kind to the language, label and kind
+                //           properties on new video track respectively.
+                // NB: The MediaTrackBase constructor assigns the language and label.
+                new_video_track->set_kind(current_video_kind);
+
+                //        4. If video track default selected flag is true, then set the selected property on new video
+                //           track to true.
+                if (video_track_default_selected_flag)
+                    new_video_track->set_selected(true);
+
+                //        5. Add new video track to the videoTracks attribute on this SourceBuffer object.
                 m_video_tracks->add_track(new_video_track);
                 new_video_track->set_source_buffer({}, *this);
                 // NOTE: This should trigger VideoTrackList [HTML] logic to queue a task to fire an event named addtrack
@@ -938,19 +986,16 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
                     dispatch_addtrack_event(media_source->relevant_global_object(), video_tracks, new_video_track);
                 }));
 
-                // 9. If the parent media source was constructed in a DedicatedWorkerGlobalScope:
-                if (!m_media_source->media_element_assigned_to()) {
-                    // FIXME: Post an internal `create track mirror` message...
-                    VERIFY_NOT_REACHED();
-                }
-                // Otherwise:
-                // Add new video track to the videoTracks attribute on the HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->video_tracks()->add_track(new_video_track);
+                //        6. Let media element be the media element that this SourceBuffer object's parent media source
+                //           is attached to.
+                auto& media_element = *m_media_source->media_element_assigned_to();
+
+                //        7. Add new video track to the videoTracks attribute on media element.
+                media_element.add_video_track(new_video_track);
                 // NOTE: This should trigger VideoTrackList [HTML] logic to queue a task to fire an event named addtrack
-                //       using TrackEvent with the track attribute initialized to mirrored video track or new video
-                //       track, at the VideoTrackList object referenced by the videoTracks attribute on the
-                //       HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_video_track), [](auto& new_video_track, HTML::HTMLMediaElement& media_element) {
+                //       using TrackEvent with the track attribute initialized to new video track, at the VideoTrackList
+                //       object referenced by the videoTracks attribute on media element.
+                media_element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_video_track), [](auto& new_video_track, HTML::HTMLMediaElement& media_element) {
                     dispatch_addtrack_event(HTML::relevant_global_object(media_element), media_element.video_tracks(), new_video_track);
                 }));
             }
@@ -984,28 +1029,34 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
             // 6. For each value in text kinds, run the following steps:
             for (auto const& current_text_kind : text_kinds) {
                 // 1. Let current text kind equal the value from text kinds for this iteration of the loop.
-                // 2. Let new text track be a new TextTrack object.
+
+                // FIXME: 2. Let text track mode be the mode value determined for this track from the initialization
+                //           segment.
+
+                // FIXME: 3. If text track mode equals "showing" or "hidden", then set active track flag to true.
+
+                // 4. Create the TextTrack on the Window HTMLMediaElement, running the following steps in Window:
+                //    If the parent media source was constructed in a Window:
+                // FIXME: Post an internal `create track` message to [[port to main]] instead if the parent media source
+                //        was constructed in a DedicatedWorkerGlobalScope.
+                //        1. Let new text track be a new TextTrack object.
                 auto new_text_track = HTML::TextTrack::create();
-                // 3. Generate a unique ID and assign it to the id property on new text track.
-                auto unique_id = m_media_source->next_track_id();
-                new_text_track->set_id(unique_id);
 
-                // 4. Assign text language to the language property on new text track.
+                //        2. Generate a unique ID and assign it to the id property on new text track.
+                new_text_track->set_id(m_media_source->next_track_id());
+
+                //        3. Assign text language, text label and current text kind to the language, label and kind
+                //           properties on new text track respectively.
                 new_text_track->set_language(text_language);
-
-                // 5. Assign text label to the label property on new text track.
                 new_text_track->set_label(text_label);
-
-                // 6. Assign current text kind to the kind property on new text track.
                 new_text_track->set_kind(media_track_kind_to_text_track_kind(current_text_kind));
 
-                // FIXME: 7. Populate the remaining properties on new text track with the appropriate information from
-                //           the initialization segment.
+                //        4. Set the mode property on new text track to text track mode, and populate the remaining
+                //           properties on new text track with the appropriate information determined from the
+                //           initialization segment for this track.
+                // FIXME: Determine the text track mode and the remaining properties from the initialization segment.
 
-                // FIXME: 8. If the mode property on new text track equals "showing" or "hidden", then set active track
-                //           flag to true.
-
-                // 9. Add new text track to the textTracks attribute on this SourceBuffer object.
+                //        5. Add new text track to the textTracks attribute on this SourceBuffer object.
                 m_text_tracks->add_track(new_text_track);
                 // NOTE: This should trigger TextTrackList [HTML] logic to queue a task to fire an event named addtrack
                 //       using TrackEvent with the track attribute initialized to new text track, at the TextTrackList
@@ -1014,18 +1065,16 @@ void SourceBuffer::on_first_initialization_segment_processed(Vector<Media::Track
                     dispatch_addtrack_event(media_source->relevant_global_object(), text_tracks, new_text_track);
                 }));
 
-                // 10. If the parent media source was constructed in a DedicatedWorkerGlobalScope:
-                if (!m_media_source->media_element_assigned_to()) {
-                    // FIXME: Post an internal `create track mirror` message...
-                    VERIFY_NOT_REACHED();
-                }
-                // Otherwise:
-                // Add new text track to the textTracks attribute on the HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->text_tracks()->add_track(new_text_track);
+                //        6. Let media element be the media element that this SourceBuffer object's parent media source
+                //           is attached to.
+                auto& media_element = *m_media_source->media_element_assigned_to();
+
+                //        7. Add new text track to the textTracks attribute on media element.
+                media_element.text_tracks()->add_track(new_text_track);
                 // NOTE: This should trigger TextTrackList [HTML] logic to queue a task to fire an event named addtrack
-                //       using TrackEvent with the track attribute initialized to mirrored text track or new text track,
-                //       at the TextTrackList object referenced by the textTracks attribute on the HTMLMediaElement.
-                m_media_source->media_element_assigned_to()->queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_text_track), [](auto& new_text_track, HTML::HTMLMediaElement& media_element) {
+                //       using TrackEvent with the track attribute initialized to new text track, at the TextTrackList
+                //       object referenced by the textTracks attribute on media element.
+                media_element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(new_text_track), [](auto& new_text_track, HTML::HTMLMediaElement& media_element) {
                     dispatch_addtrack_event(HTML::relevant_global_object(media_element), media_element.text_tracks(), new_text_track);
                 }));
             }

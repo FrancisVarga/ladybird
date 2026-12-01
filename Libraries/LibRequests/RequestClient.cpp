@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Atomic.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibRequests/Request.h>
@@ -12,15 +11,8 @@
 
 namespace Requests {
 
-static u64 take_transport_epoch()
-{
-    static Atomic<u64> s_next_transport_epoch { 1 };
-    return s_next_transport_epoch.fetch_add(1);
-}
-
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
-    , m_transport_epoch(take_transport_epoch())
 {
     m_request_server_client_id = send_sync<Messages::RequestServer::GetClientId>()->client_id();
 }
@@ -28,7 +20,6 @@ RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport)
 RequestClient::RequestClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
     : IPC::ConnectionToServer<RequestClientEndpoint, RequestServerEndpoint>(*this, move(transport))
     , m_request_server_client_id(client_id)
-    , m_transport_epoch(take_transport_epoch())
 {
 }
 
@@ -65,6 +56,13 @@ void RequestClient::die()
     if (auto request_server_died_callback = move(on_request_server_died)) {
         Core::deferred_invoke([request_server_died_callback = move(request_server_died_callback)]() mutable {
             request_server_died_callback();
+        });
+    }
+
+    if (!m_known_hsts_host_lookups.is_empty()) {
+        Core::deferred_invoke([known_hsts_host_lookups = move(m_known_hsts_host_lookups)]() mutable {
+            for (auto& [id, on_answer] : known_hsts_host_lookups)
+                on_answer(true);
         });
     }
 }
@@ -163,6 +161,24 @@ void RequestClient::host_resolved(u64 lookup_id, Vector<ByteString> addresses)
         (*on_resolved)(move(addresses));
 }
 
+void RequestClient::look_up_known_hsts_host(String const& host, Function<void(bool is_known)> on_answer)
+{
+    if (!is_open()) {
+        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer(true); });
+        return;
+    }
+
+    auto lookup_id = m_next_known_hsts_host_lookup_id++;
+    m_known_hsts_host_lookups.set(lookup_id, move(on_answer));
+    async_look_up_known_hsts_host(lookup_id, host);
+}
+
+void RequestClient::looked_up_known_hsts_host(u64 lookup_id, bool is_known)
+{
+    if (auto on_answer = m_known_hsts_host_lookups.take(lookup_id); on_answer.has_value())
+        (*on_answer)(is_known);
+}
+
 void RequestClient::request_requires_network(u64 request_id)
 {
     if (auto request = m_requests.get(request_id); request.has_value()) {
@@ -250,10 +266,10 @@ void RequestClient::request_transferred(u64 request_id)
     (*request)->did_transfer({});
 }
 
-RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context)
+RefPtr<WebSocket> RequestClient::websocket_connect(URL::URL const& url, Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, ByteString const& origin, Vector<ByteString> const& protocols, Vector<ByteString> const& extensions, HTTP::HeaderList const& request_headers, u64 originating_page_id, HTTP::Cookie::SameSiteContext same_site_context, HTTP::Cookie::IncludeCredentials include_credentials)
 {
     auto websocket_id = m_next_websocket_id++;
-    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context);
+    IPCProxy::async_websocket_connect(websocket_id, url, network_isolation_key, origin, protocols, extensions, request_headers.headers(), originating_page_id, same_site_context, include_credentials);
     auto connection = WebSocket::create_from_id({}, *this, websocket_id);
     m_websockets.set(websocket_id, connection);
     return connection;

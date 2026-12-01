@@ -52,29 +52,18 @@ TraversalDecision traverse_preorder(T root, Callback callback)
 template<typename T>
 class WEB_API TreeNode {
 public:
-    T* parent() { return m_parent.ptr(); }
-    T const* parent() const { return m_parent.ptr(); }
+    T* parent() { return links().parent.ptr(); }
+    T const* parent() const { return links().parent.ptr(); }
 
-    bool has_children() const { return !!m_first_child; }
-    T* next_sibling() { return m_next_sibling.ptr(); }
-    T* previous_sibling() { return m_previous_sibling.ptr(); }
-    T* first_child() { return m_first_child.ptr(); }
-    T* last_child() { return m_last_child.ptr(); }
-    T const* next_sibling() const { return m_next_sibling.ptr(); }
-    T const* previous_sibling() const { return m_previous_sibling.ptr(); }
-    T const* first_child() const { return m_first_child.ptr(); }
-    T const* last_child() const { return m_last_child.ptr(); }
-
-    template<typename Derived>
-    static constexpr auto parent_offset() { return GC_FIELD_OFFSET(Derived, m_parent); }
-    template<typename Derived>
-    static constexpr auto first_child_offset() { return GC_FIELD_OFFSET(Derived, m_first_child); }
-    template<typename Derived>
-    static constexpr auto last_child_offset() { return GC_FIELD_OFFSET(Derived, m_last_child); }
-    template<typename Derived>
-    static constexpr auto previous_sibling_offset() { return GC_FIELD_OFFSET(Derived, m_previous_sibling); }
-    template<typename Derived>
-    static constexpr auto next_sibling_offset() { return GC_FIELD_OFFSET(Derived, m_next_sibling); }
+    bool has_children() const { return !!links().first_child; }
+    T* next_sibling() { return links().next_sibling.ptr(); }
+    T* previous_sibling() { return links().previous_sibling.ptr(); }
+    T* first_child() { return links().first_child.ptr(); }
+    T* last_child() { return links().last_child.ptr(); }
+    T const* next_sibling() const { return links().next_sibling.ptr(); }
+    T const* previous_sibling() const { return links().previous_sibling.ptr(); }
+    T const* first_child() const { return links().first_child.ptr(); }
+    T const* last_child() const { return links().last_child.ptr(); }
 
     // https://dom.spec.whatwg.org/#concept-tree-index
     size_t index() const
@@ -104,50 +93,7 @@ public:
     bool is_descendant_of(TreeNode const&) const;
     bool is_inclusive_descendant_of(TreeNode const&) const;
 
-    bool is_following(TreeNode const&) const;
-    bool is_before(TreeNode const&) const;
-
-    // https://dom.spec.whatwg.org/#concept-tree-preceding (Object A is 'typename U' and Object B is 'this')
-    template<typename U>
-    bool has_preceding_node_of_type_in_tree_order() const
-    {
-        for (auto* node = previous_in_pre_order(); node; node = node->previous_in_pre_order()) {
-            if (is<U>(node))
-                return true;
-        }
-        return false;
-    }
-
-    // https://dom.spec.whatwg.org/#concept-tree-following (Object A is 'typename U' and Object B is 'this')
-    template<typename U>
-    bool has_following_node_of_type_in_tree_order() const
-    {
-        for (auto* node = next_in_pre_order(); node; node = node->next_in_pre_order()) {
-            if (is<U>(node))
-                return true;
-        }
-        return false;
-    }
-
-    bool is_parent_of(TreeNode const& other) const
-    {
-        for (auto* child = first_child(); child; child = child->next_sibling()) {
-            if (&other == child)
-                return true;
-        }
-        return false;
-    }
-
     void append_child(GC::Ref<T> node);
-    void insert_before(GC::Ref<T> node, GC::Ptr<T> child);
-    void remove_child(GC::Ref<T> node);
-
-    void replace_child(GC::Ref<T> new_child, GC::Ref<T> old_child);
-    void remove()
-    {
-        VERIFY(m_parent);
-        m_parent->remove_child(*static_cast<T*>(this));
-    }
 
     size_t child_count() const
     {
@@ -475,107 +421,54 @@ protected:
 
     void visit_edges(JS::Cell::Visitor& visitor)
     {
-        visitor.visit(m_parent);
-        visitor.visit(m_first_child);
-        visitor.visit(m_last_child);
-        visitor.visit(m_next_sibling);
-        visitor.visit(m_previous_sibling);
+        visitor.visit(links().parent);
+        visitor.visit(links().first_child);
+        visitor.visit(links().last_child);
+        visitor.visit(links().next_sibling);
+        visitor.visit(links().previous_sibling);
     }
 
 private:
-    GC::Member<T> m_parent;
-    GC::Member<T> m_first_child;
-    GC::Member<T> m_last_child;
-    GC::Member<T> m_next_sibling;
-    GC::Member<T> m_previous_sibling;
+    // NB: T stores the links, as GC::Members named parent, first_child, last_child, next_sibling and previous_sibling
+    //     of what its tree_node_links() returns, so that a T can embed them in state laid out elsewhere.
+    auto& links() { return static_cast<T*>(this)->tree_node_links(); }
+    auto const& links() const { return static_cast<T const*>(this)->tree_node_links(); }
 };
 
+// The links of a T that keeps them in a field of their own.
 template<typename T>
-inline void TreeNode<T>::remove_child(GC::Ref<T> node)
-{
-    VERIFY(node->m_parent == this);
-
-    if (m_first_child == node.ptr())
-        m_first_child = node->m_next_sibling;
-
-    if (m_last_child == node.ptr())
-        m_last_child = node->m_previous_sibling;
-
-    if (node->m_next_sibling)
-        node->m_next_sibling->m_previous_sibling = node->m_previous_sibling;
-
-    if (node->m_previous_sibling)
-        node->m_previous_sibling->m_next_sibling = node->m_next_sibling;
-
-    node->m_next_sibling = nullptr;
-    node->m_previous_sibling = nullptr;
-    node->m_parent = nullptr;
-}
+struct TreeNodeLinks {
+    GC::Member<T> parent;
+    GC::Member<T> first_child;
+    GC::Member<T> last_child;
+    GC::Member<T> next_sibling;
+    GC::Member<T> previous_sibling;
+};
 
 template<typename T>
 inline void TreeNode<T>::append_child(GC::Ref<T> node)
 {
-    VERIFY(!node->m_parent);
+    VERIFY(!node->links().parent);
 
-    if (m_last_child)
-        m_last_child->m_next_sibling = node.ptr();
-    node->m_previous_sibling = m_last_child;
-    node->m_parent = static_cast<T*>(this);
-    m_last_child = node.ptr();
-    if (!m_first_child)
-        m_first_child = m_last_child;
-}
-
-template<typename T>
-inline void TreeNode<T>::replace_child(GC::Ref<T> new_child, GC::Ref<T> old_child)
-{
-    VERIFY(old_child != new_child);
-    VERIFY(old_child->m_parent == this);
-    VERIFY(new_child->m_parent == nullptr);
-    if (m_first_child == old_child)
-        m_first_child = new_child;
-    if (m_last_child == old_child)
-        m_last_child = new_child;
-    new_child->m_next_sibling = old_child->m_next_sibling;
-    if (new_child->m_next_sibling)
-        new_child->m_next_sibling->m_previous_sibling = new_child;
-    new_child->m_previous_sibling = old_child->m_previous_sibling;
-    if (new_child->m_previous_sibling)
-        new_child->m_previous_sibling->m_next_sibling = new_child;
-    new_child->m_parent = old_child->m_parent;
-    old_child->m_next_sibling = nullptr;
-    old_child->m_previous_sibling = nullptr;
-    old_child->m_parent = nullptr;
-}
-
-template<typename T>
-inline void TreeNode<T>::insert_before(GC::Ref<T> node, GC::Ptr<T> child)
-{
-    if (!child)
-        return append_child(move(node));
-
-    VERIFY(!node->m_parent);
-    VERIFY(child->parent() == this);
-
-    node->m_previous_sibling = child->m_previous_sibling;
-    node->m_next_sibling = child.ptr();
-
-    if (child->m_previous_sibling)
-        child->m_previous_sibling->m_next_sibling = node.ptr();
-
-    if (m_first_child == child.ptr())
-        m_first_child = node.ptr();
-
-    child->m_previous_sibling = node.ptr();
-
-    node->m_parent = static_cast<T*>(this);
+    if (links().last_child)
+        links().last_child->links().next_sibling = node.ptr();
+    node->links().previous_sibling = links().last_child;
+    node->links().parent = static_cast<T*>(this);
+    links().last_child = node.ptr();
+    if (!links().first_child)
+        links().first_child = links().last_child;
 }
 
 template<typename T>
 inline bool TreeNode<T>::is_ancestor_of(TreeNode<T> const& other) const
 {
-    for (auto* ancestor = other.parent(); ancestor; ancestor = ancestor->parent()) {
-        if (ancestor == this)
+    // OPTIMIZATION: Each link is tested for null while it is still compressed, and then decoded without a null check,
+    //               and the ancestors are compared as Ts, so each step up is one load, one test, one decode and one
+    //               compare.
+    auto const* target = static_cast<T const*>(this);
+    for (auto const* node = static_cast<T const*>(&other); node->links().parent;) {
+        node = &*node->links().parent;
+        if (node == target)
             return true;
     }
     return false;
@@ -605,52 +498,6 @@ template<typename T>
 inline bool TreeNode<T>::is_inclusive_descendant_of(TreeNode<T> const& other) const
 {
     return other.is_inclusive_ancestor_of(*this);
-}
-
-// https://dom.spec.whatwg.org/#concept-tree-following
-template<typename T>
-inline bool TreeNode<T>::is_following(TreeNode const& other) const
-{
-    // An object A is following an object B if A and B are in the same tree, and A comes after B in tree order. That's
-    // exactly the order is_before() decides. So, ask is_before() — rather than scan the preorder all the way back to
-    // the start of the tree: The ancestor chains is_before() walks are depth-bounded — while the scan's document-sized.
-    return other.is_before(*this);
-}
-
-template<typename T>
-inline bool TreeNode<T>::is_before(TreeNode const& other) const
-{
-    if (this == &other)
-        return false;
-    // Compare tree order through the ancestor chains rather than scanning the preorder between the
-    // two nodes: the chains are depth-bounded, while the preorder distance is document-sized and a
-    // negative answer used to scan all the way to the end of the tree.
-    Vector<TreeNode const*, 32> my_chain;
-    for (auto* node = this; node; node = node->parent())
-        my_chain.append(node);
-    Vector<TreeNode const*, 32> other_chain;
-    for (auto* node = &other; node; node = node->parent())
-        other_chain.append(node);
-    // Nodes in different trees have no order, exactly as the preorder scan answered.
-    if (my_chain.last() != other_chain.last())
-        return false;
-    size_t my_depth = my_chain.size();
-    size_t other_depth = other_chain.size();
-    while (my_depth > 0 && other_depth > 0 && my_chain[my_depth - 1] == other_chain[other_depth - 1]) {
-        --my_depth;
-        --other_depth;
-    }
-    // An inclusive ancestor precedes its descendants; otherwise the divergent children of the
-    // deepest common ancestor decide by their sibling order.
-    if (my_depth == 0)
-        return true;
-    if (other_depth == 0)
-        return false;
-    for (auto* sibling = my_chain[my_depth - 1]->next_sibling(); sibling; sibling = sibling->next_sibling()) {
-        if (sibling == other_chain[other_depth - 1])
-            return true;
-    }
-    return false;
 }
 
 }

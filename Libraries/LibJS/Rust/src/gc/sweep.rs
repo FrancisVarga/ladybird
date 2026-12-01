@@ -7,7 +7,8 @@
 //! The sweep callback of a collection, which runs once the marks are final and before the cells that died are swept,
 //! and has what holds cells without keeping them alive forget the ones that died.
 
-use crate::gc::capi;
+use libgc_api::capi;
+
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, CellState, Gc};
 use crate::layout::value::Value;
@@ -82,6 +83,19 @@ impl<'vm> Sweep<'vm> {
                 core::ptr::from_ref(slot).cast(),
                 capi::GC_RECORDED_SLOT_VALUE,
             );
+        }
+    }
+
+    /// Like record_slot(), for a slot that may be empty, which it leaves out then.
+    ///
+    /// # Safety
+    ///
+    /// As for record_slot().
+    pub unsafe fn record_optional_slot<T>(&self, slot: &core::cell::Cell<Option<Gc<T>>>) {
+        if slot.get().is_some() {
+            // SAFETY: A Gc is a NonNull, so an Option of one that is Some is laid out as the Gc. The caller vouches for
+            //         the memory.
+            unsafe { self.record_slot(&*slot.as_ptr().cast::<Gc<T>>()) };
         }
     }
 
