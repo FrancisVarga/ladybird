@@ -269,6 +269,32 @@ void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebV
     });
 }
 
+void HubConnection::view_request_login_save(u64 view_id, u64 answer_id, String host, String username, bool is_update)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_login_save) {
+        async_view_answer_login_save(view_id, answer_id, WebView::LoginSaveAnswer::NotNow);
+        return;
+    }
+    view->on_request_login_save(host, username, is_update, [view_id, answer_id](WebView::LoginSaveAnswer answer) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer_login_save(view_id, answer_id, answer);
+    });
+}
+
+void HubConnection::view_request_login_dropdown(u64 view_id, u64 answer_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<String> usernames)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_login_dropdown) {
+        async_view_answer_login_dropdown(view_id, answer_id, {});
+        return;
+    }
+    view->on_request_login_dropdown(content_position, minimum_width, usernames, [view_id, answer_id](Optional<u32> index) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer_login_dropdown(view_id, answer_id, index);
+    });
+}
+
 void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code)
 {
     auto* view = RemoteView::find(view_id);

@@ -111,6 +111,7 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/LoginForm.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
@@ -3903,6 +3904,9 @@ public:
             return as<Element>(*target).directionality() == Element::Directionality::Ltr;
         case RustFFI::FormStep::IsCompletelyLoaded:
             return as<Document>(*target).is_completely_loaded();
+        case RustFFI::FormStep::DidSubmitLoginForm:
+            HTML::did_submit_form_for_login(as<HTML::HTMLFormElement>(*target));
+            return false;
         }
         VERIFY_NOT_REACHED();
     }

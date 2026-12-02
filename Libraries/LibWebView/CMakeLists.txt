@@ -60,6 +60,7 @@ set(SOURCES
     NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageTranslation.cpp
+    PasswordManager.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     PermissionManager.cpp
@@ -130,7 +131,7 @@ if (APPLE)
     )
     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp SecretService.cpp)
 endif()
 
 if (NOT WIN32)

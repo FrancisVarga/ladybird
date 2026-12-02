@@ -28,6 +28,10 @@ const passkeysDescription = document.querySelector("#passkeys-description");
 const passkeysList = document.querySelector("#passkeys-list");
 const passkeysShow = document.querySelector("#passkeys-show");
 
+const passwordsDescription = document.querySelector("#passwords-description");
+const passwordsList = document.querySelector("#passwords-list");
+const passwordsShow = document.querySelector("#passwords-show");
+
 function loadSettings(settings) {
     if (Object.hasOwn(settings, "globalPrivacyControl")) {
         globalPrivacyControlToggle.checked = settings.globalPrivacyControl;
@@ -189,6 +193,65 @@ function updatePasskeys(data) {
     }
 }
 
+// NB: The list is loaded only when the user asks for it, as the keyring can ask the user to unlock it first.
+passwordsShow.addEventListener("click", () => {
+    ladybird.sendMessage("loadPasswords");
+});
+
+function updatePasswords(data) {
+    passwordsList.replaceChildren();
+    if (!data.available) {
+        passwordsDescription.textContent = "Ladybird cannot keep passwords on this device.";
+        passwordsShow.disabled = true;
+        return;
+    }
+    // NB: The control stays after a read that failed, so that the user can try again.
+    if (data.failed) {
+        const failure = document.createElement("p");
+        failure.className = "card-group description";
+        failure.textContent = "Ladybird could not read the passwords on this device. Try again.";
+        passwordsList.appendChild(failure);
+        return;
+    }
+    passwordsShow.hidden = true;
+
+    if (data.passwords.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "card-group description";
+        empty.textContent = "There are no passwords in Ladybird.";
+        passwordsList.appendChild(empty);
+        return;
+    }
+
+    data.passwords.sort((a, b) => a.origin.localeCompare(b.origin) || a.username.localeCompare(b.username));
+    for (const password of data.passwords) {
+        const row = document.createElement("div");
+        row.className = "card-group inline-container control-row";
+
+        const label = document.createElement("label");
+        label.textContent = password.origin;
+        const account = document.createElement("p");
+        account.className = "description";
+        account.textContent = password.username || "No username";
+        label.appendChild(account);
+
+        const remove = document.createElement("button");
+        remove.className = "secondary-button";
+        remove.textContent = "Remove";
+        const name = password.username ? `${password.username} on ${password.origin}` : password.origin;
+        remove.setAttribute("aria-label", `Remove the password for ${name}`);
+        remove.addEventListener("click", () => {
+            if (!window.confirm(`Remove the password for ${name}?`)) {
+                return;
+            }
+            ladybird.sendMessage("removePassword", { origin: password.origin, username: password.username });
+        });
+
+        row.append(label, remove);
+        passwordsList.appendChild(row);
+    }
+}
+
 globalPrivacyControlToggle.addEventListener("change", () => {
     ladybird.sendMessage("setGlobalPrivacyControl", globalPrivacyControlToggle.checked);
 });
@@ -206,5 +269,9 @@ document.addEventListener("WebUIMessage", event => {
         updatePasskeys(event.detail.data);
     } else if (event.detail.name === "passkeyRemovalFailed") {
         window.alert("Ladybird could not remove the passkey. It is still on this device.");
+    } else if (event.detail.name === "loadPasswords") {
+        updatePasswords(event.detail.data);
+    } else if (event.detail.name === "passwordRemovalFailed") {
+        window.alert("Ladybird could not remove the password. It is still on this device.");
     }
 });

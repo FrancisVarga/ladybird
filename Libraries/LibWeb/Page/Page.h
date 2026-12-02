@@ -357,6 +357,10 @@ public:
     void did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items);
     void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
+    // Fills the login into the form of the focused login field, as if the user typed it. Does nothing if the focused
+    // element is no longer a login field.
+    void fill_login(String const& username, String const& password);
+
     using ClipboardRequest = GC::Ref<GC::Function<void(Vector<Clipboard::SystemClipboardItem>)>>;
     void request_clipboard_entries_for_paste(ClipboardRequest);
     void request_clipboard_entries(ClipboardRequest, HTML::CrossProcessId reading_document_id);
@@ -1110,6 +1114,9 @@ public:
     virtual void page_did_request_get_assertion([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::GetAssertionRequest const&) { }
     virtual void page_did_cancel_web_authentication_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_focus_web_authentication_field([[maybe_unused]] HTML::CrossProcessId document_id) { }
+    // NB: LibWeb works out login forms with heuristics, see HTML/LoginForm.h.
+    virtual void page_did_submit_login_form([[maybe_unused]] URL::URL const& document_url, [[maybe_unused]] String const& username, [[maybe_unused]] String const& password) { }
+    virtual void page_did_focus_login_field([[maybe_unused]] URL::URL const& document_url, [[maybe_unused]] Gfx::IntPoint content_position, [[maybe_unused]] i32 minimum_width) { }
     virtual bool page_did_request_is_user_verifying_platform_authenticator_available() { return false; }
     virtual String page_did_request_virtual_authenticator_command_for_testing([[maybe_unused]] String const& command, [[maybe_unused]] String const& parameters) { return "{}"_string; }
 

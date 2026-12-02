@@ -1123,6 +1123,9 @@ pub enum FormStep {
     HasLtrDirectionality,
     /// Answers whether the target, a document, has completely loaded.
     IsCompletelyLoaded,
+    /// Tells the page client about a submission of the target, a form, that carries a login, if it is a login form
+    /// with a non-empty password in a document with an HTTP(S) URL.
+    DidSubmitLoginForm,
 }
 
 /// Runs `step` for `target`, with `other` and `flag` as `step` says.

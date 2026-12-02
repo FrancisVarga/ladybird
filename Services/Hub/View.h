@@ -45,6 +45,8 @@ public:
     void did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutcome);
     void did_get_passkey_choice(u64 answer_id, Optional<u32> index);
     void did_get_pin(u64 answer_id, Optional<String> pin);
+    void did_get_login_save_answer(u64 answer_id, WebView::LoginSaveAnswer);
+    void did_get_login_dropdown_choice(u64 answer_id, Optional<u32> index);
 
     Gfx::IntSize screen_size() const;
 
@@ -103,6 +105,11 @@ private:
     HashMap<u64, WebView::PermissionPromptCallback> m_pending_permission_answers;
     HashMap<u64, WebView::PasskeyChoiceCallback> m_pending_passkey_choices;
     HashMap<u64, Function<void(Optional<String>)>> m_pending_pins;
+    // Each view asks about one login at a time. A newer question cancels the one before.
+    u64 m_login_save_answer_id { 0 };
+    WebView::LoginSaveCallback m_pending_login_save;
+    u64 m_login_dropdown_answer_id { 0 };
+    Function<void(Optional<u32>)> m_pending_login_dropdown;
     u64 m_next_answer_id { 1 };
 };
 

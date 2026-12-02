@@ -37,6 +37,7 @@
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibWebView/PasswordManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
@@ -493,6 +494,37 @@ Optional<WebContentPage::ViewPosition> WebContentPage::view_position(Web::HTML::
         return {};
     position.translate_by(view().traversable().local_root_offset(*local_root).to_type<int>());
     return ViewPosition { view(), position };
+}
+
+// The origin that a login in the document at the URL is saved and filled for, if it may have one. A page that an
+// attacker controls can name any URL, so the login must be for the site the tab shows: the origin of its top-level
+// document, which the address bar shows. The page must also host a document of that origin under the local root it
+// names, so that a page with only a frame of another origin can neither read nor plant the logins of the site.
+Optional<URL::Origin> WebContentPage::login_origin(Web::HTML::CrossProcessId local_root_id, URL::URL const& document_url) const
+{
+    if (!PasswordManager::the().is_available() || !view_if_exists())
+        return {};
+    if (document_url.scheme() != "http"sv && document_url.scheme() != "https"sv)
+        return {};
+    auto local_root = hosted_navigable(local_root_id);
+    if (!local_root.has_value())
+        return {};
+    auto origin = document_url.origin();
+    if (!origin.is_same_origin(view().url().origin()))
+        return {};
+
+    auto hosts_document_of_origin = false;
+    CanonicalNavigable const& root = *local_root;
+    root.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        auto const& document = navigable.active_document();
+        if (document.host() != this || !document.origin().is_same_origin(origin))
+            return IterationDecision::Continue;
+        hosts_document_of_origin = true;
+        return IterationDecision::Break;
+    });
+    if (!hosts_document_of_origin)
+        return {};
+    return origin;
 }
 
 // A dialog blocks the whole tab, so every other page of the tab is told of the one a document of this page opened.
@@ -4037,6 +4069,24 @@ void WebContentPage::did_request_select_dropdown(Web::HTML::CrossProcessId local
 {
     if (auto target = view_position(local_root_id, content_position); target.has_value())
         target->view.did_request_select_dropdown({}, *this, target->position, minimum_width, move(items));
+}
+
+void WebContentPage::did_submit_login_form(Web::HTML::CrossProcessId local_root_id, URL::URL document_url, String username, String password)
+{
+    auto origin = login_origin(local_root_id, document_url);
+    // NB: A private window keeps nothing of what the user does in it, which includes the logins they submit.
+    if (!origin.has_value() || view().is_private() == IsPrivate::Yes)
+        return;
+    view().did_submit_login({}, *origin, move(username), move(password));
+}
+
+void WebContentPage::did_focus_login_field(Web::HTML::CrossProcessId local_root_id, URL::URL document_url, Gfx::IntPoint content_position, i32 minimum_width)
+{
+    auto origin = login_origin(local_root_id, document_url);
+    if (!origin.has_value())
+        return;
+    if (auto target = view_position(local_root_id, content_position); target.has_value())
+        target->view.did_focus_login_field({}, *this, *origin, target->position, minimum_width);
 }
 
 void WebContentPage::did_request_primary_paste()

@@ -102,6 +102,8 @@ private:
     void load_passkeys();
     void send_passkeys();
     void remove_passkey(JsonValue const&);
+    void load_passwords();
+    void remove_password(JsonValue const&);
     // If the page shows the passkeys. They stay hidden until the user asks for them.
     bool m_shows_passkeys { false };
     void set_crash_report_sending(JsonValue const&);

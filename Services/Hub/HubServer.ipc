@@ -249,6 +249,7 @@ endpoint HubServer
     view_answer_permission_request(u64 view_id, u64 answer_id, Web::Permissions::PromptOutcome outcome) =|
     view_answer_passkey_choice(u64 view_id, u64 answer_id, Optional<u32> index) =|
     view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin) =|
+    view_answer_login_save(u64 view_id, u64 answer_id, WebView::LoginSaveAnswer answer) =|
     destroy_view(u64 view_id) =|
     view_set_viewport(u64 view_id, Web::DevicePixelSize size, double device_pixel_ratio) =|
     view_set_system_theme(u64 view_id, Core::AnonymousBuffer theme) =|
@@ -313,6 +314,7 @@ endpoint HubServer
     view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
     view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) =|
     view_select_dropdown_closed(u64 view_id, Optional<u32> selected_item_id) =|
+    view_answer_login_dropdown(u64 view_id, u64 answer_id, Optional<u32> index) =|
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     view_toggle_page_mute_state(u64 view_id) =|

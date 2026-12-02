@@ -219,6 +219,7 @@ private:
         Gfx::IntPoint position;
     };
     Optional<ViewPosition> view_position(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint) const;
+    Optional<URL::Origin> login_origin(Web::HTML::CrossProcessId local_root_id, URL::URL const& document_url) const;
     void did_open_dialog(Web::PendingDialog, Utf16String const& message);
     void maybe_record_history_visit_for_current_load(URL::URL const&, Optional<String> title, StringView reason);
 
@@ -423,6 +424,8 @@ private:
     virtual void did_complete_close_preflight(u64 request_id, bool approved) override;
     virtual void did_show_validation_message(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) override;
     virtual void did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) override;
+    virtual void did_submit_login_form(Web::HTML::CrossProcessId local_root_id, URL::URL document_url, String username, String password) override;
+    virtual void did_focus_login_field(Web::HTML::CrossProcessId local_root_id, URL::URL document_url, Gfx::IntPoint content_position, i32 minimum_width) override;
     virtual void did_request_primary_paste() override;
     virtual void did_update_primary_selection(String text) override;
     virtual void did_update_session_history_entry_scroll_restoration_mode(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;

@@ -19,6 +19,7 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/PasswordManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/WebContentClient.h>
@@ -201,6 +202,12 @@ void SettingsUI::register_interfaces()
     });
     register_interface("removePasskey"sv, [this](auto const& data) {
         remove_passkey(data);
+    });
+    register_interface("loadPasswords"sv, [this](auto const&) {
+        load_passwords();
+    });
+    register_interface("removePassword"sv, [this](auto const& data) {
+        remove_password(data);
     });
     register_interface("setGlobalPrivacyControl"sv, [this](auto const& data) {
         set_global_privacy_control(data);
@@ -800,6 +807,56 @@ void SettingsUI::remove_passkey(JsonValue const& id)
             self->async_send_message("passkeyRemovalFailed"sv, JsonValue {});
             self->send_passkeys();
         }
+    });
+}
+
+void SettingsUI::load_passwords()
+{
+    auto& manager = PasswordManager::the();
+    if (!manager.is_available()) {
+        JsonObject data;
+        data.set("available"sv, false);
+        async_send_message("loadPasswords"sv, move(data));
+        return;
+    }
+    // NB: The user opened the settings to see the passwords, so the keyring can ask them to unlock it.
+    manager.all_logins([weak_this = make_weak_ptr<SettingsUI>()](ErrorOr<Vector<SavedLogin>> logins) {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        JsonArray passwords;
+        if (!logins.is_error()) {
+            // NB: The page never gets a password, only what tells the logins apart.
+            for (auto const& login : logins.value()) {
+                JsonObject entry;
+                entry.set("origin"sv, login.origin);
+                entry.set("username"sv, login.username);
+                passwords.must_append(move(entry));
+            }
+        }
+        JsonObject data;
+        data.set("available"sv, true);
+        data.set("failed"sv, logins.is_error());
+        data.set("passwords"sv, move(passwords));
+        self->async_send_message("loadPasswords"sv, move(data));
+    });
+}
+
+void SettingsUI::remove_password(JsonValue const& data)
+{
+    if (!data.is_object())
+        return;
+    auto origin = data.as_object().get_string("origin"sv);
+    auto username = data.as_object().get_string("username"sv);
+    if (!origin.has_value() || !username.has_value())
+        return;
+    PasswordManager::the().remove_login(*origin, *username, [weak_this = make_weak_ptr<SettingsUI>()](ErrorOr<void> result) {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        if (result.is_error())
+            self->async_send_message("passwordRemovalFailed"sv, JsonValue {});
+        self->load_passwords();
     });
 }
 

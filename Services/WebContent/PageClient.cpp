@@ -2397,6 +2397,36 @@ void PageClient::page_did_request_select_dropdown(Web::HTML::CrossProcessId loca
     client().async_did_request_select_dropdown(m_id, local_root_id, page().css_to_device_point(content_position).to_type<int>(), minimum_width * device_pixels_per_css_pixel(), items);
 }
 
+// NB: LibWeb names the document of a login by its URL only. The focused navigable holds the login field, and the form
+//     that the user submits, unless a script submits it. Then the first navigable that shows the URL is the one.
+static Optional<Web::HTML::CrossProcessId> local_root_id_of_login(Web::Page& page, URL::URL const& document_url)
+{
+    auto shows_document = [&](Web::HTML::LocalNavigable const& navigable) {
+        auto document = navigable.active_document();
+        return document && document->url() == document_url;
+    };
+    if (auto navigable = page.hosted_focused_navigable(); navigable && shows_document(*navigable))
+        return navigable->local_root()->id();
+    for (auto const& navigable : page.hosted_navigables()) {
+        if (shows_document(*navigable))
+            return navigable->local_root()->id();
+    }
+    return {};
+}
+
+void PageClient::page_did_submit_login_form(URL::URL const& document_url, String const& username, String const& password)
+{
+    if (auto local_root_id = local_root_id_of_login(page(), document_url); local_root_id.has_value())
+        client().async_did_submit_login_form(m_id, *local_root_id, document_url, username, password);
+}
+
+void PageClient::page_did_focus_login_field(URL::URL const& document_url, Gfx::IntPoint content_position, i32 minimum_width)
+{
+    // NB: LibWeb already gives the position and width in device pixels.
+    if (auto local_root_id = local_root_id_of_login(page(), document_url); local_root_id.has_value())
+        client().async_did_focus_login_field(m_id, *local_root_id, document_url, content_position, minimum_width);
+}
+
 void PageClient::page_did_change_theme_color(Gfx::Color color)
 {
     client().async_did_change_theme_color(m_id, color);

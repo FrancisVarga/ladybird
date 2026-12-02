@@ -335,6 +335,8 @@ private:
     int m_click_count { 0 };
 
     QPointer<SelectDropdown> m_select_dropdown;
+    // NB: The usernames of the saved logins for a login field. It answers the Hub, not the page.
+    QPointer<SelectDropdown> m_login_dropdown;
     QPointer<QMenu> m_context_menu;
 
     PageOverlay* m_crash_overlay { nullptr };

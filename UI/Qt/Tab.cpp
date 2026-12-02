@@ -621,6 +621,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
         passkey_popover().show_message(message, qstring_from_ak_string(rp_id));
     };
 
+    view().on_request_login_save = [this](String const& host, String const& username, bool is_update, WebView::LoginSaveCallback on_answer) {
+        login_save_popover().ask(qstring_from_ak_string(host), qstring_from_ak_string(username), is_update, AK::move(on_answer));
+    };
+
     view().on_dismiss_passkey_prompt = [this] {
         if (m_passkey_popover)
             m_passkey_popover->dismiss();
@@ -1360,6 +1364,13 @@ void Tab::update_permission_prompts()
     else
         m_permission_prompts.suspend();
 
+    if (m_login_save_popover) {
+        if (is_shown_to_user)
+            m_login_save_popover->resume();
+        else
+            m_login_save_popover->suspend();
+    }
+
     if (!m_passkey_popover)
         return;
     if (is_shown_to_user)
@@ -1382,6 +1393,21 @@ PasskeyPopover& Tab::passkey_popover()
             m_passkey_popover->suspend();
     }
     return *m_passkey_popover;
+}
+
+// The prompt to save a login hangs from the site settings button as a permission prompt does.
+LoginSavePopover& Tab::login_save_popover()
+{
+    if (!m_login_save_popover) {
+        m_login_save_popover = new LoginSavePopover(this);
+        m_login_save_popover->update_chrome_style(palette());
+        m_login_save_popover->on_shown = [this] {
+            move_popover_below(*m_login_save_popover, site_settings_anchor(), PopoverAlignment::Leading);
+        };
+        if (!isVisible() || !isActiveWindow())
+            m_login_save_popover->suspend();
+    }
+    return *m_login_save_popover;
 }
 
 void Tab::update_hover_label()
@@ -1519,6 +1545,8 @@ void Tab::update_chrome_style()
     m_is_updating_chrome_style = true;
     if (m_passkey_popover)
         m_passkey_popover->update_chrome_style(palette());
+    if (m_login_save_popover)
+        m_login_save_popover->update_chrome_style(palette());
     auto hover_surface = ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this)));
     auto hover_border = ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)));
     auto hover_text = ChromeStyle::style_sheet_color(ChromeStyle::chrome_text(Theme::chrome_palette(*this)));

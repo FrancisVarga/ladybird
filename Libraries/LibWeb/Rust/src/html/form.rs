@@ -634,6 +634,9 @@ pub(crate) fn submit_form(
         return;
     }
 
+    // NB: The browser offers to save the login that the form carries, now that its submission is going ahead.
+    hooks::form_step(main_thread, form, FormStep::DidSubmitLoginForm, None, false);
+
     // 12. Let action be the submitter element's action.
     let mut action = action_of(main_thread, form, submitter);
 

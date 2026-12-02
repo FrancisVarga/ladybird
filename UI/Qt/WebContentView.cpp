@@ -419,6 +419,28 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
         m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
     };
+
+    m_login_dropdown = new SelectDropdown(this);
+
+    on_request_login_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<String> const& usernames, Function<void(Optional<u32>)> on_choice) {
+        // NB: Opening a dropdown waits for it to close, so one cannot open while another is.
+        if (m_select_dropdown->isVisible() || m_login_dropdown->isVisible()) {
+            on_choice({});
+            return;
+        }
+        Vector<Web::HTML::SelectItem> items;
+        items.ensure_capacity(usernames.size());
+        for (size_t i = 0; i < usernames.size(); ++i) {
+            auto label = usernames[i].is_empty() ? "(no username)"_utf16 : Utf16String::from_utf8(usernames[i]);
+            items.unchecked_append(Web::HTML::SelectItemOption { .id = static_cast<u32>(i), .label = AK::move(label) });
+        }
+        m_login_dropdown->on_closed = [on_choice = AK::move(on_choice)](Optional<u32> const& index) mutable {
+            on_choice(index);
+        };
+        if (m_login_dropdown->parentWidget() != this->window())
+            m_login_dropdown->setParent(this->window(), m_login_dropdown->windowFlags());
+        m_login_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
+    };
 }
 
 WebContentView::~WebContentView()
@@ -444,6 +466,7 @@ WebContentView::~WebContentView()
 
     // NB: The dropdown can belong to the top-level window, which outlives the view.
     delete m_select_dropdown;
+    delete m_login_dropdown;
 
 #if !defined(Q_OS_WIN)
     QAccessible::removeActivationObserver(this);
@@ -474,6 +497,8 @@ void WebContentView::finish_window_move()
     // NB: The dropdown moves to the new top-level window too, because the old one can close and delete it.
     if (m_select_dropdown->parentWidget() != window())
         m_select_dropdown->setParent(window(), m_select_dropdown->windowFlags());
+    if (m_login_dropdown->parentWidget() != window())
+        m_login_dropdown->setParent(window(), m_login_dropdown->windowFlags());
 
 #ifdef LADYBIRD_QT_USE_RHI_WIDGET
     create();
@@ -1581,6 +1606,8 @@ private:
 void WebContentView::close_select_dropdown_after_crash()
 {
     m_select_dropdown->close_without_reporting();
+    // NB: The choice of a login goes to the Hub, which ignores it once the page is gone, so the dropdown still answers.
+    m_login_dropdown->close();
 }
 
 void WebContentView::set_crash_overlay_visible(bool visible)

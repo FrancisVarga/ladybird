@@ -174,6 +174,18 @@ void ConnectionFromUI::view_answer_pin(u64 view_id, u64 answer_id, Optional<Stri
         view->did_get_pin(answer_id, move(pin));
 }
 
+void ConnectionFromUI::view_answer_login_save(u64 view_id, u64 answer_id, WebView::LoginSaveAnswer answer)
+{
+    if (auto* view = find_view(view_id))
+        view->did_get_login_save_answer(answer_id, answer);
+}
+
+void ConnectionFromUI::view_answer_login_dropdown(u64 view_id, u64 answer_id, Optional<u32> index)
+{
+    if (auto* view = find_view(view_id))
+        view->did_get_login_dropdown_choice(answer_id, index);
+}
+
 void ConnectionFromUI::active_view_changed(Optional<u64> view_id)
 {
     Application::the().set_active_view(view_id);

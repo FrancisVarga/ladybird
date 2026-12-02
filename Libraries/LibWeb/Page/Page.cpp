@@ -44,6 +44,7 @@
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/LoginForm.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
@@ -1586,6 +1587,18 @@ void Page::select_dropdown_closed(Optional<u32> const& selected_item_id)
             m_pending_non_blocking_dialog_target = nullptr;
         }
     }
+}
+
+void Page::fill_login(String const& username, String const& password)
+{
+    auto navigable = hosted_focused_navigable();
+    if (!navigable)
+        return;
+    auto document = navigable->active_document();
+    if (!document || !document->focused_area())
+        return;
+    if (auto* input = as_if<HTML::HTMLInputElement>(*document->focused_area()))
+        HTML::fill_login_into_form_of(*input, username, password);
 }
 
 void Page::request_clipboard_entries_for_paste(ClipboardRequest request)

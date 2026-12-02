@@ -52,6 +52,7 @@
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
+#include <LibWeb/HTML/LoginForm.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -1743,6 +1744,7 @@ void HTMLInputElement::suggestions_source_element_did_change()
 void HTMLInputElement::did_receive_focus()
 {
     web_authentication_field_received_focus(document().last_focus_trigger());
+    login_field_did_receive_focus(*this);
 
     if (!m_date_time_fields.is_empty()) {
         // NB: Focus starts at the first field, unless a click picked the field it lands on.

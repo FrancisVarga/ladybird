@@ -134,6 +134,17 @@ struct PermissionPromptRequest {
 using PermissionPromptCallback = Function<void(Web::Permissions::PromptOutcome)>;
 using PasskeyChoiceCallback = Function<void(Optional<u32>)>;
 
+// What the user answers when asked whether to save a login they submitted.
+enum class LoginSaveAnswer : u8 {
+    // Saves the login, or the new password of the login with its username.
+    Save,
+    // Never offers to save a login for the site again.
+    NeverForSite,
+    NotNow,
+};
+
+using LoginSaveCallback = Function<void(LoginSaveAnswer)>;
+
 // One permission as the site information panel shows it for the site a view shows.
 struct SitePermissionRow {
     Web::Permissions::PermissionName name;
@@ -793,6 +804,12 @@ public:
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
     Function<void(Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    // Asks the user whether to save the login they submitted on the site of the host, or the new password of the saved
+    // login with the username when it is an update. The password stays in this process.
+    Function<void(String const& host, String const& username, bool is_update, LoginSaveCallback)> on_request_login_save;
+    // Offers the usernames of the saved logins of the site under the login field that the user is in. The answer is the
+    // index of one, or nothing when the user chooses none. The passwords stay in this process.
+    Function<void(Gfx::IntPoint content_position, i32 minimum_width, Vector<String> const& usernames, Function<void(Optional<u32>)>)> on_request_login_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
     Function<void(Web::MouseEvent const&, Web::EventResult)> on_finish_handling_mouse_event;
     Function<void(Compositing::PictureInPictureControl)> on_picture_in_picture_control_activated;
@@ -830,6 +847,8 @@ public:
     void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum);
     void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles);
     void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items);
+    void did_submit_login(Badge<WebContentPage>, URL::Origin const&, String username, String password);
+    void did_focus_login_field(Badge<WebContentPage>, WebContentPage& requesting_page, URL::Origin const&, Gfx::IntPoint content_position, i32 minimum_width);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -1313,6 +1332,10 @@ protected:
     RefPtr<WebContentPage> m_date_picker_page;
     RefPtr<WebContentPage> m_file_picker_page;
     RefPtr<WebContentPage> m_select_dropdown_page;
+    // Each login that the user submits, or login field they focus, supersedes the one before, whose answer then does
+    // nothing.
+    u64 m_last_login_save_id { 0 };
+    u64 m_last_login_dropdown_id { 0 };
 
     static constexpr size_t MAX_SPELLING_GUESSES = 5;
     void update_context_menu_misspelling(Optional<Utf16String> misspelled_word, Function<void()> on_complete);

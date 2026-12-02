@@ -36,6 +36,7 @@
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
 #include <LibWebView/PageTranslation.h>
+#include <LibWebView/PasswordManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -3463,6 +3464,91 @@ void ViewImplementation::select_dropdown_closed(Optional<u32> const& selected_it
     NonnullRefPtr<WebContentPage> target = m_select_dropdown_page ? *m_select_dropdown_page : page();
     m_select_dropdown_page.clear();
     target->async_select_dropdown_closed(selected_item_id);
+}
+
+static void answer_login_save(SavedLogin login, LoginSaveAnswer answer)
+{
+    switch (answer) {
+    case LoginSaveAnswer::Save:
+        PasswordManager::the().save_login(move(login), [](ErrorOr<void> result) {
+            if (result.is_error())
+                dbgln("Unable to save a login: {}", result.error());
+        });
+        return;
+    case LoginSaveAnswer::NeverForSite:
+        PasswordManager::the().set_never_save(move(login.origin), [](ErrorOr<void> result) {
+            if (result.is_error())
+                dbgln("Unable to never save logins for a site: {}", result.error());
+        });
+        return;
+    case LoginSaveAnswer::NotNow:
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void ViewImplementation::did_submit_login(Badge<WebContentPage>, URL::Origin const& origin, String username, String password)
+{
+    if (!on_request_login_save)
+        return;
+    auto save_id = ++m_last_login_save_id;
+    SavedLogin login { origin.serialize(), move(username), move(password) };
+    auto serialized_origin = login.origin;
+    PasswordManager::the().is_never_saved(move(serialized_origin), [weak_this = make_weak_ptr(), save_id, host = origin.host().serialize(), login = move(login)](bool is_never_saved) mutable {
+        auto* view = weak_this.ptr();
+        if (!view || view->m_last_login_save_id != save_id || is_never_saved)
+            return;
+        auto serialized_origin = login.origin;
+        PasswordManager::the().logins_for_origin(move(serialized_origin), [weak_this = move(weak_this), save_id, host = move(host), login = move(login)](ErrorOr<Vector<SavedLogin>> saved_logins) mutable {
+            auto* view = weak_this.ptr();
+            if (!view || view->m_last_login_save_id != save_id || !view->on_request_login_save)
+                return;
+            // NB: Without the saved logins, the browser cannot tell a new login from one it already has.
+            if (saved_logins.is_error()) {
+                dbgln("Unable to read the saved logins of a site: {}", saved_logins.error());
+                return;
+            }
+            auto is_update = false;
+            for (auto const& saved_login : saved_logins.value()) {
+                if (saved_login.username != login.username)
+                    continue;
+                if (saved_login.password == login.password)
+                    return;
+                is_update = true;
+            }
+            auto username = login.username;
+            view->on_request_login_save(host, username, is_update, [weak_this = move(weak_this), save_id, login = move(login)](LoginSaveAnswer answer) mutable {
+                if (auto* view = weak_this.ptr(); view && view->m_last_login_save_id == save_id)
+                    answer_login_save(move(login), answer);
+            });
+        });
+    });
+}
+
+void ViewImplementation::did_focus_login_field(Badge<WebContentPage>, WebContentPage& requesting_page, URL::Origin const& origin, Gfx::IntPoint content_position, i32 minimum_width)
+{
+    if (!on_request_login_dropdown)
+        return;
+    auto dropdown_id = ++m_last_login_dropdown_id;
+    PasswordManager::the().logins_for_origin(origin.serialize(), [weak_this = make_weak_ptr(), dropdown_id, page = NonnullRefPtr { requesting_page }, origin, url = url(), content_position, minimum_width](ErrorOr<Vector<SavedLogin>> saved_logins) mutable {
+        auto* view = weak_this.ptr();
+        if (!view || view->m_last_login_dropdown_id != dropdown_id || !view->on_request_login_dropdown || saved_logins.is_error() || saved_logins.value().is_empty())
+            return;
+        auto logins = saved_logins.release_value();
+        Vector<String> usernames;
+        usernames.ensure_capacity(logins.size());
+        for (auto const& login : logins)
+            usernames.unchecked_append(login.username);
+        auto widget_position = view->to_widget_position(content_position);
+        auto widget_minimum_width = minimum_width / view->device_pixel_ratio();
+        view->on_request_login_dropdown(widget_position, widget_minimum_width, usernames, [weak_this = move(weak_this), dropdown_id, page = move(page), origin = move(origin), url = move(url), logins = move(logins)](Optional<u32> index) {
+            // NB: A choice comes too late once the user focused another login field, or the tab went to another page.
+            auto* view = weak_this.ptr();
+            if (!index.has_value() || *index >= logins.size() || !view || view->m_last_login_dropdown_id != dropdown_id || view->url() != url || !page->is_open())
+                return;
+            page->async_fill_login(origin, logins[*index].username, logins[*index].password);
+        });
+    });
 }
 
 // The page hosting the tab's focused navigable, which the view's own page is when no other process hosts it.

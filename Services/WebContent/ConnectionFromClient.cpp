@@ -3826,6 +3826,18 @@ void ConnectionFromClient::select_dropdown_closed(Web::PageId page_id, Optional<
         page->page().select_dropdown_closed(selected_item_id);
 }
 
+void ConnectionFromClient::fill_login(Web::PageId page_id, URL::Origin origin, String username, String password)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+    // NB: The focused document can have gone to another origin since the user was offered the login.
+    auto navigable = page->page().hosted_focused_navigable();
+    if (!navigable || !navigable->active_document() || !navigable->active_document()->origin().is_same_origin(origin))
+        return;
+    page->page().fill_login(username, password);
+}
+
 void ConnectionFromClient::retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items)
 {
     if (auto page = this->page(page_id); page.has_value())

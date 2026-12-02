@@ -413,6 +413,8 @@ public:
     decltype(Hub::View::on_request_permission) on_request_permission;
     decltype(Hub::View::on_cancel_permission_prompt) on_cancel_permission_prompt;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
+    decltype(Hub::View::on_request_login_save) on_request_login_save;
+    decltype(Hub::View::on_request_login_dropdown) on_request_login_dropdown;
     decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
     decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;
     decltype(Hub::View::on_dismiss_passkey_prompt) on_dismiss_passkey_prompt;

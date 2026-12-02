@@ -1751,6 +1751,58 @@ QFrame#LadybirdPasskeyPrompt QScrollBar::sub-page:vertical {{
         style_sheet_color(panel.warning), style_sheet_color(panel.separator_soft), style_sheet_color(Theme::accent_fill()), style_sheet_color(panel.page));
 }
 
+// The prompt to save a login is a message popover too, whose button that saves is the primary one.
+QString login_save_prompt_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    return qformatted(R"(
+QFrame#LadybirdLoginSavePrompt {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
+}}
+
+QLabel#LadybirdLoginSavePromptTitle {{
+    color: {0};
+    font-weight: 600;
+}}
+
+QLabel#LadybirdLoginSavePromptIcon {{
+    background: {3};
+    border-radius: 8px;
+}}
+
+QFrame#LadybirdLoginSavePrompt QPushButton {{
+    color: {0};
+    background: {4};
+    border: 0;
+    border-radius: 7px;
+    min-height: 28px;
+    padding: 0 14px;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdLoginSavePrompt QPushButton:hover,
+QFrame#LadybirdLoginSavePrompt QPushButton:pressed {{
+    background: {5};
+}}
+
+QFrame#LadybirdLoginSavePrompt QPushButton:focus {{
+    border: 2px solid {6};
+    padding: 0 12px;
+}}
+
+QFrame#LadybirdLoginSavePrompt QPushButton#LadybirdLoginSavePromptSave {{
+    color: white;
+    background: {7};
+    font-weight: 600;
+}}
+)",
+        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information),
+        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()), style_sheet_color(Theme::accent_fill()));
+}
+
 // The instructions over a screenshot selection look like a message popover, with every action a secondary one.
 QString screenshot_selection_style_sheet(QPalette const&)
 {

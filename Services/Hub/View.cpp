@@ -187,6 +187,22 @@ void View::did_get_pin(u64 answer_id, Optional<String> pin)
         (*on_pin)(move(pin));
 }
 
+void View::did_get_login_save_answer(u64 answer_id, WebView::LoginSaveAnswer answer)
+{
+    if (answer_id != m_login_save_answer_id || !m_pending_login_save)
+        return;
+    auto on_answer = move(m_pending_login_save);
+    on_answer(answer);
+}
+
+void View::did_get_login_dropdown_choice(u64 answer_id, Optional<u32> index)
+{
+    if (answer_id != m_login_dropdown_answer_id || !m_pending_login_dropdown)
+        return;
+    auto on_choice = move(m_pending_login_dropdown);
+    on_choice(index);
+}
+
 // NB: The UI may keep the tab, such as when the user sees it after all. It then stays as it is.
 void View::did_request_discard()
 {
@@ -317,6 +333,34 @@ void View::forward_callbacks_to_ui(bool is_tab)
             m_pending_passkey_choices.set(answer_id, move(on_choice));
             push_state_to_ui();
             ui->async_view_request_passkey_choice(view_id(), answer_id, kind, rp_id, options);
+        };
+
+        on_request_login_save = [this](String const& host, String const& username, bool is_update, WebView::LoginSaveCallback on_answer) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                on_answer(WebView::LoginSaveAnswer::NotNow);
+                return;
+            }
+            if (auto previous = move(m_pending_login_save))
+                previous(WebView::LoginSaveAnswer::NotNow);
+            m_login_save_answer_id = m_next_answer_id++;
+            m_pending_login_save = move(on_answer);
+            push_state_to_ui();
+            ui->async_view_request_login_save(view_id(), m_login_save_answer_id, host, username, is_update);
+        };
+
+        on_request_login_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<String> const& usernames, Function<void(Optional<u32>)> on_choice) {
+            auto* ui = ConnectionFromUI::the();
+            if (!ui) {
+                on_choice({});
+                return;
+            }
+            if (auto previous = move(m_pending_login_dropdown))
+                previous({});
+            m_login_dropdown_answer_id = m_next_answer_id++;
+            m_pending_login_dropdown = move(on_choice);
+            push_state_to_ui();
+            ui->async_view_request_login_dropdown(view_id(), m_login_dropdown_answer_id, content_position, minimum_width, usernames);
         };
 
         on_request_date_picker = [this](auto const&... arguments) {
